@@ -8,7 +8,7 @@ import questionary
 def choose_scan():
     kind = questionary.select(
         "What are we scanning today ??",
-        choices=["Packages", "A Project Folder"],
+        choices=["Packages", "A Project Folder", "Hunt a Repo"],
     ).ask()
     if kind == "Packages":
         choices = ["pip", "npm"]
@@ -20,9 +20,15 @@ def choose_scan():
         return questionary.select("Which packages ??", choices=choices).ask()
     if kind == "A Project Folder":
         return "folder"
+    if kind == "Hunt a Repo":
+        return "hunt"
     return None
 
 #The new project folder scanning option is here, shit will scan your requirements.txt file and check all the packages in there.
 
 def choose_folder():
     return questionary.path("Which folder ??", default=".").ask()
+
+
+def choose_repo():
+    return questionary.text("Repo path or git URL ??", default=".").ask()

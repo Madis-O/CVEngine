@@ -2,3 +2,4 @@ requests==2.34.2
 questionary==2.1.1
 packaging==26.3
 cvss==3.6
+hypothesis==6.141.1

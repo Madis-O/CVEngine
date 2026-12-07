@@ -7,11 +7,11 @@ name = "cvengine"
 version = "0.1.0"
 description = "CLI tool tbat scans your packages for vulnerabilities"
 requires-python = ">=3.9"
-dependencies = ["requests", "questionary", "packaging", "cvss"]
+dependencies = ["requests", "questionary", "packaging", "cvss", "hypothesis"]
 
 [project.scripts]
 cvng = "cvengine:main"
 cvengine = "cvengine:main"
 
 [tool.setuptools]
-py-modules = ["cvengine", "discover", "display", "menu", "osv", "project", "report", "scoring", "versions"]
+py-modules = ["cvengine", "discover", "display", "explain", "hunt", "menu", "osv", "project", "report", "scoring", "versions"]

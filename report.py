@@ -25,6 +25,40 @@ def checking(done, total):
     status(f"CVEngine ][ burning through ... {done}/{total}")
 
 
+def hunting(done, total, target=""):
+    tail = f" ({target})" if target else ""
+    status(f"CVEngine ][ hunting ... {done}/{total}{tail}")
+
+
+def hunt_failed(error):
+    print(f"Hunt failed for {error.target}: {error.reason}")
+
+
+def hunt_report(tested, findings, skipped=None, show_skipped=5):
+    if not findings:
+        print(f"Tested {tested} targets, no crashes found")
+    else:
+        noun = "crash" if len(findings) == 1 else "crashes"
+        print(f"Tested {tested} targets, {len(findings)} unique {noun}")
+        for item in findings:
+            print()
+            tag = paint(f"[{item.score:.1f}] {item.exc_type}", item.score)
+            loc = f"{item.file}:{item.line}" if item.line else item.file
+            print(f"{tag}  {item.func} ({loc})")
+            print(f"  repro : {item.repro}")
+            if item.code:
+                print(f"  code  : {item.code}")
+            print(f"  cause : {item.cause}")
+            print(f"  fix   : {item.fix}")
+    if skipped:
+        print()
+        print(f"Skipped {len(skipped)} targets:")
+        for reason in skipped[:show_skipped]:
+            print(f"  {reason}")
+        if len(skipped) > show_skipped:
+            print(f"  ... and {len(skipped) - show_skipped} more")
+
+
 def clean():
     print("All clean, nothing to worry about ^^")
 
