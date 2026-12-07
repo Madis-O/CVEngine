@@ -19,6 +19,7 @@ StaticFinding = namedtuple(
 SKIP_DIRS = {
     ".git", ".venv", "venv", "env", "__pycache__", "node_modules",
     "build", "dist", "tests", "test", "docs", "examples", ".tox",
+    "vendor", "target",
 }
 
 SQL_KEYWORDS = ("select ", "insert ", "update ", "delete ", "drop ", "union ")
@@ -62,6 +63,66 @@ GO_LINE_RULES = [
     ("weak-hash", re.compile(r"\b(?:md5|sha1)\.(?:New|Sum)\s*\("),
      "Weak cryptographic hash (MD5/SHA1) used in Go",
      "Use crypto/sha256 or crypto/sha512 (or bcrypt/argon2 for passwords)"),
+]
+
+PHP_LINE_RULES = [
+    ("code-exec", re.compile(r"\b(?:eval|assert|create_function)\s*\("),
+     "Dynamic PHP code execution via eval/assert",
+     "Remove eval/assert on dynamic input and use explicit logic or safe parsing"),
+    ("unsafe-deserialize", re.compile(r"\bunserialize\s*\("),
+     "PHP unserialize() on untrusted data leads to PHP object injection / RCE",
+     "Use json_decode() or pass ['allowed_classes' => false] to unserialize()"),
+    ("os-shell-exec", re.compile(r"\b(?:shell_exec|exec|system|passthru|popen|proc_open)\s*\(.*\$"),
+     "PHP shell command execution with variable input (command injection risk)",
+     "Avoid shell calls or strictly escape every argument with escapeshellarg()"),
+    ("path-traversal", re.compile(r"\b(?:include|include_once|require|require_once)\s*\(?[^;]*\$_(?:GET|POST|REQUEST|COOKIE)"),
+     "Dynamic PHP file inclusion from HTTP request input (LFI/RFI)",
+     "Map user input through a strict static allowlist of permitted files"),
+    ("sql-injection", re.compile(r"(?i)(?:SELECT|INSERT|UPDATE|DELETE)\b[^;\n]*\$_(?:GET|POST|REQUEST|COOKIE)"),
+     "PHP SQL query directly interpolates HTTP request superglobal",
+     "Use PDO or mysqli prepared statements with bound parameters"),
+    ("tls-no-verify", re.compile(r"CURLOPT_SSL_VERIFYPEER\s*(?:,|=>)\s*(?:false|0)\b", re.IGNORECASE),
+     "cURL TLS certificate verification disabled in PHP",
+     "Keep CURLOPT_SSL_VERIFYPEER enabled (true) and configure a CA bundle"),
+    ("weak-hash", re.compile(r"\b(?:md5|sha1)\s*\(\s*\$"),
+     "Weak hash (md5/sha1) used in PHP",
+     "Use password_hash() for passwords or hash('sha256', ...) for integrity"),
+]
+
+JAVA_LINE_RULES = [
+    ("unsafe-deserialize", re.compile(r"\bObjectInputStream\b.*\.readObject\s*\(|\breadObject\s*\(\s*\)"),
+     "Java ObjectInputStream.readObject() deserialization (gadget-chain RCE risk)",
+     "Use JSON/Protobuf or apply a strict ObjectInputFilter allowlist"),
+    ("os-shell-exec", re.compile(r"Runtime\.getRuntime\(\)\.exec\s*\("),
+     "Java Runtime.exec() command execution (command injection risk if input is untrusted)",
+     "Use ProcessBuilder with a fixed String[] argument list and validate inputs"),
+    ("sql-injection", re.compile(r'(?i)\.(?:executeQuery|executeUpdate|execute)\s*\(\s*"[^"]*(?:SELECT|INSERT|UPDATE|DELETE)[^"]*"\s*\+'),
+     "Java SQL query built via string concatenation",
+     "Use PreparedStatement with ? parameter placeholders"),
+    ("xxe-xml", re.compile(r"DocumentBuilderFactory\.newInstance\s*\(\s*\)"),
+     "Java XML parser instantiated (verify XXE / disallow-doctype-decl is set)",
+     "Set feature http://apache.org/xml/features/disallow-doctype-decl to true"),
+]
+
+RUST_LINE_RULES = [
+    ("tls-no-verify", re.compile(r"danger_accept_invalid_certs\s*\(\s*true\s*\)"),
+     "TLS certificate validation disabled in Rust HTTP client",
+     "Remove danger_accept_invalid_certs(true) in production code"),
+    ("os-shell-exec", re.compile(r'Command::new\(\s*"(?:sh|bash|/bin/sh|cmd)"\s*\).*\.arg\(\s*"-c"\s*\)'),
+     "Shell invocation via Rust Command::new with -c",
+     "Invoke the executable directly via Command::new(bin).args([...])"),
+]
+
+DOCKER_LINE_RULES = [
+    ("container-privileged", re.compile(r"^\s*privileged\s*:\s*true\b", re.IGNORECASE),
+     "Container configured with privileged: true (full host capability escalation)",
+     "Drop privileged mode and grant only minimal required Linux capabilities"),
+    ("supply-chain-pipe", re.compile(r"(?:curl|wget)[^\n|]+\|\s*(?:sh|bash)\b"),
+     "Remote script piped directly into shell inside container build",
+     "Download pinned artifacts, verify SHA-256 checksums, then execute"),
+    ("world-writable", re.compile(r"\bchmod\s+(?:-R\s+)?0?777\b"),
+     "World-writable chmod 777 permissions set in container",
+     "Use least-privilege permissions (e.g. 755/644 or 700/600)"),
 ]
 
 
@@ -339,16 +400,20 @@ def _audit_js_file(rel_path, lines):
     return findings
 
 
-def _audit_go_file(rel_path, lines):
+def _audit_line_rules(rel_path, lines, rules, comment_prefixes=("//",)):
     findings = []
     for lineno, line in enumerate(lines, 1):
         stripped = line.strip()
-        if stripped.startswith("//"):
+        if any(stripped.startswith(p) for p in comment_prefixes):
             continue
-        for rule, regex, cause, fix in GO_LINE_RULES:
+        for rule, regex, cause, fix in rules:
             if regex.search(line):
                 findings.append(_make_finding(rule, rel_path, lineno, stripped, cause, fix))
     return findings
+
+
+def _audit_go_file(rel_path, lines):
+    return _audit_line_rules(rel_path, lines, GO_LINE_RULES, ("//",))
 
 
 def _safe_rel(raw_file, repo_path):
@@ -486,6 +551,40 @@ def audit_python_static(repo_path, use_external=True):
                     continue
                 scanned += 1
                 findings.extend(_audit_go_file(rel_path, lines))
+            elif filename.endswith(".php"):
+                try:
+                    with open(full_path, encoding="utf-8", errors="replace") as handle:
+                        lines = handle.readlines()
+                except OSError:
+                    continue
+                scanned += 1
+                findings.extend(_audit_line_rules(rel_path, lines, PHP_LINE_RULES, ("//", "#", "/*", "*")))
+            elif filename.endswith(".java") and not filename.endswith("Test.java"):
+                try:
+                    with open(full_path, encoding="utf-8", errors="replace") as handle:
+                        lines = handle.readlines()
+                except OSError:
+                    continue
+                scanned += 1
+                findings.extend(_audit_line_rules(rel_path, lines, JAVA_LINE_RULES, ("//", "/*", "*")))
+            elif filename.endswith(".rs"):
+                try:
+                    with open(full_path, encoding="utf-8", errors="replace") as handle:
+                        lines = handle.readlines()
+                except OSError:
+                    continue
+                scanned += 1
+                findings.extend(_audit_line_rules(rel_path, lines, RUST_LINE_RULES, ("//",)))
+            elif filename.startswith("Dockerfile") or (
+                filename.startswith("docker-compose") and filename.endswith((".yml", ".yaml"))
+            ):
+                try:
+                    with open(full_path, encoding="utf-8", errors="replace") as handle:
+                        lines = handle.readlines()
+                except OSError:
+                    continue
+                scanned += 1
+                findings.extend(_audit_line_rules(rel_path, lines, DOCKER_LINE_RULES, ("#",)))
 
     if use_external:
         existing = {(f.file, f.line) for f in findings}

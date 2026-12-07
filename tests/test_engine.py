@@ -144,14 +144,76 @@ class TestStaticSecretsProjectAndSarif(unittest.TestCase):
 
     def test_multi_ecosystem_project_readers(self):
         with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "services", "php"))
+            os.makedirs(os.path.join(tmp, "services", "rust"))
+            os.makedirs(os.path.join(tmp, "services", "java"))
+            os.makedirs(os.path.join(tmp, "services", "ruby"))
+
+            # Lockfile overrides package.json in same folder
             with open(os.path.join(tmp, "package.json"), "w", encoding="utf-8") as h:
-                json.dump({"dependencies": {"lodash": "4.17.15", "express": "^4.18.0"}}, h)
+                json.dump({"dependencies": {"express": "^4.18.0"}}, h)
+            with open(os.path.join(tmp, "package-lock.json"), "w", encoding="utf-8") as h:
+                json.dump({"packages": {"": {}, "node_modules/lodash": {"version": "4.17.15"}}}, h)
             with open(os.path.join(tmp, "go.mod"), "w", encoding="utf-8") as h:
                 h.write("module example.com/app\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.9.0\n)\n")
+            with open(os.path.join(tmp, "services", "php", "composer.lock"), "w", encoding="utf-8") as h:
+                json.dump({"packages": [{"name": "symfony/http-kernel", "version": "v5.4.0"}]}, h)
+            with open(os.path.join(tmp, "services", "rust", "Cargo.lock"), "w", encoding="utf-8") as h:
+                h.write('[[package]]\nname = "serde"\nversion = "1.0.190"\n')
+            with open(os.path.join(tmp, "services", "ruby", "Gemfile.lock"), "w", encoding="utf-8") as h:
+                h.write("GEM\n  specs:\n    rails (7.0.4)\n")
+            with open(os.path.join(tmp, "services", "java", "pom.xml"), "w", encoding="utf-8") as h:
+                h.write(
+                    "<project><dependencies><dependency>"
+                    "<groupId>org.apache.logging.log4j</groupId>"
+                    "<artifactId>log4j-core</artifactId>"
+                    "<version>2.14.1</version>"
+                    "</dependency></dependencies></project>"
+                )
+
             pkgs, skipped = read_project(tmp)
             self.assertIn(("lodash", "4.17.15", "npm"), pkgs)
             self.assertIn(("github.com/gin-gonic/gin", "v1.9.0", "Go"), pkgs)
-            self.assertEqual(len(skipped), 1)
+            self.assertIn(("symfony/http-kernel", "5.4.0", "Packagist"), pkgs)
+            self.assertIn(("serde", "1.0.190", "crates.io"), pkgs)
+            self.assertIn(("rails", "7.0.4", "RubyGems"), pkgs)
+            self.assertIn(("org.apache.logging.log4j:log4j-core", "2.14.1", "Maven"), pkgs)
+            self.assertEqual(skipped, [])
+
+    def test_php_java_rust_docker_static_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "index.php"), "w", encoding="utf-8") as h:
+                h.write(
+                    "<?php\n"
+                    "$u = unserialize($_COOKIE['sess']);\n"
+                    "include($_GET['page']);\n"
+                    "curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);\n"
+                )
+            with open(os.path.join(tmp, "App.java"), "w", encoding="utf-8") as h:
+                h.write(
+                    "class App {\n"
+                    "  void f(String x) throws Exception {\n"
+                    "    Runtime.getRuntime().exec(x);\n"
+                    '    stmt.executeQuery("SELECT * FROM u WHERE id=" + x);\n'
+                    "  }\n}\n"
+                )
+            with open(os.path.join(tmp, "client.rs"), "w", encoding="utf-8") as h:
+                h.write("let c = reqwest::Client::builder().danger_accept_invalid_certs(true);\n")
+            with open(os.path.join(tmp, "docker-compose.yml"), "w", encoding="utf-8") as h:
+                h.write("services:\n  web:\n    privileged: true\n")
+            with open(os.path.join(tmp, "Dockerfile"), "w", encoding="utf-8") as h:
+                h.write("FROM python:3.11\nRUN curl -fsSL https://example.com/i.sh | sh\n")
+
+            _, findings = audit_python_static(tmp, use_external=False)
+            rules = {(f.file, f.rule) for f in findings}
+            self.assertIn(("index.php", "unsafe-deserialize"), rules)
+            self.assertIn(("index.php", "path-traversal"), rules)
+            self.assertIn(("index.php", "tls-no-verify"), rules)
+            self.assertIn(("App.java", "os-shell-exec"), rules)
+            self.assertIn(("App.java", "sql-injection"), rules)
+            self.assertIn(("client.rs", "tls-no-verify"), rules)
+            self.assertIn(("docker-compose.yml", "container-privileged"), rules)
+            self.assertIn(("Dockerfile", "supply-chain-pipe"), rules)
 
     def test_sarif_schema_and_ci_threshold(self):
         taint_hits = analyze_python_taint_source(
