@@ -1,28 +1,29 @@
 # CVEngine
 
-I'll cut the bullshit, this is a long term project of mine. Started as a CLI tool aimed at sysadmins and homelabbers that checks what's installed on your machine against known vulnerabilities — now it also audits full repositories (secrets, dataflow taint tracing, static security across languages, verified ReDoS, dynamic crash hunting, and lockfile CVEs) and exports reports ready for tickets, CI pipelines, or security advisories.
+I'll cut the bullshit, this is a long term project of mine. Started as a CLI tool aimed at sysadmins and homelabbers that checks what's installed on your machine against known vulnerabilities aand now it also audits full repositories (secrets, dataflow taint tracing, static security across languages, verified ReDoS, dynamic crash hunting, lockfile CVEs and so much more fancy shit) and export reports ready for tickets, CI pipelines or hell security advisories !!
 
 **DISCLAIMER:** This project is for a strong majority made by hand, but AI assistance is present on the more so complex parts (Claude from Anthropic)
+**UPDATE AS OF 07-12-2026:** It is now for a good part done by 2 AI models by 2 different companies. The core engineering and choices are still at it's core by me. Though I'll put it straight its for a good chunk Vibe-Coded. Like I said tho it's not another "Code me insane scanner make no mistakes" no, I did my research. I poked at the areas myself and ensured everything went according my way.
 
 ## What it does
 
-- **Installed package scanning** — finds packages on your machine (`pip`, `npm`, `apt`, `rpm`), checks them against [OSV.dev](https://osv.dev), scores them with CVSS (grey to blood red), and shows the fix version (green dot) when one exists.
-- **Project & monorepo dependency scanning** — recursively reads lockfiles and manifests across 7 ecosystems (`PyPI`, `npm`, `Packagist/PHP`, `Go`, `crates.io/Rust`, `RubyGems`, `Maven/Java`).
-- **Dynamic crash hunting (`hunt`)** — stress-tests Python functions and class methods with deterministic edge-case seeds + Hypothesis in isolated subprocesses, shrinks crashes to minimal repros, deduplicates them, and explains root cause + fix.
-- **Full 5-stage repo audit (`audit`)** — combines secrets detection, Python taint/dataflow analysis, multi-language static auditing, empirical ReDoS verification, dynamic hunting, and dependency CVE checks in one command.
-- **Report & CI exports** — outputs Markdown/JSON audit reports (`--out`), GHSA/CVE disclosure drafts (`--advisory`), SARIF 2.1.0 for GitHub Code Scanning/SIEM (`--sarif`), and CI severity gating (`--fail-on`).
+- **Installed package scanning:** finds packages on your machine (`pip`, `npm`, `apt`, `rpm`), checks them against [OSV.dev](https://osv.dev), scores them with CVSS (grey to blood red), and shows the fix version (green dot) when one exists.
+- **Project & monorepo dependency scanning** it recursively reads lockfiles and manifests across 7 ecosystems (`PyPI`, `npm`, `Packagist/PHP`, `Go`, `crates.io/Rust`, `RubyGems`, `Maven/Java`).
+- **Dynamic crash hunting (`hunt`):** Stress-tests Python functions and class methods with deterministic edge-case seeds + Hypothesis in isolated subprocesses, shrinks crashes to minimal repros, deduplicates them, and explains root cause + fix.
+- **Full 5-stage repo audit (`audit`):** Combines secrets detection, Python taint/dataflow analysis, multi-language static auditing, empirical ReDoS verification, dynamic hunting, and dependency CVE checks in one command.
+- **Report & CI exports:** Outputs Markdown/JSON audit reports (`--out`), GHSA/CVE disclosure drafts (`--advisory`), SARIF 2.1.0 for GitHub Code Scanning/SIEM (`--sarif`), and CI severity gating (`--fail-on`).
 
 ## What it can scan
 
 | Target / Ecosystem | Works on | Status |
 |---|---|---|
-| `pip` / `npm` (global) | Windows, Linux, macOS | Working |
+| `pip` / `npm` (global) | Windows, Linux, macOS | Working  |
 | `apt` | Ubuntu, Debian | Working |
-| `rpm` | Rocky, AlmaLinux | Written (untested on live box) |
-| Project Folder / Lockfiles | Windows, Linux, macOS | Working — Python (`requirements.txt`, `poetry.lock`, `Pipfile.lock`, `uv.lock`), Node (`package-lock.json`, `package.json`), PHP (`composer.lock`, `composer.json`), Go (`go.mod`), Rust (`Cargo.lock`), Ruby (`Gemfile.lock`), Java (`pom.xml`) |
-| Static & Taint Audit | Windows, Linux, macOS | Working — Python (AST taint + sinks), JS/TS, PHP, Go, Java, Rust, Docker/Compose (+ auto-wraps `bandit` & `semgrep` if installed) |
-| Dynamic Crash Hunt | Windows, Linux, macOS | Working — Python (Hypothesis + stress seeds) |
-| Fedora, Arch / AUR | Linux | Not supported yet (OSV doesn't cover them) |
+| `rpm` | Rocky, AlmaLinux | Written but don't fully trust it (untested on live box) |
+| Project Folder / Lockfiles | Windows, Linux, macOS | Working. Python (`requirements.txt`, `poetry.lock`, `Pipfile.lock`, `uv.lock`), Node (`package-lock.json`, `package.json`), PHP (`composer.lock`, `composer.json`), Go (`go.mod`), Rust (`Cargo.lock`), Ruby (`Gemfile.lock`), Java (`pom.xml`) had to go full fuckin fledged >:) |
+| Static & Taint Audit | Windows, Linux, macOS | Working !! Python (AST taint + sinks), JS/TS, PHP, Go, Java, Rust, Docker/Compose (+ auto-wraps `bandit` & `semgrep` if installed) |
+| Dynamic Crash Hunt | Windows, Linux, macOS | Working. Python (Hypothesis + stress seeds) |
+| Fedora, Arch / AUR | Linux | Not supported yet (OSV doesn't cover them so too bad too bad.) |
 
 ## Install
 
@@ -48,29 +49,29 @@ cvng
 ```bash
 cvng django 3.0.0
 ```
-Queries OSV.dev directly for that package + version and prints every advisory with its CVSS score.
+Queries OSV.dev directly (internet required !!) for that package + version and prints every advisory with its CVSS score.
 
 ### 3. Hunt Mode (Dynamic Crash & Edge-Case Testing)
 ```bash
 cvng hunt <local-path-or-git-url>
 cvng hunt <local-path-or-git-url> --examples 100
 ```
-How it works:
-1. Resolves a local folder or shallow-clones a git URL into a temporary directory (deleted automatically after).
+How it works boiled down:
+1. Resolves a local folder or shallow-clones a git URL into a temporary directory (deleted automatically after, personal touch considering storage is shit on my G16 and M1 AIR).
 2. Parses `.py` files with Python's AST to find testable public functions and class methods (skipping tests, benchmarks, and functions with destructive shell/file side effects).
 3. Runs each target inside an isolated subprocess with deterministic parser stress seeds (deep nesting, null bytes, path traversal strings, surrogates, invalid UTF-8) followed by Hypothesis fuzzing.
-4. Shrinks failing inputs to minimal repros, deduplicates crashes hitting the same `(exception, file, line)`, and assigns a CWE, CVSS 3.1 vector, root cause, and fix hint.
+4. Shrinks failing inputs to minimal repros, deduplicates crashes hitting the same `(exception, file, line)`, and assigns a CWE, CVSS 3.1 vector, root cause and fix hint.
 
 ### 4. Full Repo Audit (5-Stage Pipeline)
 ```bash
 cvng audit <local-path-or-git-url>
 ```
 Runs 5 stages in one pass:
-1. **Secrets Scan** — detects private keys, AWS/GitHub/Slack/Stripe/Google keys, JWTs, and hardcoded credentials (masks values and filters placeholders).
-2. **Python Taint / Dataflow Analysis** — tracks untrusted sources (parameters, `request.*`, `sys.argv`, `os.environ`) through variables, string formatting, and `os.path.join`/`Path /` into dangerous sinks (`open`, `subprocess`, `eval`, `pickle`/`yaml`, SQL `.execute`, `requests`, `Markup`, XML, `re.*`), while respecting sanitizers (`os.path.basename`, `commonpath`, `shlex.quote`, `int()`, `html.escape`, `re.escape`). Prints the exact `source -> var -> sink` trace.
-3. **Multi-Language Static Security & Empirical ReDoS Verification** — audits Python, JS/TS, PHP, Go, Java, Rust, and Docker/Compose files. Any flagged ReDoS regex is empirically timed in an isolated subprocess across growing input lengths to confirm real super-linear backtracking and eliminate false positives.
-4. **Dynamic Crash Hunt** — runs Hypothesis + stress seeds against Python targets.
-5. **Dependency CVE Check** — recursively scans all supported lockfiles/manifests in the repo and queries OSV.dev.
+1. **Secrets Scan:** Detects private keys, AWS/GitHub/Slack/Stripe/Google keys, JWTs, and hardcoded credentials (masks values and filters placeholders, also if you hardcode any of these I think thats on you gang...)
+2. **Python Taint / Dataflow Analysis:** Tracks untrusted sources (parameters, `request.*`, `sys.argv`, `os.environ`) through variables, string formatting, and `os.path.join`/`Path /` into dangerous sinks (`open`, `subprocess`, `eval`, `pickle`/`yaml`, SQL `.execute`, `requests`, `Markup`, XML, `re.*`), while respecting sanitizers (`os.path.basename`, `commonpath`, `shlex.quote`, `int()`, `html.escape`, `re.escape`). Prints the exact `source -> var -> sink` trace.
+3. **Multi-Language Static Security & Empirical ReDoS Verification:** Audits Python, JS/TS, PHP, Go, Java, Rust, and Docker/Compose files. Any flagged ReDoS regex is empirically timed in an isolated subprocess across growing input lengths to confirm real super-linear backtracking and eliminate false positives.
+4. **Dynamic Crash Hunt:** Runs Hypothesis + stress seeds against Python targets.
+5. **Dependency CVE Check:** Recursively scans all supported lockfiles/manifests in the repo and queries OSV.dev.
 
 ### 5. Exports & CI Gating Flags
 ```bash
@@ -93,11 +94,11 @@ cvng audit <path-or-url> --no-deps
 
 ## Module Layout
 
-Everything is kept flat and modular — one file per job:
+Everything is kept flat and modular, one file per job, modularity is king:
 
 | File | What it does |
 |---|---|
-| `cvengine.py` | CLI entrypoint, arg parsing, and top-level flow |
+| `cvengine.py` | CLI entrypoint, arg parsing, and top level flow |
 | `menu.py` | Cross-platform arrow-key menus (`questionary`) |
 | `discover.py` | Plugin registry (`DISCOVERERS`) for installed `pip`, `npm`, `apt`, `rpm` packages |
 | `project.py` | Recursive lockfile/manifest readers (`READERS`) across 7 ecosystems |
@@ -122,11 +123,11 @@ Everything is kept flat and modular — one file per job:
 python3 -m unittest discover -s tests -v
 ```
 
-## Heads up
+## Heads up !!!!
 
 - Dependency lookups (`cvng`, `cvng <pkg> <ver>`, and stage 5 of `audit`) need internet for OSV.dev. Use `--no-deps` on `audit` to run 100% offline.
-- A crash or static hit isn't automatically a CVE — always verify the trust boundary manually before filing any advisory.
-- It's a long term project, expect rough edges while it grows. komt goed
+- A crash or static hit isn't automatically a CVE !! Always verify the trust boundary manually before filing any advisory. Don't be a Skiddie that makes someone like Linus rage quit.
+- It's a long term project, expect rough edges while it grows. komt goed ^^
 
 
-**The structure of this README is also provided by claude as I am no .MD connoisseur, I am transperant with my AI usage so yk what is done by who**
+**The structure of this README is also provided by Claude and Gemini Neon as I am no .MD connoisseur, I am transperant with my AI usage so yk what is done by who, main README struture done by NEON, writing assistance too on the technical aspects. But human at it's core for me. Like I said. Engineering issue.**
