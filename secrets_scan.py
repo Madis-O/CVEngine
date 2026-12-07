@@ -4,9 +4,11 @@ from collections import namedtuple
 import os
 import re
 
+from explain import rule_metadata
+
 SecretFinding = namedtuple(
     "SecretFinding",
-    ["rule", "file", "line", "match", "score", "cause", "fix"],
+    ["rule", "cwe", "vector", "file", "line", "match", "score", "cause", "fix"],
 )
 
 SKIP_DIRS = {
@@ -127,13 +129,16 @@ def scan_secrets(repo_path):
                     raw = match.group(1) if match.lastindex else match.group(0)
                     if rule == "generic-secret-assign" and _looks_placeholder(raw):
                         continue
+                    cwe, vector, cvss = rule_metadata(rule)
                     findings.append(
                         SecretFinding(
                             rule=rule,
+                            cwe=cwe,
+                            vector=vector,
                             file=rel_path,
                             line=line_no,
                             match=_mask(raw),
-                            score=score,
+                            score=cvss,
                             cause=cause,
                             fix=fix,
                         )

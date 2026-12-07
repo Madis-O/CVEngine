@@ -2,6 +2,8 @@
 # Ties all defensive scanners together into one pass over a local or cloned repo.
 from datetime import datetime, timezone
 import os
+import shutil
+import subprocess
 
 from discover import DiscoverError
 from hunt import HuntError, _rmtree_force, hunt_python, resolve_target
@@ -51,6 +53,23 @@ def _audit_deps(repo_path):
     return {"scanned": len(packages) - failed, "findings": vulns_out, "note": note}
 
 
+def _repo_meta(repo_path):
+    meta = {"commit": "", "remote": ""}
+    git = shutil.which("git")
+    if not git or not os.path.exists(os.path.join(repo_path, ".git")):
+        return meta
+    for key, args in (
+        ("commit", [git, "-C", repo_path, "rev-parse", "--short", "HEAD"]),
+        ("remote", [git, "-C", repo_path, "remote", "get-url", "origin"]),
+    ):
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=5, check=True)
+            meta[key] = proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return meta
+
+
 def audit_repo(source, max_examples=50, check_deps=True, on_status=None):
     def notify(msg):
         if on_status:
@@ -59,6 +78,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None):
     notify("CVEngine ][ resolving target ...")
     repo_path, is_temp = resolve_target(source)
     try:
+        meta = _repo_meta(repo_path)
         notify("CVEngine ][ 1/4 scanning for secrets ...")
         secret_files, secrets = scan_secrets(repo_path)
 
@@ -90,6 +110,8 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None):
         return {
             "target": source,
             "path": os.path.basename(repo_path) if not is_temp else source,
+            "commit": meta["commit"],
+            "remote": meta["remote"],
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             "secrets": {"scanned": secret_files, "findings": secrets},
             "static": {"scanned": static_files, "findings": static_findings},

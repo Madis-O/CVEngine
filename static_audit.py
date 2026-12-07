@@ -1,15 +1,18 @@
-#Static_audit.py  Offline Python AST security sink analyzer (+ optional Bandit wrapper)
-# Flags risky sinks like eval/exec, unsafe deserialization, shell=True, SQL formatting, TLS verify=False, weak crypto, and ZipSlip.
+#Static_audit.py  Offline Python AST security sink + ReDoS analyzer (+ Bandit & multi-language Semgrep wrappers)
+# Flags risky sinks, XXE, ReDoS regexes (Python + JS/TS), and auto-wraps Bandit and Semgrep when installed.
 import ast
 from collections import namedtuple
 import json
 import os
+import re
 import shutil
 import subprocess
 
+from explain import cvss_score, rule_metadata
+
 StaticFinding = namedtuple(
     "StaticFinding",
-    ["rule", "file", "line", "code", "score", "cause", "fix"],
+    ["rule", "cwe", "vector", "file", "line", "code", "score", "cause", "fix"],
 )
 
 SKIP_DIRS = {
@@ -18,6 +21,32 @@ SKIP_DIRS = {
 }
 
 SQL_KEYWORDS = ("select ", "insert ", "update ", "delete ", "drop ", "union ")
+RE_FUNCS = {"re.compile", "re.match", "re.search", "re.fullmatch", "re.findall", "re.finditer", "re.sub", "re.split"}
+
+# Nested quantifiers like (a+)+, (\w+)*, (.*x){2,} or overlapping alternation under repetition
+REDOS_NESTED = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\s*\d+\s*,)")
+REDOS_ALT_REPEAT = re.compile(r"\((?:[^()|\\]|\\.)+\|(?:[^()|\\]|\\.)+\)\s*(?:[+*]|\{\s*[2-9]\d*\s*,)")
+JS_REGEX_LIT = re.compile(r"(?<![:\w/])/(?![/*])((?:\\.|[^/\\\r\n])+)/[gimsuy]*")
+JS_NEW_REGEXP = re.compile(r"""new\s+RegExp\(\s*['"]((?:\\.|[^'"\\\r\n])+)['"]""")
+
+
+def is_redos_pattern(pattern):
+    if not pattern or len(pattern) > 500:
+        return False
+    if REDOS_NESTED.search(pattern):
+        return True
+    match = REDOS_ALT_REPEAT.search(pattern)
+    if match:
+        inner = match.group(0).split(")")[0][1:]
+        branches = [b.strip() for b in inner.split("|") if b.strip()]
+        # Flag if any branch is a prefix/subset of another or uses broad wildcards
+        if any(b in (".", ".*", ".+", "\\w", "\\w+", "\\s", "\\S", "\\d") for b in branches):
+            return True
+        for i, a in enumerate(branches):
+            for j, b in enumerate(branches):
+                if i != j and (a == b or b.startswith(a)):
+                    return True
+    return False
 
 
 def _call_name(node):
@@ -59,12 +88,17 @@ def _is_dynamic_sql(expr):
     return False
 
 
+def _make_finding(rule, rel_path, lineno, code, cause, fix):
+    cwe, vector, score = rule_metadata(rule)
+    return StaticFinding(rule, cwe, vector, rel_path, lineno, code, score, cause, fix)
+
+
 def _audit_ast(tree, rel_path, lines):
     findings = []
 
-    def add(rule, lineno, score, cause, fix):
+    def add(rule, lineno, cause, fix):
         code = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
-        findings.append(StaticFinding(rule, rel_path, lineno, code, score, cause, fix))
+        findings.append(_make_finding(rule, rel_path, lineno, code, cause, fix))
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -74,7 +108,6 @@ def _audit_ast(tree, rel_path, lines):
                 add(
                     "code-exec",
                     node.lineno,
-                    8.5,
                     f"Dynamic code execution via {name}()",
                     "Avoid eval/exec on untrusted input; use ast.literal_eval() or explicit parsing",
                 )
@@ -82,7 +115,6 @@ def _audit_ast(tree, rel_path, lines):
                 add(
                     "unsafe-deserialize",
                     node.lineno,
-                    8.5,
                     f"Unsafe deserialization via {name}() allows arbitrary code execution",
                     "Use JSON or a safe schema-validated format instead of pickle/marshal",
                 )
@@ -98,7 +130,6 @@ def _audit_ast(tree, rel_path, lines):
                     add(
                         "unsafe-yaml",
                         node.lineno,
-                        8.0,
                         f"{name}() without SafeLoader can instantiate arbitrary Python objects",
                         "Use yaml.safe_load() or pass Loader=yaml.SafeLoader",
                     )
@@ -106,7 +137,6 @@ def _audit_ast(tree, rel_path, lines):
                 add(
                     "os-shell-exec",
                     node.lineno,
-                    8.0,
                     f"Shell command execution via {name}()",
                     "Use subprocess.run([...], shell=False) with an explicit argument list",
                 )
@@ -114,7 +144,6 @@ def _audit_ast(tree, rel_path, lines):
                 add(
                     "subprocess-shell",
                     node.lineno,
-                    8.0,
                     f"{name}() invoked with shell=True",
                     "Pass command arguments as a list with shell=False to prevent command injection",
                 )
@@ -122,7 +151,6 @@ def _audit_ast(tree, rel_path, lines):
                 add(
                     "sql-injection",
                     node.lineno,
-                    8.5,
                     "SQL query built with string formatting/concatenation",
                     "Use parameterized queries (e.g. cursor.execute(sql, params)) instead of string formatting",
                 )
@@ -130,7 +158,6 @@ def _audit_ast(tree, rel_path, lines):
                 add(
                     "tls-no-verify",
                     node.lineno,
-                    7.0,
                     f"TLS certificate verification disabled (verify=False) in {name}()",
                     "Remove verify=False or point verify to a valid CA bundle",
                 )
@@ -138,7 +165,6 @@ def _audit_ast(tree, rel_path, lines):
                 add(
                     "weak-hash",
                     node.lineno,
-                    4.5,
                     f"Weak hash algorithm {name}()",
                     "Use SHA-256/SHA-3 for integrity, or argon2/bcrypt/scrypt for passwords",
                 )
@@ -146,7 +172,6 @@ def _audit_ast(tree, rel_path, lines):
                 add(
                     "insecure-temp",
                     node.lineno,
-                    6.0,
                     "tempfile.mktemp() is vulnerable to race conditions (TOCTOU)",
                     "Use tempfile.NamedTemporaryFile() or tempfile.mkstemp()",
                 )
@@ -154,7 +179,6 @@ def _audit_ast(tree, rel_path, lines):
                 add(
                     "archive-extractall",
                     node.lineno,
-                    7.0,
                     f"{name}() without path validation/filter (potential ZipSlip / TarSlip path traversal)",
                     "Validate archive member paths stay inside destination dir (or pass filter='data' in Python 3.12+)",
                 )
@@ -162,12 +186,56 @@ def _audit_ast(tree, rel_path, lines):
                 add(
                     "tls-unverified-ctx",
                     node.lineno,
-                    7.0,
                     "Unverified SSL context disables certificate validation",
                     "Use ssl.create_default_context()",
                 )
+            elif (
+                name in ("xml.etree.ElementTree.parse", "xml.etree.ElementTree.fromstring", "xml.dom.minidom.parse", "xml.dom.minidom.parseString")
+                or (name.endswith("XMLParser") and _is_const_bool(_kwarg(node, "resolve_entities"), True))
+            ):
+                add(
+                    "xxe-xml",
+                    node.lineno,
+                    f"XML parsing via {name}() may be vulnerable to XXE / entity expansion",
+                    "Use defusedxml or disable DTD/entity resolution (resolve_entities=False)",
+                )
+            elif name in RE_FUNCS and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                if is_redos_pattern(node.args[0].value):
+                    add(
+                        "redos-regex",
+                        node.lineno,
+                        f"Regex in {name}() has nested quantifiers or overlapping alternation (ReDoS risk)",
+                        "Rewrite the regex without nested quantifiers, use possessive/atomic groups, or cap input length",
+                    )
 
     return findings
+
+
+def _audit_js_redos(rel_path, lines):
+    findings = []
+    for lineno, line in enumerate(lines, 1):
+        for regex in (JS_REGEX_LIT, JS_NEW_REGEXP):
+            for match in regex.finditer(line):
+                if is_redos_pattern(match.group(1)):
+                    findings.append(
+                        _make_finding(
+                            "redos-regex",
+                            rel_path,
+                            lineno,
+                            line.strip(),
+                            "JavaScript/TypeScript regex has nested quantifiers or overlapping alternation (ReDoS risk)",
+                            "Rewrite the regex without nested quantifiers or bound input length before matching",
+                        )
+                    )
+                    break
+    return findings
+
+
+def _safe_rel(raw_file, repo_path):
+    try:
+        return os.path.relpath(raw_file, repo_path) if raw_file else ""
+    except ValueError:
+        return raw_file
 
 
 def _run_bandit(repo_path):
@@ -185,21 +253,25 @@ def _run_bandit(repo_path):
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return []
 
-    sev_scores = {"HIGH": 8.0, "MEDIUM": 6.0, "LOW": 3.5}
+    sev_vectors = {
+        "HIGH": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:L",
+        "MEDIUM": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N",
+        "LOW": "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:L/I:N/A:N",
+    }
     findings = []
     for item in data.get("results", []):
-        raw_file = item.get("filename", "")
-        try:
-            rel_path = os.path.relpath(raw_file, repo_path) if raw_file else ""
-        except ValueError:
-            rel_path = raw_file
+        vec = sev_vectors.get(item.get("issue_severity", "LOW"), sev_vectors["LOW"])
+        cwe_id = (item.get("issue_cwe") or {}).get("id")
+        cwe = f"CWE-{cwe_id}" if cwe_id else "CWE-20"
         findings.append(
             StaticFinding(
                 rule=f"bandit:{item.get('test_id', 'B000')}",
-                file=rel_path,
+                cwe=cwe,
+                vector=vec,
+                file=_safe_rel(item.get("filename", ""), repo_path),
                 line=item.get("line_number", 0),
                 code=(item.get("code") or "").strip().splitlines()[0] if item.get("code") else "",
-                score=sev_scores.get(item.get("issue_severity", "LOW"), 4.0),
+                score=cvss_score(vec),
                 cause=item.get("issue_text", "Bandit security finding"),
                 fix=item.get("more_info", "Review Bandit recommendation and harden sink"),
             )
@@ -207,7 +279,56 @@ def _run_bandit(repo_path):
     return findings
 
 
-def audit_python_static(repo_path, use_bandit=True):
+def _run_semgrep(repo_path):
+    semgrep = shutil.which("semgrep")
+    if semgrep is None:
+        return []
+    try:
+        proc = subprocess.run(
+            [semgrep, "--config", "auto", "--json", "--quiet", repo_path],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        data = json.loads(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return []
+
+    sev_vectors = {
+        "ERROR": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+        "WARNING": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N",
+        "INFO": "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:L/I:N/A:N",
+    }
+    findings = []
+    for item in data.get("results", []):
+        extra = item.get("extra") or {}
+        meta = extra.get("metadata") or {}
+        raw_cwe = meta.get("cwe")
+        if isinstance(raw_cwe, list) and raw_cwe:
+            cwe = str(raw_cwe[0]).split(":")[0].strip()
+        elif isinstance(raw_cwe, str) and raw_cwe:
+            cwe = raw_cwe.split(":")[0].strip()
+        else:
+            cwe = "CWE-20"
+        vec = sev_vectors.get(extra.get("severity", "WARNING"), sev_vectors["WARNING"])
+        rule_short = item.get("check_id", "semgrep").split(".")[-1]
+        findings.append(
+            StaticFinding(
+                rule=f"semgrep:{rule_short}",
+                cwe=cwe,
+                vector=vec,
+                file=_safe_rel(item.get("path", ""), repo_path),
+                line=(item.get("start") or {}).get("line", 0),
+                code=(extra.get("lines") or "").strip().splitlines()[0] if extra.get("lines") else "",
+                score=cvss_score(vec),
+                cause=extra.get("message", "Semgrep security finding"),
+                fix=extra.get("fix") or "Review Semgrep finding and remediate the vulnerable pattern",
+            )
+        )
+    return findings
+
+
+def audit_python_static(repo_path, use_external=True):
     repo_path = os.path.abspath(repo_path)
     findings = []
     scanned = 0
@@ -215,25 +336,36 @@ def audit_python_static(repo_path, use_bandit=True):
     for dirpath, dirnames, filenames in os.walk(repo_path):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
         for filename in sorted(filenames):
-            if not filename.endswith(".py") or filename.startswith("test_") or filename.endswith("_test.py"):
+            if filename.startswith("test_") or filename.endswith("_test.py"):
                 continue
             full_path = os.path.join(dirpath, filename)
-            try:
-                with open(full_path, encoding="utf-8", errors="replace") as handle:
-                    source = handle.read()
-                tree = ast.parse(source, filename=full_path)
-            except (OSError, SyntaxError):
-                continue
-
-            scanned += 1
             rel_path = os.path.relpath(full_path, repo_path)
-            findings.extend(_audit_ast(tree, rel_path, source.splitlines()))
 
-    if use_bandit:
+            if filename.endswith(".py"):
+                try:
+                    with open(full_path, encoding="utf-8", errors="replace") as handle:
+                        source = handle.read()
+                    tree = ast.parse(source, filename=full_path)
+                except (OSError, SyntaxError):
+                    continue
+                scanned += 1
+                findings.extend(_audit_ast(tree, rel_path, source.splitlines()))
+            elif filename.endswith((".js", ".ts", ".mjs", ".cjs")):
+                try:
+                    with open(full_path, encoding="utf-8", errors="replace") as handle:
+                        lines = handle.readlines()
+                except OSError:
+                    continue
+                scanned += 1
+                findings.extend(_audit_js_redos(rel_path, lines))
+
+    if use_external:
         existing = {(f.file, f.line) for f in findings}
-        for item in _run_bandit(repo_path):
-            if (item.file, item.line) not in existing:
-                findings.append(item)
+        for runner in (_run_bandit, _run_semgrep):
+            for item in runner(repo_path):
+                if (item.file, item.line) not in existing:
+                    findings.append(item)
+                    existing.add((item.file, item.line))
 
     findings.sort(key=lambda f: (-f.score, f.file, f.line))
     return scanned, findings

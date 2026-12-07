@@ -19,7 +19,7 @@ from explain import explain_crash
 
 Finding = namedtuple(
     "Finding",
-    ["func", "exc_type", "exc_msg", "repro", "file", "line", "code", "score", "cause", "fix"],
+    ["func", "exc_type", "exc_msg", "repro", "file", "line", "code", "score", "cwe", "vector", "cause", "fix"],
 )
 
 SKIP_DIRS = {
@@ -252,7 +252,7 @@ def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout
             timeout=timeout_sec,
         )
     except subprocess.TimeoutExpired:
-        score, cause, fix = explain_crash("TimeoutError", f"exceeded {timeout_sec}s wall timeout")
+        score, cwe, vector, cause, fix = explain_crash("TimeoutError", f"exceeded {timeout_sec}s wall timeout")
         return Finding(
             func=f"{mod_name}.{func_name}",
             exc_type="TimeoutError",
@@ -262,13 +262,15 @@ def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout
             line=0,
             code="",
             score=score,
+            cwe=cwe,
+            vector=vector,
             cause=cause,
             fix=fix,
         ), None
 
     sig = _crash_signal(proc.returncode)
     if sig:
-        score, cause, fix = explain_crash(sig, f"terminated by {sig}")
+        score, cwe, vector, cause, fix = explain_crash(sig, f"terminated by {sig}")
         return Finding(
             func=f"{mod_name}.{func_name}",
             exc_type=sig,
@@ -278,6 +280,8 @@ def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout
             line=0,
             code="",
             score=score,
+            cwe=cwe,
+            vector=vector,
             cause=cause,
             fix=fix,
         ), None
@@ -300,7 +304,7 @@ def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout
     line_no = crash.get("line") or 0
     code = _read_source_line(file_path, line_no)
     rel_file = _safe_relpath(file_path, repo_path)
-    score, cause, fix = explain_crash(crash["exc_type"], crash["exc_msg"], code)
+    score, cwe, vector, cause, fix = explain_crash(crash["exc_type"], crash["exc_msg"], code)
     return Finding(
         func=f"{mod_name}.{func_name}",
         exc_type=crash["exc_type"],
@@ -310,6 +314,8 @@ def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout
         line=line_no,
         code=code,
         score=score,
+        cwe=cwe,
+        vector=vector,
         cause=cause,
         fix=fix,
     ), None

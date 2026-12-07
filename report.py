@@ -34,14 +34,15 @@ def hunt_failed(error):
     print(f"Hunt failed for {error.target}: {error.reason}")
 
 
-def audit_report(result, exported_path=None):
+def audit_report(result, exported_path=None, advisory_path=None):
     secrets = result["secrets"]["findings"]
     static = result["static"]["findings"]
     crashes = result["hunt"]["findings"]
     deps = result["deps"]["findings"]
     total = len(secrets) + len(static) + len(crashes) + len(deps)
 
-    print(f"Audit complete for {result['target']}")
+    commit = f" @ {result['commit']}" if result.get("commit") else ""
+    print(f"Audit complete for {result['target']}{commit}")
     print(
         f"  {len(secrets)} secrets | {len(static)} static | "
         f"{len(crashes)} dynamic crashes | {len(deps)} vulnerable deps"
@@ -55,7 +56,7 @@ def audit_report(result, exported_path=None):
             print()
             print(f"=== Secrets ({len(secrets)}) ===")
             for f in secrets:
-                tag = paint(f"[{f.score:.1f}] {f.rule}", f.score)
+                tag = paint(f"[{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
                 print(f"{tag}  {f.file}:{f.line} ({f.match})")
                 print(f"  cause : {f.cause}")
                 print(f"  fix   : {f.fix}")
@@ -64,7 +65,7 @@ def audit_report(result, exported_path=None):
             print()
             print(f"=== Static Security ({len(static)}) ===")
             for f in static:
-                tag = paint(f"[{f.score:.1f}] {f.rule}", f.score)
+                tag = paint(f"[{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
                 print(f"{tag}  {f.file}:{f.line}")
                 if f.code:
                     print(f"  code  : {f.code}")
@@ -75,7 +76,7 @@ def audit_report(result, exported_path=None):
             print()
             print(f"=== Dynamic Crashes ({len(crashes)}) ===")
             for f in crashes:
-                tag = paint(f"[{f.score:.1f}] {f.exc_type}", f.score)
+                tag = paint(f"[{f.score:.1f}] {f.exc_type} ({f.cwe})", f.score)
                 loc = f"{f.file}:{f.line}" if f.line else f.file
                 print(f"{tag}  {f.func} ({loc})")
                 print(f"  repro : {f.repro}")
@@ -104,6 +105,8 @@ def audit_report(result, exported_path=None):
     if exported_path:
         print()
         print(f"Report written to {exported_path}")
+    if advisory_path:
+        print(f"GHSA/CVE advisory draft written to {advisory_path}")
 
 
 def hunt_report(tested, findings, skipped=None, show_skipped=5):
@@ -114,7 +117,7 @@ def hunt_report(tested, findings, skipped=None, show_skipped=5):
         print(f"Tested {tested} targets, {len(findings)} unique {noun}")
         for item in findings:
             print()
-            tag = paint(f"[{item.score:.1f}] {item.exc_type}", item.score)
+            tag = paint(f"[{item.score:.1f}] {item.exc_type} ({item.cwe})", item.score)
             loc = f"{item.file}:{item.line}" if item.line else item.file
             print(f"{tag}  {item.func} ({loc})")
             print(f"  repro : {item.repro}")
