@@ -4,7 +4,9 @@ import argparse
 import os
 import sys
 import report
+from audit import audit_repo
 from discover import DISCOVERERS, DiscoverError
+from export import export_report
 from hunt import HuntError, hunt_repo
 from menu import choose_folder, choose_repo, choose_scan
 from osv import OSVError, check_reachable, query_many, query_package
@@ -32,11 +34,31 @@ def run_hunt(target, max_examples=50):
     report.hunt_report(tested, findings, skipped)
 
 
+def run_audit(target, max_examples=50, check_deps=True, out_path=None):
+    try:
+        result = audit_repo(
+            target,
+            max_examples=max_examples,
+            check_deps=check_deps,
+            on_status=report.status,
+        )
+    except HuntError as error:
+        report.clear_status()
+        report.hunt_failed(error)
+        raise SystemExit(1)
+    finally:
+        report.clear_status()
+    exported = export_report(result, out_path) if out_path else None
+    report.audit_report(result, exported_path=exported)
+
+
 def run():
     parser = argparse.ArgumentParser()
     parser.add_argument("package", nargs="?")
     parser.add_argument("version", nargs="?")
     parser.add_argument("--examples", type=int, default=50)
+    parser.add_argument("--out", help="Write audit report to a .md or .json file")
+    parser.add_argument("--no-deps", action="store_true", help="Skip OSV dependency check during audit")
     args = parser.parse_args()
 
     if args.package == "hunt":
@@ -45,12 +67,23 @@ def run():
         run_hunt(args.version, max_examples=args.examples)
         raise SystemExit
 
+    if args.package == "audit":
+        if args.version is None:
+            parser.error("repo path or git URL is required with audit")
+        run_audit(args.version, max_examples=args.examples, check_deps=not args.no_deps, out_path=args.out)
+        raise SystemExit
+
     if args.package is None:
         source = choose_scan()
         if source == "hunt":
             target = choose_repo()
             if target:
                 run_hunt(target, max_examples=args.examples)
+            raise SystemExit
+        if source == "audit":
+            target = choose_repo()
+            if target:
+                run_audit(target, max_examples=args.examples, check_deps=not args.no_deps, out_path=args.out)
             raise SystemExit
         folder = choose_folder() if source == "folder" else None #new project folder scanning option here
         if source in DISCOVERERS or folder:

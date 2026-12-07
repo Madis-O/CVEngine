@@ -34,6 +34,78 @@ def hunt_failed(error):
     print(f"Hunt failed for {error.target}: {error.reason}")
 
 
+def audit_report(result, exported_path=None):
+    secrets = result["secrets"]["findings"]
+    static = result["static"]["findings"]
+    crashes = result["hunt"]["findings"]
+    deps = result["deps"]["findings"]
+    total = len(secrets) + len(static) + len(crashes) + len(deps)
+
+    print(f"Audit complete for {result['target']}")
+    print(
+        f"  {len(secrets)} secrets | {len(static)} static | "
+        f"{len(crashes)} dynamic crashes | {len(deps)} vulnerable deps"
+    )
+
+    if total == 0:
+        print()
+        clean()
+    else:
+        if secrets:
+            print()
+            print(f"=== Secrets ({len(secrets)}) ===")
+            for f in secrets:
+                tag = paint(f"[{f.score:.1f}] {f.rule}", f.score)
+                print(f"{tag}  {f.file}:{f.line} ({f.match})")
+                print(f"  cause : {f.cause}")
+                print(f"  fix   : {f.fix}")
+
+        if static:
+            print()
+            print(f"=== Static Security ({len(static)}) ===")
+            for f in static:
+                tag = paint(f"[{f.score:.1f}] {f.rule}", f.score)
+                print(f"{tag}  {f.file}:{f.line}")
+                if f.code:
+                    print(f"  code  : {f.code}")
+                print(f"  cause : {f.cause}")
+                print(f"  fix   : {f.fix}")
+
+        if crashes:
+            print()
+            print(f"=== Dynamic Crashes ({len(crashes)}) ===")
+            for f in crashes:
+                tag = paint(f"[{f.score:.1f}] {f.exc_type}", f.score)
+                loc = f"{f.file}:{f.line}" if f.line else f.file
+                print(f"{tag}  {f.func} ({loc})")
+                print(f"  repro : {f.repro}")
+                if f.code:
+                    print(f"  code  : {f.code}")
+                print(f"  cause : {f.cause}")
+                print(f"  fix   : {f.fix}")
+
+        if deps:
+            print()
+            print(f"=== Vulnerable Dependencies ({len(deps)}) ===")
+            for d in deps:
+                tag = paint(f"[{d['score']:.1f}]", d["score"])
+                upgrade = f" → {d['fix']}" if d["fix"] else ""
+                print(f"{tag}  {d['name']} {d['version']}{upgrade} ({d['count']} advisories)")
+
+    notes = []
+    if result["hunt"]["note"]:
+        notes.append(f"hunt: {result['hunt']['note']}")
+    if result["deps"]["note"]:
+        notes.append(f"deps: {result['deps']['note']}")
+    if notes:
+        print()
+        print("Notes: " + " | ".join(notes))
+
+    if exported_path:
+        print()
+        print(f"Report written to {exported_path}")
+
+
 def hunt_report(tested, findings, skipped=None, show_skipped=5):
     if not findings:
         print(f"Tested {tested} targets, no crashes found")
