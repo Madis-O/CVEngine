@@ -1,0 +1,192 @@
+import json
+import os
+import tempfile
+import unittest
+
+from audit import exceeds_threshold
+from export import build_sarif, export_sarif
+from project import read_project
+from redos import verify_redos
+from secrets_scan import scan_secrets
+from static_audit import audit_python_static
+from taint import analyze_python_taint_source
+
+
+class TestTaintEngine(unittest.TestCase):
+    def test_multiline_path_traversal_trace(self):
+        src = """
+import os
+
+def download(filename):
+    full = os.path.join("/srv/uploads", filename)
+    return open(full, "rb").read()
+"""
+        findings = analyze_python_taint_source(src, "views.py")
+        self.assertEqual(len(findings), 1)
+        f = findings[0]
+        self.assertEqual(f.rule, "path-traversal")
+        self.assertEqual(f.cwe, "CWE-22")
+        self.assertIn("param 'filename'", f.trace)
+        self.assertIn("var 'full'", f.trace)
+        self.assertIn("open()", f.trace)
+
+    def test_pathlib_div_traversal(self):
+        src = """
+from pathlib import Path
+
+def read_doc(name):
+    target = Path("/var/docs") / name
+    return target.read_text()
+"""
+        findings = analyze_python_taint_source(src, "docs.py")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].rule, "path-traversal")
+
+    def test_basename_sanitizes_path_but_not_shell(self):
+        src = """
+import os
+
+def safe_read(filename):
+    clean = os.path.basename(filename)
+    full = os.path.join("/srv/uploads", clean)
+    return open(full).read()
+
+def unsafe_shell(filename):
+    clean = os.path.basename(filename)
+    os.system(f"cat {clean}")
+"""
+        findings = analyze_python_taint_source(src, "mixed.py")
+        rules = [f.rule for f in findings]
+        self.assertNotIn("path-traversal", rules)
+        self.assertIn("os-shell-exec", rules)
+
+    def test_commonpath_guard_sanitizes_path(self):
+        src = """
+import os
+
+def guarded_read(filename):
+    base = "/srv/uploads"
+    full = os.path.abspath(os.path.join(base, filename))
+    if os.path.commonpath([base, full]) != base:
+        raise ValueError("escape")
+    return open(full).read()
+"""
+        findings = analyze_python_taint_source(src, "guarded.py")
+        self.assertEqual(findings, [])
+
+    def test_parameterized_sql_is_clean_and_formatted_sql_is_flagged(self):
+        src = """
+def safe_query(cursor, user_id):
+    return cursor.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+
+def unsafe_query(cursor, user_id):
+    q = f"SELECT * FROM users WHERE id = {user_id}"
+    return cursor.execute(q)
+"""
+        findings = analyze_python_taint_source(src, "db.py")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].rule, "sql-injection")
+        self.assertEqual(findings[0].cwe, "CWE-89")
+
+    def test_int_cast_clears_taint(self):
+        src = """
+import requests
+
+def fetch_item(item_id):
+    clean_id = int(item_id)
+    return requests.get(f"https://api.example.com/items/{clean_id}")
+"""
+        findings = analyze_python_taint_source(src, "api.py")
+        self.assertEqual(findings, [])
+
+    def test_regex_injection_taint(self):
+        src = """
+import re
+
+def slugify(value, separator):
+    return re.sub(r'[{}\\s]+'.format(separator), separator, value)
+"""
+        findings = analyze_python_taint_source(src, "toc.py")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].rule, "redos-regex")
+
+
+class TestRedosVerifier(unittest.TestCase):
+    def test_verifies_exponential_redos(self):
+        res = verify_redos(r"^([a-zA-Z0-9]+)+$")
+        self.assertTrue(res.get("verified"))
+        self.assertGreaterEqual(res.get("growth", 0), 3.5)
+
+    def test_rejects_harmless_regex(self):
+        res = verify_redos(r"^[a-zA-Z0-9]+$")
+        self.assertFalse(res.get("verified"))
+
+    def test_rejects_separated_nested_regex_false_positive(self):
+        res = verify_redos(r'(?:^|\n)!!! ?([\w\-]+(?: +[\w\-]+)*)(?: +"(.*?)")? *(?:\n|$)')
+        self.assertFalse(res.get("verified"))
+
+
+class TestStaticSecretsProjectAndSarif(unittest.TestCase):
+    def test_js_empty_innerhtml_not_flagged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "ui.js"), "w", encoding="utf-8") as h:
+                h.write("el.innerHTML = '';\nel2.innerHTML = userInput;\n")
+            _, findings = audit_python_static(tmp, use_external=False)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].line, 2)
+
+    def test_secrets_skips_hyphenated_placeholder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "cfg.py"), "w", encoding="utf-8") as h:
+                h.write('SECRET_KEY = "your-secret-key-here"\n')
+            _, findings = scan_secrets(tmp)
+            self.assertEqual(findings, [])
+
+    def test_multi_ecosystem_project_readers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "package.json"), "w", encoding="utf-8") as h:
+                json.dump({"dependencies": {"lodash": "4.17.15", "express": "^4.18.0"}}, h)
+            with open(os.path.join(tmp, "go.mod"), "w", encoding="utf-8") as h:
+                h.write("module example.com/app\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.9.0\n)\n")
+            pkgs, skipped = read_project(tmp)
+            self.assertIn(("lodash", "4.17.15", "npm"), pkgs)
+            self.assertIn(("github.com/gin-gonic/gin", "v1.9.0", "Go"), pkgs)
+            self.assertEqual(len(skipped), 1)
+
+    def test_sarif_schema_and_ci_threshold(self):
+        taint_hits = analyze_python_taint_source(
+            'import os\ndef f(p):\n    return open(os.path.join("/tmp", p))\n',
+            "app.py",
+        )
+        fake_result = {
+            "target": "demo",
+            "commit": "abc1234",
+            "remote": "",
+            "timestamp": "2026-12-07 21:00 UTC",
+            "secrets": {"scanned": 1, "findings": []},
+            "taint": {"scanned": 1, "findings": taint_hits},
+            "static": {"scanned": 1, "findings": []},
+            "hunt": {"tested": 0, "findings": [], "skipped": [], "note": ""},
+            "deps": {"scanned": 0, "findings": [], "note": ""},
+        }
+        sarif = build_sarif(fake_result)
+        self.assertEqual(sarif["version"], "2.1.0")
+        self.assertEqual(len(sarif["runs"]), 1)
+        run = sarif["runs"][0]
+        self.assertEqual(run["tool"]["driver"]["name"], "CVEngine")
+        self.assertEqual(len(run["results"]), 1)
+        self.assertEqual(run["results"][0]["ruleId"], "path-traversal")
+        self.assertEqual(run["results"][0]["properties"]["cwe"], "CWE-22")
+
+        self.assertTrue(exceeds_threshold(fake_result, "high"))
+        self.assertFalse(exceeds_threshold(fake_result, "critical"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = export_sarif(fake_result, os.path.join(tmp, "out.sarif"))
+            with open(out, encoding="utf-8") as h:
+                parsed = json.load(h)
+            self.assertEqual(parsed["version"], "2.1.0")
+
+
+if __name__ == "__main__":
+    unittest.main()

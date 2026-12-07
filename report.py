@@ -34,17 +34,18 @@ def hunt_failed(error):
     print(f"Hunt failed for {error.target}: {error.reason}")
 
 
-def audit_report(result, exported_path=None, advisory_path=None):
+def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None):
     secrets = result["secrets"]["findings"]
+    taint = (result.get("taint") or {}).get("findings", [])
     static = result["static"]["findings"]
     crashes = result["hunt"]["findings"]
     deps = result["deps"]["findings"]
-    total = len(secrets) + len(static) + len(crashes) + len(deps)
+    total = len(secrets) + len(taint) + len(static) + len(crashes) + len(deps)
 
     commit = f" @ {result['commit']}" if result.get("commit") else ""
     print(f"Audit complete for {result['target']}{commit}")
     print(
-        f"  {len(secrets)} secrets | {len(static)} static | "
+        f"  {len(secrets)} secrets | {len(taint)} taint/dataflow | {len(static)} static | "
         f"{len(crashes)} dynamic crashes | {len(deps)} vulnerable deps"
     )
 
@@ -58,6 +59,18 @@ def audit_report(result, exported_path=None, advisory_path=None):
             for f in secrets:
                 tag = paint(f"[{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
                 print(f"{tag}  {f.file}:{f.line} ({f.match})")
+                print(f"  cause : {f.cause}")
+                print(f"  fix   : {f.fix}")
+
+        if taint:
+            print()
+            print(f"=== Taint / Dataflow ({len(taint)}) ===")
+            for f in taint:
+                tag = paint(f"[{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
+                print(f"{tag}  {f.file}:{f.line}")
+                print(f"  trace : {f.trace}")
+                if f.code:
+                    print(f"  code  : {f.code}")
                 print(f"  cause : {f.cause}")
                 print(f"  fix   : {f.fix}")
 
@@ -102,11 +115,14 @@ def audit_report(result, exported_path=None, advisory_path=None):
         print()
         print("Notes: " + " | ".join(notes))
 
-    if exported_path:
+    if exported_path or advisory_path or sarif_path:
         print()
+    if exported_path:
         print(f"Report written to {exported_path}")
     if advisory_path:
         print(f"GHSA/CVE advisory draft written to {advisory_path}")
+    if sarif_path:
+        print(f"SARIF 2.1.0 written to {sarif_path}")
 
 
 def hunt_report(tested, findings, skipped=None, show_skipped=5):

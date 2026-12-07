@@ -4,9 +4,9 @@ import argparse
 import os
 import sys
 import report
-from audit import audit_repo
+from audit import audit_repo, exceeds_threshold
 from discover import DISCOVERERS, DiscoverError
-from export import export_advisory, export_report
+from export import export_advisory, export_report, export_sarif
 from hunt import HuntError, hunt_repo
 from menu import choose_folder, choose_repo, choose_scan
 from osv import OSVError, check_reachable, query_many, query_package
@@ -34,7 +34,7 @@ def run_hunt(target, max_examples=50):
     report.hunt_report(tested, findings, skipped)
 
 
-def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_path=None):
+def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_path=None, sarif_path=None, fail_on=None):
     try:
         result = audit_repo(
             target,
@@ -50,7 +50,10 @@ def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_
         report.clear_status()
     exported = export_report(result, out_path) if out_path else None
     advisory = export_advisory(result, advisory_path) if advisory_path else None
-    report.audit_report(result, exported_path=exported, advisory_path=advisory)
+    sarif = export_sarif(result, sarif_path) if sarif_path else None
+    report.audit_report(result, exported_path=exported, advisory_path=advisory, sarif_path=sarif)
+    if exceeds_threshold(result, fail_on):
+        raise SystemExit(2)
 
 
 def run():
@@ -60,6 +63,8 @@ def run():
     parser.add_argument("--examples", type=int, default=50)
     parser.add_argument("--out", help="Write audit report to a .md or .json file")
     parser.add_argument("--advisory", help="Write GHSA/CVE disclosure draft to a .md file")
+    parser.add_argument("--sarif", help="Write SARIF 2.1.0 output for GitHub Code Scanning / SIEM")
+    parser.add_argument("--fail-on", choices=["low", "medium", "high", "critical"], help="Exit 2 if any finding meets threshold")
     parser.add_argument("--no-deps", action="store_true", help="Skip OSV dependency check during audit")
     args = parser.parse_args()
 
@@ -78,6 +83,8 @@ def run():
             check_deps=not args.no_deps,
             out_path=args.out,
             advisory_path=args.advisory,
+            sarif_path=args.sarif,
+            fail_on=args.fail_on,
         )
         raise SystemExit
 
@@ -97,6 +104,8 @@ def run():
                     check_deps=not args.no_deps,
                     out_path=args.out,
                     advisory_path=args.advisory,
+                    sarif_path=args.sarif,
+                    fail_on=args.fail_on,
                 )
             raise SystemExit
         folder = choose_folder() if source == "folder" else None #new project folder scanning option here

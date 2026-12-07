@@ -1,10 +1,13 @@
-#Export.py  Export audit results to Markdown, JSON, or GHSA/CVE advisory drafts
-# Turns findings into clean ticket reports or copy-pasteable GitHub Security Advisory (GHSA) drafts.
+#Export.py  Export audit results to Markdown, JSON, GHSA/CVE advisory drafts, or SARIF 2.1.0
+# Turns findings into ticket reports, copy-pasteable GHSA drafts, or CI/SOC SARIF 2.1.0 feeds.
 import json
 import os
 
+SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+
 
 def _serialize(result):
+    taint = result.get("taint") or {"scanned": 0, "findings": []}
     return {
         "target": result["target"],
         "commit": result.get("commit", ""),
@@ -13,6 +16,10 @@ def _serialize(result):
         "secrets": {
             "scanned": result["secrets"]["scanned"],
             "findings": [f._asdict() for f in result["secrets"]["findings"]],
+        },
+        "taint": {
+            "scanned": taint["scanned"],
+            "findings": [f._asdict() for f in taint["findings"]],
         },
         "static": {
             "scanned": result["static"]["scanned"],
@@ -37,12 +44,21 @@ def _severity_label(score):
     return "Low"
 
 
+def _sarif_level(score):
+    if score >= 7.0:
+        return "error"
+    if score >= 4.0:
+        return "warning"
+    return "note"
+
+
 def _to_markdown(result):
     secrets = result["secrets"]["findings"]
+    taint = (result.get("taint") or {}).get("findings", [])
     static = result["static"]["findings"]
     crashes = result["hunt"]["findings"]
     deps = result["deps"]["findings"]
-    total = len(secrets) + len(static) + len(crashes) + len(deps)
+    total = len(secrets) + len(taint) + len(static) + len(crashes) + len(deps)
 
     lines = [
         f"# CVEngine Security Audit — `{result['target']}`",
@@ -53,7 +69,8 @@ def _to_markdown(result):
         lines.append(f"**Commit:** `{result['commit']}`  ")
     lines.append(
         f"**Total findings:** {total} "
-        f"({len(secrets)} secrets, {len(static)} static, {len(crashes)} dynamic crashes, {len(deps)} vulnerable deps)"
+        f"({len(secrets)} secrets, {len(taint)} taint/dataflow, {len(static)} static, "
+        f"{len(crashes)} dynamic crashes, {len(deps)} vulnerable deps)"
     )
     lines.append("")
 
@@ -63,6 +80,19 @@ def _to_markdown(result):
         for f in secrets:
             lines.append(f"- **[{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}` (`{f.match}`)")
             lines.append(f"  - **CVSS 3.1:** `{f.vector}`")
+            lines.append(f"  - **Cause:** {f.cause}")
+            lines.append(f"  - **Fix:** {f.fix}")
+        lines.append("")
+
+    if taint:
+        lines.append("## Taint / Dataflow Findings")
+        lines.append("")
+        for f in taint:
+            lines.append(f"- **[{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}`")
+            lines.append(f"  - **CVSS 3.1:** `{f.vector}`")
+            lines.append(f"  - **Dataflow:** `{f.trace}`")
+            if f.code:
+                lines.append(f"  - **Code:** `{f.code}`")
             lines.append(f"  - **Cause:** {f.cause}")
             lines.append(f"  - **Fix:** {f.fix}")
         lines.append("")
@@ -112,45 +142,70 @@ def _to_markdown(result):
 
 def _advisory_candidates(result):
     items = []
-    for f in result["static"]["findings"]:
+    for f in (result.get("taint") or {}).get("findings", []):
         items.append({
+            "rule": f.rule,
             "title": f"{f.rule} in {f.file}:{f.line}",
             "cwe": f.cwe,
             "score": f.score,
             "vector": f.vector,
+            "file": f.file,
+            "line": f.line,
             "location": f"{f.file}:{f.line}",
             "code": f.code,
+            "trace": f.trace,
             "repro": "",
             "cause": f.cause,
             "fix": f.fix,
-            "kind": "static",
+        })
+    for f in result["static"]["findings"]:
+        items.append({
+            "rule": f.rule,
+            "title": f"{f.rule} in {f.file}:{f.line}",
+            "cwe": f.cwe,
+            "score": f.score,
+            "vector": f.vector,
+            "file": f.file,
+            "line": f.line,
+            "location": f"{f.file}:{f.line}",
+            "code": f.code,
+            "trace": "",
+            "repro": "",
+            "cause": f.cause,
+            "fix": f.fix,
         })
     for f in result["hunt"]["findings"]:
         loc = f"{f.file}:{f.line}" if f.line else f.file
         items.append({
+            "rule": f"crash:{f.exc_type}",
             "title": f"{f.exc_type} in {f.func}",
             "cwe": f.cwe,
             "score": f.score,
             "vector": f.vector,
+            "file": f.file,
+            "line": f.line or 1,
             "location": loc,
             "code": f.code,
+            "trace": "",
             "repro": f.repro,
             "cause": f.cause,
             "fix": f.fix,
-            "kind": "dynamic",
         })
     for f in result["secrets"]["findings"]:
         items.append({
+            "rule": f.rule,
             "title": f"Hardcoded {f.rule} in {f.file}:{f.line}",
             "cwe": f.cwe,
             "score": f.score,
             "vector": f.vector,
+            "file": f.file,
+            "line": f.line,
             "location": f"{f.file}:{f.line}",
             "code": f.match,
+            "trace": "",
             "repro": "",
             "cause": f.cause,
             "fix": f.fix,
-            "kind": "secret",
         })
     items.sort(key=lambda x: -x["score"])
     return items
@@ -193,6 +248,11 @@ def _to_advisory_markdown(result):
             "",
             "### Details",
         ])
+        if item["trace"]:
+            lines.extend([
+                f"Dataflow trace: `{item['trace']}`",
+                "",
+            ])
         if item["code"]:
             lines.extend([
                 f"Vulnerable code at `{item['location']}`:",
@@ -212,7 +272,7 @@ def _to_advisory_markdown(result):
         lines.extend([
             "### Impact",
             f"Verify who can reach `{item['location']}` with untrusted input and describe the concrete impact "
-            "(e.g., denial of service, arbitrary file write, code execution, or credential exposure).",
+            "(e.g., denial of service, arbitrary file read/write, code execution, or credential exposure).",
             "",
             "### Suggested Remediation",
             f"{item['fix']}.",
@@ -220,6 +280,65 @@ def _to_advisory_markdown(result):
         ])
 
     return "\n".join(lines)
+
+
+def build_sarif(result):
+    candidates = _advisory_candidates(result)
+    rules_map = {}
+    sarif_results = []
+
+    for item in candidates:
+        rule_id = item["rule"]
+        if rule_id not in rules_map:
+            rules_map[rule_id] = {
+                "id": rule_id,
+                "shortDescription": {"text": item["cause"]},
+                "help": {"text": item["fix"]},
+                "properties": {
+                    "security-severity": f"{item['score']:.1f}",
+                    "tags": ["security", item["cwe"]],
+                },
+            }
+
+        msg_parts = [item["cause"]]
+        if item["trace"]:
+            msg_parts.append(f"Dataflow: {item['trace']}")
+        if item["repro"]:
+            msg_parts.append(f"Repro: {item['repro']}")
+
+        uri = item["file"].replace("\\", "/")
+        sarif_results.append({
+            "ruleId": rule_id,
+            "level": _sarif_level(item["score"]),
+            "message": {"text": " | ".join(msg_parts)},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": uri},
+                    "region": {"startLine": max(1, int(item["line"] or 1))},
+                }
+            }],
+            "properties": {
+                "cwe": item["cwe"],
+                "cvss-vector": item["vector"],
+                "security-severity": f"{item['score']:.1f}",
+            },
+        })
+
+    return {
+        "$schema": SARIF_SCHEMA,
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "CVEngine",
+                    "version": "0.2.0",
+                    "informationUri": "https://github.com/Madis-O/CVEngine",
+                    "rules": list(rules_map.values()),
+                }
+            },
+            "results": sarif_results,
+        }],
+    }
 
 
 def _write_file(out_path, content):
@@ -240,3 +359,7 @@ def export_report(result, out_path):
 
 def export_advisory(result, out_path):
     return _write_file(out_path, _to_advisory_markdown(result))
+
+
+def export_sarif(result, out_path):
+    return _write_file(out_path, json.dumps(build_sarif(result), indent=2) + "\n")
