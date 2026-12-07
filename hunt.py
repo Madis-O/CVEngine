@@ -1,0 +1,457 @@
+#Hunt.py  Property-based bug hunting against a local or cloned repo
+# Wraps Hypothesis to throw minimized edge-case inputs at target functions, dedupes crashes by root cause, and explains them.
+import ast
+from collections import namedtuple
+import importlib
+import inspect
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import traceback
+import typing
+
+from explain import explain_crash
+
+Finding = namedtuple(
+    "Finding",
+    ["func", "exc_type", "exc_msg", "repro", "file", "line", "code", "score", "cause", "fix"],
+)
+
+SKIP_DIRS = {
+    ".git", ".venv", "venv", "env", "__pycache__", "node_modules",
+    "build", "dist", "tests", "test", "docs", "examples", ".tox", ".mypy_cache",
+}
+
+SKIP_FILES = {"setup.py", "conftest.py"}
+
+PARSER_HINTS = (
+    "parse", "load", "decode", "read", "from_", "unpack", "deserialize",
+    "tokenize", "lex", "extract", "clean", "sanitize", "normalize",
+    "render", "convert", "split", "eval", "compile", "match", "format",
+)
+
+STR_ARG_HINTS = (
+    "text", "str", "s", "line", "src", "source", "code", "html", "xml",
+    "yaml", "json", "url", "uri", "path", "pattern", "query", "expr",
+    "header", "token", "content", "body", "msg", "message", "input", "raw",
+)
+
+BYTES_ARG_HINTS = ("bytes", "buf", "buffer", "payload", "packet", "chunk", "blob")
+INT_ARG_HINTS = ("n", "num", "count", "size", "limit", "port", "idx", "index", "depth")
+
+
+class HuntError(Exception):
+    def __init__(self, target, reason):
+        super().__init__(f"{target}: {reason}")
+        self.target = target
+        self.reason = reason
+
+
+def is_git_url(source):
+    return source.startswith(("http://", "https://", "git@", "ssh://")) or source.endswith(".git")
+
+
+def resolve_target(source):
+    source = source.strip()
+    if is_git_url(source):
+        git = shutil.which("git")
+        if git is None:
+            raise HuntError(source, "git isn't installed")
+        temp_dir = tempfile.mkdtemp(prefix="cvengine-hunt-")
+        try:
+            subprocess.run(
+                [git, "clone", "--depth", "1", source, temp_dir],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise HuntError(source, "git clone timed out")
+        except subprocess.CalledProcessError as err:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            msg = (err.stderr or "").strip().splitlines()
+            raise HuntError(source, msg[-1] if msg else "git clone failed")
+        except OSError:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise HuntError(source, "git couldn't run")
+        return temp_dir, True
+
+    path = os.path.abspath(os.path.expanduser(source))
+    if not os.path.isdir(path):
+        raise HuntError(source, f"{path} isn't a directory")
+    return path, False
+
+
+def _search_roots(repo_path):
+    roots = []
+    src_dir = os.path.join(repo_path, "src")
+    if os.path.isdir(src_dir):
+        roots.append(src_dir)
+    roots.append(repo_path)
+    return roots
+
+
+def _module_name(file_path, roots):
+    for root in roots:
+        try:
+            rel = os.path.relpath(file_path, root)
+        except ValueError:
+            continue
+        if rel.startswith(".."):
+            continue
+        if rel.endswith("__init__.py"):
+            rel = os.path.dirname(rel)
+        else:
+            rel = rel[:-3]
+        parts = [p for p in rel.split(os.sep) if p]
+        if parts and all(p.isidentifier() for p in parts):
+            return ".".join(parts)
+    return None
+
+
+def find_python_targets(repo_path):
+    roots = _search_roots(repo_path)
+    targets = []
+    for dirpath, dirnames, filenames in os.walk(repo_path):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+        for filename in sorted(filenames):
+            if not filename.endswith(".py"):
+                continue
+            if filename in SKIP_FILES or filename.startswith("test_") or filename.endswith("_test.py"):
+                continue
+            full_path = os.path.join(dirpath, filename)
+            mod_name = _module_name(full_path, roots)
+            if not mod_name:
+                continue
+            try:
+                with open(full_path, encoding="utf-8", errors="replace") as handle:
+                    tree = ast.parse(handle.read(), filename=full_path)
+            except (OSError, SyntaxError):
+                continue
+
+            for node in tree.body:
+                if not isinstance(node, ast.FunctionDef):
+                    continue
+                if node.name.startswith("_") or node.name == "main":
+                    continue
+                args = node.args.posonlyargs + node.args.args
+                required = len(args) - len(node.args.defaults)
+                if required < 1 or required > 3:
+                    continue
+                priority = 0 if any(h in node.name.lower() for h in PARSER_HINTS) else 1
+                targets.append((priority, mod_name, node.name, full_path))
+
+    targets.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [(mod, func, path) for _, mod, func, path in targets]
+
+
+def _signal_name(code):
+    sig_num = -code
+    try:
+        return signal.Signals(sig_num).name
+    except ValueError:
+        return f"SIG{sig_num}"
+
+
+def _read_source_line(file_path, line_no):
+    if not file_path or not line_no or not os.path.isfile(file_path):
+        return ""
+    try:
+        with open(file_path, encoding="utf-8", errors="replace") as handle:
+            lines = handle.readlines()
+        if 1 <= line_no <= len(lines):
+            return lines[line_no - 1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout_sec):
+    cmd = [
+        sys.executable,
+        os.path.abspath(__file__),
+        "--worker",
+        repo_path,
+        mod_name,
+        func_name,
+        str(max_examples),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        score, cause, fix = explain_crash("TimeoutError", f"exceeded {timeout_sec}s wall timeout")
+        return Finding(
+            func=f"{mod_name}.{func_name}",
+            exc_type="TimeoutError",
+            exc_msg=f"exceeded {timeout_sec}s wall timeout",
+            repro="<hung subprocess>",
+            file=mod_name,
+            line=0,
+            code="",
+            score=score,
+            cause=cause,
+            fix=fix,
+        ), None
+
+    if proc.returncode < 0:
+        sig = _signal_name(proc.returncode)
+        score, cause, fix = explain_crash(sig, f"terminated by {sig}")
+        return Finding(
+            func=f"{mod_name}.{func_name}",
+            exc_type=sig,
+            exc_msg=f"terminated by {sig}",
+            repro="<crashed process>",
+            file=mod_name,
+            line=0,
+            code="",
+            score=score,
+            cause=cause,
+            fix=fix,
+        ), None
+
+    output = (proc.stdout or "").strip().splitlines()
+    if not output:
+        return None, f"{mod_name}.{func_name} - worker produced no output"
+    try:
+        data = json.loads(output[-1])
+    except ValueError:
+        return None, f"{mod_name}.{func_name} - unreadable worker output"
+
+    if data["status"] == "ok":
+        return None, None
+    if data["status"] == "skip":
+        return None, f"{mod_name}.{func_name} - {data['reason']}"
+
+    crash = data["crash"]
+    file_path = crash.get("file") or ""
+    line_no = crash.get("line") or 0
+    code = _read_source_line(file_path, line_no)
+    rel_file = os.path.relpath(file_path, repo_path) if file_path and file_path.startswith(repo_path) else file_path
+    score, cause, fix = explain_crash(crash["exc_type"], crash["exc_msg"], code)
+    return Finding(
+        func=f"{mod_name}.{func_name}",
+        exc_type=crash["exc_type"],
+        exc_msg=crash["exc_msg"],
+        repro=crash["repro"],
+        file=rel_file or mod_name,
+        line=line_no,
+        code=code,
+        score=score,
+        cause=cause,
+        fix=fix,
+    ), None
+
+
+def dedupe_findings(findings):
+    best = {}
+    for item in findings:
+        key = (item.exc_type, item.file, item.line) if item.line else (item.exc_type, item.func, 0)
+        if key not in best or len(item.repro) < len(best[key].repro):
+            best[key] = item
+    return sorted(best.values(), key=lambda f: (-f.score, f.func))
+
+
+def hunt_python(repo_path, on_progress=None, max_examples=50, timeout_sec=15):
+    try:
+        import hypothesis  # noqa: F401
+    except ImportError:
+        raise HuntError("python", "hypothesis isn't installed (pip install hypothesis)")
+
+    targets = find_python_targets(repo_path)
+    if not targets:
+        raise HuntError(repo_path, "no testable Python functions found")
+
+    findings = []
+    skipped = []
+    total = len(targets)
+    for idx, (mod_name, func_name, _) in enumerate(targets, 1):
+        if on_progress:
+            on_progress(idx, total, f"{mod_name}.{func_name}")
+        finding, skip_reason = _run_target_subprocess(
+            repo_path, mod_name, func_name, max_examples, timeout_sec
+        )
+        if finding:
+            findings.append(finding)
+        elif skip_reason:
+            skipped.append(skip_reason)
+
+    return total - len(skipped), dedupe_findings(findings), skipped
+
+
+# Same plugin registry pattern as discover.py and project.py
+HUNTERS = {"python": hunt_python}
+
+
+def hunt_repo(source, lang="python", on_progress=None, max_examples=50):
+    if lang not in HUNTERS:
+        raise HuntError(lang, f"{lang} isn't supported yet")
+    repo_path, is_temp = resolve_target(source)
+    try:
+        return HUNTERS[lang](repo_path, on_progress=on_progress, max_examples=max_examples)
+    finally:
+        if is_temp:
+            shutil.rmtree(repo_path, ignore_errors=True)
+
+
+# --- Isolated worker invoked in a subprocess ---
+
+def _strategy_for_param(param, hint, st):
+    if hint is not None and hint is not inspect._empty:
+        try:
+            return st.from_type(hint), True
+        except Exception:
+            pass
+    name = param.name.lower()
+    if any(h == name or name.endswith("_" + h) for h in BYTES_ARG_HINTS):
+        return st.binary(max_size=256), False
+    if any(h == name or name.endswith("_" + h) for h in INT_ARG_HINTS):
+        return st.integers(min_value=-100000, max_value=100000), False
+    if any(h in name for h in STR_ARG_HINTS):
+        return st.text(max_size=256), False
+    return st.text(max_size=256), False
+
+
+def _innermost_repo_frame(tb, repo_path):
+    frames = traceback.extract_tb(tb)
+    repo_frames = [f for f in frames if os.path.abspath(f.filename).startswith(repo_path)]
+    chosen = repo_frames[-1] if repo_frames else (frames[-1] if frames else None)
+    if chosen:
+        return os.path.abspath(chosen.filename), chosen.lineno
+    return "", 0
+
+
+def _worker_main(repo_path, mod_name, func_name, max_examples):
+    from hypothesis import HealthCheck, Phase, given, settings
+    from hypothesis import strategies as st
+
+    real_stdout = sys.stdout
+    devnull = open(os.devnull, "w")
+
+    def emit(payload):
+        real_stdout.write(json.dumps(payload) + "\n")
+        real_stdout.flush()
+
+    repo_path = os.path.abspath(repo_path)
+    for root in reversed(_search_roots(repo_path)):
+        if root not in sys.path:
+            sys.path.insert(0, root)
+
+    sys.stdout = devnull
+    try:
+        mod = importlib.import_module(mod_name)
+        func = getattr(mod, func_name)
+    except BaseException as err:
+        emit({"status": "skip", "reason": f"import failed: {type(err).__name__}"})
+        return
+
+    try:
+        sig = inspect.signature(func)
+    except (ValueError, TypeError):
+        emit({"status": "skip", "reason": "uninspectable signature"})
+        return
+
+    try:
+        hints = typing.get_type_hints(func)
+    except Exception:
+        hints = {}
+
+    strategies = []
+    all_typed = True
+    for param in sig.parameters.values():
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        if param.default is not inspect._empty:
+            continue
+        strat, typed = _strategy_for_param(param, hints.get(param.name), st)
+        strategies.append(strat)
+        if not typed:
+            all_typed = False
+
+    if not strategies:
+        emit({"status": "skip", "reason": "no required args"})
+        return
+
+    captured = {}
+
+    def _alarm_handler(_signum, _frame):
+        raise TimeoutError("call exceeded 1s per-input limit")
+
+    has_alarm = hasattr(signal, "SIGALRM")
+    if has_alarm:
+        signal.signal(signal.SIGALRM, _alarm_handler)
+
+    sys.setrecursionlimit(300)
+
+    @settings(
+        max_examples=max_examples,
+        deadline=None,
+        database=None,
+        derandomize=True,
+        phases=[Phase.explicit, Phase.reuse, Phase.generate, Phase.target, Phase.shrink],
+        suppress_health_check=list(HealthCheck),
+    )
+    @given(st.tuples(*strategies))
+    def check(args):
+        if has_alarm:
+            signal.alarm(1)
+        try:
+            func(*args)
+        except (ValueError, SystemExit):
+            # Expected validation errors or CLI exits on malformed input
+            return
+        except TypeError:
+            if not all_typed:
+                return
+            captured["args"] = args
+            captured["exc"] = sys.exc_info()
+            raise
+        except Exception:
+            captured["args"] = args
+            captured["exc"] = sys.exc_info()
+            raise
+        finally:
+            if has_alarm:
+                signal.alarm(0)
+
+    try:
+        check()
+    except Exception:
+        if "exc" not in captured:
+            emit({"status": "skip", "reason": "strategy generation failed"})
+            return
+        exc_type, exc_val, exc_tb = captured["exc"]
+        file_path, line_no = _innermost_repo_frame(exc_tb, repo_path)
+        repro_args = ", ".join(repr(a) for a in captured["args"])
+        if len(repro_args) > 200:
+            repro_args = repro_args[:197] + "..."
+        emit(
+            {
+                "status": "crash",
+                "crash": {
+                    "exc_type": exc_type.__name__,
+                    "exc_msg": str(exc_val),
+                    "repro": f"{func_name}({repro_args})",
+                    "file": file_path,
+                    "line": line_no,
+                },
+            }
+        )
+        return
+
+    emit({"status": "ok"})
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 6 and sys.argv[1] == "--worker":
+        _worker_main(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]))
