@@ -188,7 +188,11 @@ def _run_bandit(repo_path):
     sev_scores = {"HIGH": 8.0, "MEDIUM": 6.0, "LOW": 3.5}
     findings = []
     for item in data.get("results", []):
-        rel_path = os.path.relpath(item.get("filename", ""), repo_path)
+        raw_file = item.get("filename", "")
+        try:
+            rel_path = os.path.relpath(raw_file, repo_path) if raw_file else ""
+        except ValueError:
+            rel_path = raw_file
         findings.append(
             StaticFinding(
                 rule=f"bandit:{item.get('test_id', 'B000')}",

@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,28 @@ def is_git_url(source):
     return source.startswith(("http://", "https://", "git@", "ssh://")) or source.endswith(".git")
 
 
+def _rmtree_force(path):
+    def _on_error(func, target, _exc):
+        try:
+            os.chmod(target, stat.S_IWRITE)
+            func(target)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=_on_error)
+
+
+def _safe_relpath(path, base):
+    if not path:
+        return ""
+    try:
+        if os.path.normcase(os.path.abspath(path)).startswith(os.path.normcase(os.path.abspath(base))):
+            return os.path.relpath(path, base)
+    except ValueError:
+        pass
+    return path
+
+
 def resolve_target(source):
     source = source.strip()
     if is_git_url(source):
@@ -71,14 +94,14 @@ def resolve_target(source):
                 timeout=60,
             )
         except subprocess.TimeoutExpired:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            _rmtree_force(temp_dir)
             raise HuntError(source, "git clone timed out")
         except subprocess.CalledProcessError as err:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            _rmtree_force(temp_dir)
             msg = (err.stderr or "").strip().splitlines()
             raise HuntError(source, msg[-1] if msg else "git clone failed")
         except OSError:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            _rmtree_force(temp_dir)
             raise HuntError(source, "git couldn't run")
         return temp_dir, True
 
@@ -175,12 +198,27 @@ def find_python_targets(repo_path):
     return [(mod, func, path) for _, mod, func, path in targets]
 
 
-def _signal_name(code):
-    sig_num = -code
-    try:
-        return signal.Signals(sig_num).name
-    except ValueError:
-        return f"SIG{sig_num}"
+WIN_CRASH_CODES = {
+    0xC0000005: "SIGSEGV",
+    0xC00000FD: "SIGSEGV",
+    0xC0000409: "SIGABRT",
+    0xC000001D: "SIGILL",
+}
+
+
+def _crash_signal(code):
+    if code < 0:
+        unsigned = code & 0xFFFFFFFF
+        if unsigned in WIN_CRASH_CODES:
+            return WIN_CRASH_CODES[unsigned]
+        sig_num = -code
+        try:
+            return signal.Signals(sig_num).name
+        except ValueError:
+            return f"SIG{sig_num}"
+    if code in WIN_CRASH_CODES:
+        return WIN_CRASH_CODES[code]
+    return None
 
 
 def _read_source_line(file_path, line_no):
@@ -228,8 +266,8 @@ def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout
             fix=fix,
         ), None
 
-    if proc.returncode < 0:
-        sig = _signal_name(proc.returncode)
+    sig = _crash_signal(proc.returncode)
+    if sig:
         score, cause, fix = explain_crash(sig, f"terminated by {sig}")
         return Finding(
             func=f"{mod_name}.{func_name}",
@@ -261,7 +299,7 @@ def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout
     file_path = crash.get("file") or ""
     line_no = crash.get("line") or 0
     code = _read_source_line(file_path, line_no)
-    rel_file = os.path.relpath(file_path, repo_path) if file_path and file_path.startswith(repo_path) else file_path
+    rel_file = _safe_relpath(file_path, repo_path)
     score, cause, fix = explain_crash(crash["exc_type"], crash["exc_msg"], code)
     return Finding(
         func=f"{mod_name}.{func_name}",
@@ -325,7 +363,7 @@ def hunt_repo(source, lang="python", on_progress=None, max_examples=50):
         return HUNTERS[lang](repo_path, on_progress=on_progress, max_examples=max_examples)
     finally:
         if is_temp:
-            shutil.rmtree(repo_path, ignore_errors=True)
+            _rmtree_force(repo_path)
 
 
 # --- Isolated worker invoked in a subprocess ---
@@ -348,7 +386,8 @@ def _strategy_for_param(param, hint, st):
 
 def _innermost_repo_frame(tb, repo_path):
     frames = traceback.extract_tb(tb)
-    repo_frames = [f for f in frames if os.path.abspath(f.filename).startswith(repo_path)]
+    norm_repo = os.path.normcase(os.path.abspath(repo_path))
+    repo_frames = [f for f in frames if os.path.normcase(os.path.abspath(f.filename)).startswith(norm_repo)]
     chosen = repo_frames[-1] if repo_frames else (frames[-1] if frames else None)
     if chosen:
         return os.path.abspath(chosen.filename), chosen.lineno

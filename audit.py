@@ -2,10 +2,9 @@
 # Ties all defensive scanners together into one pass over a local or cloned repo.
 from datetime import datetime, timezone
 import os
-import shutil
 
 from discover import DiscoverError
-from hunt import HuntError, hunt_python, resolve_target
+from hunt import HuntError, _rmtree_force, hunt_python, resolve_target
 from osv import OSVError, check_reachable, query_many
 from project import read_project
 from scoring import top_score
@@ -104,4 +103,4 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None):
         }
     finally:
         if is_temp:
-            shutil.rmtree(repo_path, ignore_errors=True)
+            _rmtree_force(repo_path)
