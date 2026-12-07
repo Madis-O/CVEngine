@@ -1,4 +1,5 @@
-#Project.py  Read a project folder's dependency files and so on (this file is assisted by Claude, heavy lifiting done here)
+#Project.py  Read a project folder's dependency files (requirements.txt, package.json, go.mod)
+import json
 import os
 import re
 from collections import namedtuple
@@ -8,8 +9,10 @@ Unpinned = namedtuple("Unpinned", ["name", "version", "reason"])
 
 LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(.*)$")
 PINNED = re.compile(r"^===?\s*([^\s,*]+)$")
+NPM_EXACT = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)$")
+GO_REQUIRE = re.compile(r"^\s*([^\s/]+(?:/[^\s]+)+)\s+(v[^\s]+)")
 
-#thank you thank you thank you thank you claude blehhh
+
 def read_requirements(path):
     try:
         with open(path, encoding="utf-8-sig") as handle:
@@ -36,8 +39,64 @@ def read_requirements(path):
     return packages, skipped
 
 
-# Same shit as discover.py but this one is for checking a project folder for dependency files and shit
-READERS = {"requirements.txt": read_requirements}
+def read_package_json(path):
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        raise DiscoverError("folder", f"couldn't parse {path}")
+    packages = []
+    skipped = []
+    for section in ("dependencies", "devDependencies"):
+        deps = data.get(section)
+        if not isinstance(deps, dict):
+            continue
+        for name, spec in deps.items():
+            if not isinstance(spec, str):
+                continue
+            spec = spec.strip()
+            exact = NPM_EXACT.match(spec)
+            if exact:
+                packages.append((name, exact.group(1), "npm"))
+            else:
+                skipped.append(Unpinned(name, spec or "any", "range version not exact"))
+    return packages, skipped
+
+
+def read_go_mod(path):
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            lines = handle.readlines()
+    except (OSError, UnicodeDecodeError):
+        raise DiscoverError("folder", f"couldn't read {path}")
+    packages = []
+    in_block = False
+    for raw in lines:
+        line = raw.split("//")[0].strip()
+        if not line:
+            continue
+        if line.startswith("require ("):
+            in_block = True
+            continue
+        if in_block and line == ")":
+            in_block = False
+            continue
+        if line.startswith("require "):
+            line = line[len("require "):].strip()
+        elif not in_block:
+            continue
+        match = GO_REQUIRE.match(line)
+        if match:
+            packages.append((match.group(1), match.group(2), "Go"))
+    return packages, []
+
+
+# Same plugin registry pattern as discover.py
+READERS = {
+    "requirements.txt": read_requirements,
+    "package.json": read_package_json,
+    "go.mod": read_go_mod,
+}
 
 
 def read_project(folder):

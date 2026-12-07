@@ -22,12 +22,46 @@ SKIP_DIRS = {
 
 SQL_KEYWORDS = ("select ", "insert ", "update ", "delete ", "drop ", "union ")
 RE_FUNCS = {"re.compile", "re.match", "re.search", "re.fullmatch", "re.findall", "re.finditer", "re.sub", "re.split"}
+HTTP_FUNCS = {
+    "requests.get", "requests.post", "requests.put", "requests.delete", "requests.head", "requests.request",
+    "urllib.request.urlopen", "urlopen", "httpx.get", "httpx.post", "httpx.request",
+}
 
 # Nested quantifiers like (a+)+, (\w+)*, (.*x){2,} or overlapping alternation under repetition
 REDOS_NESTED = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\s*\d+\s*,)")
 REDOS_ALT_REPEAT = re.compile(r"\((?:[^()|\\]|\\.)+\|(?:[^()|\\]|\\.)+\)\s*(?:[+*]|\{\s*[2-9]\d*\s*,)")
 JS_REGEX_LIT = re.compile(r"(?<![:\w/])/(?![/*])((?:\\.|[^/\\\r\n])+)/[gimsuy]*")
 JS_NEW_REGEXP = re.compile(r"""new\s+RegExp\(\s*['"]((?:\\.|[^'"\\\r\n])+)['"]""")
+
+JS_LINE_RULES = [
+    ("code-exec", re.compile(r"\b(?:eval|new\s+Function)\s*\("),
+     "Dynamic JavaScript code execution via eval/Function",
+     "Avoid eval/new Function on untrusted input; use JSON.parse or a safe parser"),
+    ("os-shell-exec", re.compile(r"\b(?:child_process\.exec|execSync|exec)\s*\("),
+     "Shell command execution in Node.js (command injection risk if input is untrusted)",
+     "Use execFile/spawn with an argument array and shell: false"),
+    ("xss-template", re.compile(r"(?:dangerouslySetInnerHTML|\.innerHTML\s*=|\.outerHTML\s*=|document\.write\s*\()"),
+     "Unsanitized HTML sink (potential XSS)",
+     "Use textContent/safe templating or sanitize with DOMPurify before rendering HTML"),
+    ("tls-no-verify", re.compile(r"rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0"),
+     "TLS certificate verification disabled in Node.js",
+     "Remove rejectUnauthorized: false and validate server certificates"),
+]
+
+GO_LINE_RULES = [
+    ("tls-no-verify", re.compile(r"InsecureSkipVerify\s*:\s*true"),
+     "TLS certificate verification disabled in Go (InsecureSkipVerify: true)",
+     "Set InsecureSkipVerify: false or configure a proper RootCAs pool"),
+    ("os-shell-exec", re.compile(r"""exec\.Command\(\s*["'](?:sh|bash|/bin/sh|cmd)["']\s*,\s*["']-c["']"""),
+     "Shell invocation via exec.Command with -c (command injection risk)",
+     "Invoke the target binary directly with exec.Command(bin, arg1, arg2) without a shell"),
+    ("xss-template", re.compile(r"\btemplate\.(?:HTML|JS|URL)\s*\("),
+     "Unescaped html/template type cast bypasses Go auto-escaping (XSS risk)",
+     "Pass raw strings to html/template so auto-escaping applies, or sanitize strictly first"),
+    ("weak-hash", re.compile(r"\b(?:md5|sha1)\.(?:New|Sum)\s*\("),
+     "Weak cryptographic hash (MD5/SHA1) used in Go",
+     "Use crypto/sha256 or crypto/sha512 (or bcrypt/argon2 for passwords)"),
+]
 
 
 def is_redos_pattern(pattern):
@@ -182,12 +216,71 @@ def _audit_ast(tree, rel_path, lines):
                     f"{name}() without path validation/filter (potential ZipSlip / TarSlip path traversal)",
                     "Validate archive member paths stay inside destination dir (or pass filter='data' in Python 3.12+)",
                 )
+            elif name == "shutil.unpack_archive":
+                add(
+                    "archive-extractall",
+                    node.lineno,
+                    "shutil.unpack_archive() on untrusted archives can write outside target dir (ZipSlip/TarSlip)",
+                    "Inspect archive member paths before extracting or use tarfile with filter='data'",
+                )
             elif name == "ssl._create_unverified_context":
                 add(
                     "tls-unverified-ctx",
                     node.lineno,
                     "Unverified SSL context disables certificate validation",
                     "Use ssl.create_default_context()",
+                )
+            elif name in HTTP_FUNCS and node.args and not isinstance(node.args[0], ast.Constant):
+                add(
+                    "ssrf-request",
+                    node.lineno,
+                    f"Outbound HTTP request {name}() takes a dynamic URL (verify SSRF protection if user-controlled)",
+                    "Validate URL scheme (http/https only), resolve DNS, and block private/loopback/link-local IP ranges",
+                )
+            elif name.endswith("Environment") and _is_const_bool(_kwarg(node, "autoescape"), False):
+                add(
+                    "xss-template",
+                    node.lineno,
+                    f"Template {name}() created with autoescape=False (XSS risk)",
+                    "Enable autoescape=True (or select_autoescape()) when rendering HTML templates",
+                )
+            elif name in ("mark_safe", "django.utils.safestring.mark_safe", "Markup", "markupsafe.Markup") and node.args and not isinstance(node.args[0], ast.Constant):
+                add(
+                    "xss-template",
+                    node.lineno,
+                    f"Dynamic content passed to {name}() bypasses HTML escaping (XSS risk)",
+                    "Avoid marking untrusted data safe; sanitize with bleach/nh3 or let template escaping handle it",
+                )
+            elif name == "jwt.decode":
+                verify_arg = _kwarg(node, "verify")
+                opts_arg = _kwarg(node, "options")
+                opts_disabled = (
+                    isinstance(opts_arg, ast.Dict)
+                    and any(
+                        isinstance(k, ast.Constant) and k.value == "verify_signature" and _is_const_bool(v, False)
+                        for k, v in zip(opts_arg.keys, opts_arg.values)
+                    )
+                )
+                if _is_const_bool(verify_arg, False) or opts_disabled:
+                    add(
+                        "jwt-no-verify",
+                        node.lineno,
+                        "JWT decoded with signature verification disabled (authentication bypass)",
+                        "Always verify JWT signatures with an explicit allowed algorithms list",
+                    )
+            elif name.endswith(".run") and _is_const_bool(_kwarg(node, "debug"), True):
+                add(
+                    "debug-enabled",
+                    node.lineno,
+                    f"Server started with debug=True in {name}() (exposes interactive debugger/tracebacks)",
+                    "Disable debug mode in production and control it via environment configuration",
+                )
+            elif name == "os.chmod" and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and node.args[1].value == 0o777:
+                add(
+                    "world-writable",
+                    node.lineno,
+                    "os.chmod() sets world-writable 0o777 permissions",
+                    "Use least-privilege permissions such as 0o600 or 0o700",
                 )
             elif (
                 name in ("xml.etree.ElementTree.parse", "xml.etree.ElementTree.fromstring", "xml.dom.minidom.parse", "xml.dom.minidom.parseString")
@@ -211,9 +304,15 @@ def _audit_ast(tree, rel_path, lines):
     return findings
 
 
-def _audit_js_redos(rel_path, lines):
+def _audit_js_file(rel_path, lines):
     findings = []
     for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if stripped.startswith(("//", "/*", "*")):
+            continue
+        for rule, regex, cause, fix in JS_LINE_RULES:
+            if regex.search(line):
+                findings.append(_make_finding(rule, rel_path, lineno, stripped, cause, fix))
         for regex in (JS_REGEX_LIT, JS_NEW_REGEXP):
             for match in regex.finditer(line):
                 if is_redos_pattern(match.group(1)):
@@ -222,12 +321,24 @@ def _audit_js_redos(rel_path, lines):
                             "redos-regex",
                             rel_path,
                             lineno,
-                            line.strip(),
+                            stripped,
                             "JavaScript/TypeScript regex has nested quantifiers or overlapping alternation (ReDoS risk)",
                             "Rewrite the regex without nested quantifiers or bound input length before matching",
                         )
                     )
                     break
+    return findings
+
+
+def _audit_go_file(rel_path, lines):
+    findings = []
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if stripped.startswith("//"):
+            continue
+        for rule, regex, cause, fix in GO_LINE_RULES:
+            if regex.search(line):
+                findings.append(_make_finding(rule, rel_path, lineno, stripped, cause, fix))
     return findings
 
 
@@ -350,14 +461,22 @@ def audit_python_static(repo_path, use_external=True):
                     continue
                 scanned += 1
                 findings.extend(_audit_ast(tree, rel_path, source.splitlines()))
-            elif filename.endswith((".js", ".ts", ".mjs", ".cjs")):
+            elif filename.endswith((".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs")):
                 try:
                     with open(full_path, encoding="utf-8", errors="replace") as handle:
                         lines = handle.readlines()
                 except OSError:
                     continue
                 scanned += 1
-                findings.extend(_audit_js_redos(rel_path, lines))
+                findings.extend(_audit_js_file(rel_path, lines))
+            elif filename.endswith(".go") and not filename.endswith("_test.go"):
+                try:
+                    with open(full_path, encoding="utf-8", errors="replace") as handle:
+                        lines = handle.readlines()
+                except OSError:
+                    continue
+                scanned += 1
+                findings.extend(_audit_go_file(rel_path, lines))
 
     if use_external:
         existing = {(f.file, f.line) for f in findings}

@@ -25,6 +25,7 @@ Finding = namedtuple(
 SKIP_DIRS = {
     ".git", ".venv", "venv", "env", "__pycache__", "node_modules",
     "build", "dist", "tests", "test", "docs", "examples", ".tox", ".mypy_cache",
+    "benchmark", "benchmarks", "fuzzer", "fuzz", "fuzzing",
 }
 
 SKIP_FILES = {"setup.py", "conftest.py"}
@@ -181,18 +182,36 @@ def find_python_targets(repo_path):
                 continue
 
             for node in tree.body:
-                if not isinstance(node, ast.FunctionDef):
-                    continue
-                if node.name.startswith("_") or node.name == "main":
-                    continue
-                if _has_dangerous_side_effects(node):
-                    continue
-                args = node.args.posonlyargs + node.args.args
-                required = len(args) - len(node.args.defaults)
-                if required < 1 or required > 3:
-                    continue
-                priority = 0 if any(h in node.name.lower() for h in PARSER_HINTS) else 1
-                targets.append((priority, mod_name, node.name, full_path))
+                if isinstance(node, ast.FunctionDef):
+                    if node.name.startswith("_") or node.name == "main":
+                        continue
+                    if _has_dangerous_side_effects(node):
+                        continue
+                    args = node.args.posonlyargs + node.args.args
+                    required = len(args) - len(node.args.defaults)
+                    if required < 1 or required > 3:
+                        continue
+                    priority = 0 if any(h in node.name.lower() for h in PARSER_HINTS) else 1
+                    targets.append((priority, mod_name, node.name, full_path))
+                elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+                    init_required = 0
+                    for item in node.body:
+                        if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                            init_args = item.args.posonlyargs + item.args.args
+                            init_required = max(0, len(init_args) - 1 - len(item.args.defaults))
+                    if init_required > 0:
+                        continue
+                    for item in node.body:
+                        if not isinstance(item, ast.FunctionDef) or item.name.startswith("_"):
+                            continue
+                        if _has_dangerous_side_effects(item):
+                            continue
+                        m_args = item.args.posonlyargs + item.args.args
+                        m_required = len(m_args) - 1 - len(item.args.defaults)
+                        if m_required < 1 or m_required > 3:
+                            continue
+                        if any(h in item.name.lower() for h in PARSER_HINTS):
+                            targets.append((0, mod_name, f"{node.name}.{item.name}", full_path))
 
     targets.sort(key=lambda item: (item[0], item[1], item[2]))
     return [(mod, func, path) for _, mod, func, path in targets]
@@ -374,20 +393,93 @@ def hunt_repo(source, lang="python", on_progress=None, max_examples=50):
 
 # --- Isolated worker invoked in a subprocess ---
 
+STR_STRESS_SEEDS = [
+    "",
+    "\x00",
+    "a" * 5000,
+    "[" * 400 + "]" * 400,
+    "{" * 400 + "}" * 400,
+    "(" * 400 + ")" * 400,
+    "<" * 300 + ">" * 300,
+    "../../etc/passwd",
+    "..\\..\\windows\\win.ini",
+    "%s%s%s%n",
+    "0" * 500 + "!",
+    "\ud800",
+]
+
+BYTES_STRESS_SEEDS = [
+    b"",
+    b"\x00" * 64,
+    b"\xff\xfe\xfd\x80",
+    b"[" * 400 + b"]" * 400,
+    b"{" * 400 + b"}" * 400,
+    b"../../etc/passwd",
+]
+
+
+def _text_strategy(st):
+    return st.one_of(st.sampled_from(STR_STRESS_SEEDS), st.text(max_size=256))
+
+
+def _bytes_strategy(st):
+    return st.one_of(st.sampled_from(BYTES_STRESS_SEEDS), st.binary(max_size=256))
+
+
+def _is_io_hint(hint):
+    name = str(hint)
+    if "BinaryIO" in name or "IO[bytes]" in name or "BufferedIO" in name or "RawIO" in name:
+        return "bytes"
+    if "TextIO" in name or "IO[str]" in name or "StringIO" in name:
+        return "str"
+    return None
+
+
+def _format_arg(val):
+    import io
+
+    if isinstance(val, io.BytesIO):
+        return f"io.BytesIO({val.getvalue()!r})"
+    if isinstance(val, io.StringIO):
+        return f"io.StringIO({val.getvalue()!r})"
+    return repr(val)
+
+
 def _strategy_for_param(param, hint, st):
+    import io
+
     if hint is not None and hint is not inspect._empty:
+        io_kind = _is_io_hint(hint)
+        if io_kind == "bytes":
+            return _bytes_strategy(st).map(io.BytesIO), True
+        if io_kind == "str":
+            return _text_strategy(st).map(io.StringIO), True
+        if hint is str or hint == "str":
+            return _text_strategy(st), True
+        if hint is bytes or hint == "bytes":
+            return _bytes_strategy(st), True
+        if hint is int or hint == "int":
+            return st.integers(min_value=-100000, max_value=100000), True
+        if hint is float or hint == "float":
+            return st.floats(allow_nan=True, allow_infinity=True), True
+        if hint is bool or hint == "bool":
+            return st.booleans(), True
+        if isinstance(hint, str):
+            return None, True
         try:
             return st.from_type(hint), True
         except Exception:
-            pass
+            # Explicit non-primitive type hint we can't construct -> skip to avoid false positives
+            return None, True
+
     name = param.name.lower()
     if any(h == name or name.endswith("_" + h) for h in BYTES_ARG_HINTS):
-        return st.binary(max_size=256), False
+        return _bytes_strategy(st), False
     if any(h == name or name.endswith("_" + h) for h in INT_ARG_HINTS):
         return st.integers(min_value=-100000, max_value=100000), False
     if any(h in name for h in STR_ARG_HINTS):
-        return st.text(max_size=256), False
-    return st.text(max_size=256), False
+        return _text_strategy(st), False
+    return _text_strategy(st), False
 
 
 def _innermost_repo_frame(tb, repo_path):
@@ -419,7 +511,12 @@ def _worker_main(repo_path, mod_name, func_name, max_examples):
     sys.stdout = devnull
     try:
         mod = importlib.import_module(mod_name)
-        func = getattr(mod, func_name)
+        if "." in func_name:
+            cls_name, method_name = func_name.split(".", 1)
+            cls = getattr(mod, cls_name)
+            func = getattr(cls(), method_name)
+        else:
+            func = getattr(mod, func_name)
     except BaseException as err:
         emit({"status": "skip", "reason": f"import failed: {type(err).__name__}"})
         return
@@ -433,7 +530,7 @@ def _worker_main(repo_path, mod_name, func_name, max_examples):
     try:
         hints = typing.get_type_hints(func)
     except Exception:
-        hints = {}
+        hints = getattr(func, "__annotations__", {}) or {}
 
     strategies = []
     all_typed = True
@@ -443,6 +540,9 @@ def _worker_main(repo_path, mod_name, func_name, max_examples):
         if param.default is not inspect._empty:
             continue
         strat, typed = _strategy_for_param(param, hints.get(param.name), st)
+        if strat is None:
+            emit({"status": "skip", "reason": f"unsupported type hint for '{param.name}'"})
+            return
         strategies.append(strat)
         if not typed:
             all_typed = False
@@ -462,20 +562,15 @@ def _worker_main(repo_path, mod_name, func_name, max_examples):
 
     sys.setrecursionlimit(300)
 
-    @settings(
-        max_examples=max_examples,
-        deadline=None,
-        database=None,
-        derandomize=True,
-        phases=[Phase.explicit, Phase.reuse, Phase.generate, Phase.target, Phase.shrink],
-        suppress_health_check=list(HealthCheck),
-    )
-    @given(st.tuples(*strategies))
-    def check(args):
+    def _call_once(args):
         if has_alarm:
             signal.alarm(1)
         try:
             func(*args)
+        except UnicodeError:
+            captured["args"] = args
+            captured["exc"] = sys.exc_info()
+            raise
         except (ValueError, SystemExit):
             # Expected validation errors or CLI exits on malformed input
             return
@@ -493,7 +588,41 @@ def _worker_main(repo_path, mod_name, func_name, max_examples):
             if has_alarm:
                 signal.alarm(0)
 
+    # Always run deterministic stress seeds on 1-arg str/bytes/IO targets first
+    seed_inputs = []
+    if len(strategies) == 1:
+        param = [
+            p for p in sig.parameters.values()
+            if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            and p.default is inspect._empty
+        ][0]
+        hint = hints.get(param.name)
+        io_kind = _is_io_hint(hint) if hint is not None else None
+        import io
+        if io_kind == "bytes":
+            seed_inputs = [(io.BytesIO(b),) for b in BYTES_STRESS_SEEDS]
+        elif io_kind == "str":
+            seed_inputs = [(io.StringIO(s),) for s in STR_STRESS_SEEDS]
+        elif hint is bytes or hint == "bytes":
+            seed_inputs = [(b,) for b in BYTES_STRESS_SEEDS]
+        elif hint in (None, str, "str") and not any(h == param.name.lower() for h in INT_ARG_HINTS):
+            seed_inputs = [(s,) for s in STR_STRESS_SEEDS]
+
+    @settings(
+        max_examples=max_examples,
+        deadline=None,
+        database=None,
+        derandomize=True,
+        phases=[Phase.explicit, Phase.reuse, Phase.generate, Phase.target, Phase.shrink],
+        suppress_health_check=list(HealthCheck),
+    )
+    @given(st.tuples(*strategies))
+    def check(args):
+        _call_once(args)
+
     try:
+        for seed in seed_inputs:
+            _call_once(seed)
         check()
     except Exception:
         if "exc" not in captured:
@@ -501,7 +630,7 @@ def _worker_main(repo_path, mod_name, func_name, max_examples):
             return
         exc_type, exc_val, exc_tb = captured["exc"]
         file_path, line_no = _innermost_repo_frame(exc_tb, repo_path)
-        repro_args = ", ".join(repr(a) for a in captured["args"])
+        repro_args = ", ".join(_format_arg(a) for a in captured["args"])
         if len(repro_args) > 200:
             repro_args = repro_args[:197] + "..."
         emit(
