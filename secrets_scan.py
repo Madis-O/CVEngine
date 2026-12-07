@@ -1,0 +1,144 @@
+#Secrets_scan.py  Offline hardcoded secret and credential scanner
+# Walks a repo for leaked API keys, private keys, tokens, and hardcoded passwords.
+from collections import namedtuple
+import os
+import re
+
+SecretFinding = namedtuple(
+    "SecretFinding",
+    ["rule", "file", "line", "match", "score", "cause", "fix"],
+)
+
+SKIP_DIRS = {
+    ".git", ".venv", "venv", "env", "__pycache__", "node_modules",
+    "build", "dist", ".tox", ".mypy_cache", "vendor",
+}
+
+SKIP_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".tar", ".gz",
+    ".whl", ".pyc", ".so", ".dylib", ".dll", ".exe", ".bin", ".lock", ".svg",
+}
+
+MAX_FILE_BYTES = 512 * 1024
+
+PATTERNS = [
+    (
+        "private-key",
+        re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"),
+        9.5,
+        "Private cryptographic key committed in source",
+        "Remove the key from source and git history, revoke it, and load keys from a secrets manager",
+    ),
+    (
+        "aws-access-key",
+        re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+        9.0,
+        "AWS access key ID found in source",
+        "Rotate the IAM key immediately and use IAM roles or environment variables",
+    ),
+    (
+        "github-token",
+        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b"),
+        9.0,
+        "GitHub personal/OAuth access token found in source",
+        "Revoke the token in GitHub settings and inject via CI/environment secrets",
+    ),
+    (
+        "slack-token",
+        re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,48}\b"),
+        8.5,
+        "Slack API token found in source",
+        "Revoke the Slack token and move it to environment configuration",
+    ),
+    (
+        "stripe-live-key",
+        re.compile(r"\bsk_live_[0-9a-zA-Z]{24,}\b"),
+        9.0,
+        "Stripe live secret key found in source",
+        "Roll the Stripe secret key immediately and load from server-side secrets",
+    ),
+    (
+        "google-api-key",
+        re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"),
+        8.0,
+        "Google API key found in source",
+        "Restrict or rotate the key in Google Cloud Console and move out of source",
+    ),
+    (
+        "jwt-token",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+        7.0,
+        "Hardcoded JWT token found in source",
+        "Remove static tokens from code and issue short-lived tokens at runtime",
+    ),
+    (
+        "generic-secret-assign",
+        re.compile(
+            r"""(?i)\b(?:password|passwd|pwd|api_key|apikey|secret_key|access_token|auth_token|private_key)\s*[:=]\s*['"]([^'"\s]{8,})['"]"""
+        ),
+        7.5,
+        "Hardcoded credential or API secret assignment",
+        "Move credentials to environment variables or a vault instead of hardcoding in source",
+    ),
+]
+
+PLACEHOLDERS = ("example", "changeme", "your_", "dummy", "placeholder", "xxxx", "test_", "fake", "sample")
+
+
+def _mask(value):
+    text = value.strip()
+    if len(text) <= 10:
+        return text[:3] + "***"
+    return text[:6] + "..." + text[-4:]
+
+
+def _looks_placeholder(text):
+    lower = text.lower()
+    return any(p in lower for p in PLACEHOLDERS)
+
+
+def scan_secrets(repo_path):
+    repo_path = os.path.abspath(repo_path)
+    findings = []
+    scanned = 0
+
+    for dirpath, dirnames, filenames in os.walk(repo_path):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+        for filename in sorted(filenames):
+            ext = os.path.splitext(filename)[1].lower()
+            if ext in SKIP_EXTS:
+                continue
+            full_path = os.path.join(dirpath, filename)
+            try:
+                if os.path.getsize(full_path) > MAX_FILE_BYTES:
+                    continue
+                with open(full_path, encoding="utf-8", errors="ignore") as handle:
+                    lines = handle.readlines()
+            except OSError:
+                continue
+
+            scanned += 1
+            rel_path = os.path.relpath(full_path, repo_path)
+            for line_no, line in enumerate(lines, 1):
+                for rule, regex, score, cause, fix in PATTERNS:
+                    match = regex.search(line)
+                    if not match:
+                        continue
+                    raw = match.group(1) if match.lastindex else match.group(0)
+                    if rule == "generic-secret-assign" and _looks_placeholder(raw):
+                        continue
+                    findings.append(
+                        SecretFinding(
+                            rule=rule,
+                            file=rel_path,
+                            line=line_no,
+                            match=_mask(raw),
+                            score=score,
+                            cause=cause,
+                            fix=fix,
+                        )
+                    )
+                    break
+
+    findings.sort(key=lambda f: (-f.score, f.file, f.line))
+    return scanned, findings

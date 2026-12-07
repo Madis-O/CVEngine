@@ -115,6 +115,28 @@ def _module_name(file_path, roots):
     return None
 
 
+DANGEROUS_CALLS = {
+    "eval", "exec", "system", "popen", "remove", "unlink", "rmdir", "rmtree",
+    "Popen", "check_output", "check_call",
+}
+
+
+def _has_dangerous_side_effects(func_node):
+    for node in ast.walk(func_node):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in DANGEROUS_CALLS:
+                return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr in DANGEROUS_CALLS:
+                return True
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "subprocess"
+            ):
+                return True
+    return False
+
+
 def find_python_targets(repo_path):
     roots = _search_roots(repo_path)
     targets = []
@@ -139,6 +161,8 @@ def find_python_targets(repo_path):
                 if not isinstance(node, ast.FunctionDef):
                     continue
                 if node.name.startswith("_") or node.name == "main":
+                    continue
+                if _has_dangerous_side_effects(node):
                     continue
                 args = node.args.posonlyargs + node.args.args
                 required = len(args) - len(node.args.defaults)
