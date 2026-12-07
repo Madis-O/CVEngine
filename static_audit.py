@@ -9,6 +9,7 @@ import shutil
 import subprocess
 
 from explain import cvss_score, rule_metadata
+from redos import verify_redos
 
 StaticFinding = namedtuple(
     "StaticFinding",
@@ -40,7 +41,7 @@ JS_LINE_RULES = [
     ("os-shell-exec", re.compile(r"\b(?:child_process\.exec|execSync|exec)\s*\("),
      "Shell command execution in Node.js (command injection risk if input is untrusted)",
      "Use execFile/spawn with an argument array and shell: false"),
-    ("xss-template", re.compile(r"(?:dangerouslySetInnerHTML|\.innerHTML\s*=|\.outerHTML\s*=|document\.write\s*\()"),
+    ("xss-template", re.compile(r"(?:dangerouslySetInnerHTML|\.(?:innerHTML|outerHTML)\s*=(?!\s*['\"]\s*['\"]\s*(?:;|$))|document\.write\s*\()"),
      "Unsanitized HTML sink (potential XSS)",
      "Use textContent/safe templating or sanitize with DOMPurify before rendering HTML"),
     ("tls-no-verify", re.compile(r"rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0"),
@@ -293,13 +294,17 @@ def _audit_ast(tree, rel_path, lines):
                     "Use defusedxml or disable DTD/entity resolution (resolve_entities=False)",
                 )
             elif name in RE_FUNCS and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                if is_redos_pattern(node.args[0].value):
-                    add(
-                        "redos-regex",
-                        node.lineno,
-                        f"Regex in {name}() has nested quantifiers or overlapping alternation (ReDoS risk)",
-                        "Rewrite the regex without nested quantifiers, use possessive/atomic groups, or cap input length",
-                    )
+                pattern = node.args[0].value
+                if is_redos_pattern(pattern):
+                    proof = verify_redos(pattern)
+                    if proof.get("verified"):
+                        detail = f"{proof['ms']}ms at len={proof['sample_len']}, {proof['growth']}x growth"
+                        add(
+                            "redos-regex",
+                            node.lineno,
+                            f"Verified ReDoS in {name}() — super-linear backtracking ({detail})",
+                            "Rewrite the regex without nested quantifiers, use atomic/possessive groups, or cap input length",
+                        )
 
     return findings
 
@@ -315,17 +320,21 @@ def _audit_js_file(rel_path, lines):
                 findings.append(_make_finding(rule, rel_path, lineno, stripped, cause, fix))
         for regex in (JS_REGEX_LIT, JS_NEW_REGEXP):
             for match in regex.finditer(line):
-                if is_redos_pattern(match.group(1)):
-                    findings.append(
-                        _make_finding(
-                            "redos-regex",
-                            rel_path,
-                            lineno,
-                            stripped,
-                            "JavaScript/TypeScript regex has nested quantifiers or overlapping alternation (ReDoS risk)",
-                            "Rewrite the regex without nested quantifiers or bound input length before matching",
+                pattern = match.group(1)
+                if is_redos_pattern(pattern):
+                    proof = verify_redos(pattern)
+                    if proof.get("verified"):
+                        detail = f"{proof['ms']}ms at len={proof['sample_len']}, {proof['growth']}x growth"
+                        findings.append(
+                            _make_finding(
+                                "redos-regex",
+                                rel_path,
+                                lineno,
+                                stripped,
+                                f"Verified JS/TS ReDoS — super-linear backtracking ({detail})",
+                                "Rewrite the regex without nested quantifiers or bound input length before matching",
+                            )
                         )
-                    )
                     break
     return findings
 

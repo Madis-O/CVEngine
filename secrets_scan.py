@@ -84,7 +84,7 @@ PATTERNS = [
     ),
 ]
 
-PLACEHOLDERS = ("example", "changeme", "your_", "dummy", "placeholder", "xxxx", "test_", "fake", "sample")
+PLACEHOLDERS = ("example", "changeme", "your_", "your-", "dummy", "placeholder", "xxxx", "test_", "fake", "sample")
 
 
 def _mask(value):
