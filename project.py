@@ -1,5 +1,5 @@
 #Project.py  Recursive multi-ecosystem dependency & lockfile scanner
-# Reads requirements.txt, poetry.lock, Pipfile.lock, uv.lock, package.json, package-lock.json, composer.lock/json, go.mod, Cargo.lock, Gemfile.lock, and pom.xml.
+# Reads requirements.txt, poetry.lock, Pipfile.lock, uv.lock, package.json, package-lock.json, composer.lock/json, go.mod, Cargo.lock, Gemfile.lock, pom.xml, and Gradle build/catalog files.
 import json
 import os
 import re
@@ -22,6 +22,15 @@ TOML_PKG = re.compile(r'\[\[package\]\](.*?)(?=\[\[package\]\]|\Z)', re.DOTALL)
 TOML_NAME = re.compile(r'^\s*name\s*=\s*"([^"]+)"', re.MULTILINE)
 TOML_VER = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.MULTILINE)
 GEM_SPEC = re.compile(r"^\s{4}([A-Za-z0-9_.-]+)\s+\(([^)\s]+)\)\s*$")
+GRADLE_DEP = re.compile(
+    r"""^\s*(?:implementation|api|compileOnly|runtimeOnly|classpath|compile|runtime|annotationProcessor)\s*(?:\(\s*)?['"]([A-Za-z0-9._-]+):([A-Za-z0-9._-]+):([^'"\s]+)['"]"""
+)
+TOML_KV = re.compile(r"""^\s*([A-Za-z0-9_.-]+)\s*=\s*['"]([^'"]+)['"]""")
+TOML_LIB_MODULE = re.compile(r"""module\s*=\s*['"]([A-Za-z0-9._-]+:[A-Za-z0-9._-]+)['"]""")
+TOML_LIB_GROUP = re.compile(r"""group\s*=\s*['"]([A-Za-z0-9._-]+)['"]""")
+TOML_LIB_NAME = re.compile(r"""name\s*=\s*['"]([A-Za-z0-9._-]+)['"]""")
+TOML_LIB_VER = re.compile(r"""\bversion\s*=\s*['"]([^'"]+)['"]""")
+TOML_LIB_VER_REF = re.compile(r"""version\.ref\s*=\s*['"]([^'"]+)['"]""")
 
 
 def read_requirements(path):
@@ -259,6 +268,80 @@ def read_pom_xml(path):
     return packages, skipped
 
 
+def read_gradle(path):
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            lines = handle.readlines()
+    except (OSError, UnicodeDecodeError):
+        raise DiscoverError("folder", f"couldn't read {path}")
+    packages = []
+    skipped = []
+    for raw in lines:
+        line = raw.split("//")[0].strip()
+        if not line:
+            continue
+        match = GRADLE_DEP.match(line)
+        if not match:
+            continue
+        coord = f"{match.group(1)}:{match.group(2)}"
+        ver = match.group(3).strip()
+        if "$" in ver or ver.endswith("+") or ver.startswith("[") or ver.startswith("("):
+            skipped.append(Unpinned(coord, ver, "dynamic or variable Gradle version"))
+        else:
+            packages.append((coord, ver, "Maven"))
+    return packages, skipped
+
+
+def read_gradle_catalog(path):
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            lines = handle.readlines()
+    except (OSError, UnicodeDecodeError):
+        raise DiscoverError("folder", f"couldn't read {path}")
+    versions = {}
+    packages = []
+    skipped = []
+    section = ""
+    for raw in lines:
+        line = raw.split("#")[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if section == "versions":
+            m = TOML_KV.match(line)
+            if m:
+                versions[m.group(1)] = m.group(2)
+        elif section == "libraries":
+            if "=" not in line:
+                continue
+            rhs = line.split("=", 1)[1].strip()
+            if rhs.startswith(("'", '"')):
+                val = rhs.strip("'\" ")
+                parts = val.split(":")
+                if len(parts) == 3 and parts[2]:
+                    packages.append((f"{parts[0]}:{parts[1]}", parts[2], "Maven"))
+                continue
+            mod = TOML_LIB_MODULE.search(rhs)
+            if mod:
+                coord = mod.group(1)
+            else:
+                g = TOML_LIB_GROUP.search(rhs)
+                n = TOML_LIB_NAME.search(rhs)
+                if not (g and n):
+                    continue
+                coord = f"{g.group(1)}:{n.group(1)}"
+            ver_m = TOML_LIB_VER.search(rhs)
+            ref_m = TOML_LIB_VER_REF.search(rhs)
+            ver = ver_m.group(1) if ver_m else (versions.get(ref_m.group(1), "") if ref_m else "")
+            if ver:
+                packages.append((coord, ver, "Maven"))
+            else:
+                skipped.append(Unpinned(coord, "unresolved", "unresolved Gradle catalog version"))
+    return packages, skipped
+
+
 # Lockfiles take precedence over loose manifests in the same directory
 LOCK_PRECEDENCE = {
     "package-lock.json": "package.json",
@@ -278,6 +361,9 @@ READERS = {
     "Cargo.lock": read_cargo_lock,
     "Gemfile.lock": read_gemfile_lock,
     "pom.xml": read_pom_xml,
+    "build.gradle": read_gradle,
+    "build.gradle.kts": read_gradle,
+    "libs.versions.toml": read_gradle_catalog,
 }
 
 

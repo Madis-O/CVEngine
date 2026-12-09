@@ -44,6 +44,30 @@ KIND_SANITIZERS = {
 }
 
 PATH_GUARD_FUNCS = {"commonpath", "startswith", "is_relative_to"}
+SQL_RECEIVER_TOKENS = (
+    "cursor", "cur", "conn", "connection", "db", "session", "engine",
+    "sql", "sqlite", "postgres", "pg", "mysql", "tx", "stmt", "query", "pool",
+)
+NON_SQL_RECEIVERS = ("gdb", "lldb", "script", "cmd", "task", "job", "action", "runner", "workflow", "plugin")
+SQL_KEYWORDS = ("select ", "insert ", "update ", "delete ", "drop ", "union ", "where ")
+
+
+def _looks_sql_execute(name, arg_node):
+    prefix = name.rsplit(".", 1)[0].lower()
+    parts = prefix.split(".")
+    if any(p in NON_SQL_RECEIVERS for p in parts):
+        return False
+    if any(tok in prefix for tok in SQL_RECEIVER_TOKENS):
+        return True
+    # Fall back to checking if the query expression itself mentions SQL or text(...)
+    for sub in ast.walk(arg_node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            low = sub.value.lower()
+            if any(k in low for k in SQL_KEYWORDS):
+                return True
+        elif isinstance(sub, ast.Call) and _call_name(sub) in ("text", "sqlalchemy.text", "sa.text"):
+            return True
+    return False
 
 
 def _call_name(node):
@@ -279,16 +303,31 @@ def _check_sink_call(node, env, rel_path, lines, findings):
             )
             return
 
-    # 4. Unsafe Deserialization (CWE-502)
-    if name in ("pickle.loads", "pickle.load", "marshal.loads") and node.args:
+    # 4. Unsafe Deserialization (CWE-502) — includes ML/AI pickle loaders
+    if name in (
+        "pickle.loads", "pickle.load", "marshal.loads",
+        "joblib.load", "dill.loads", "dill.load", "cloudpickle.loads", "cloudpickle.load",
+    ) and node.args:
         trace, kinds = _expr_taint(node.args[0], env)
         if trace and "deser" in kinds:
             record(
                 "unsafe-deserialize",
                 trace,
                 f"{name}()",
-                f"Tainted input reaches unsafe deserializer {name}()",
-                "Use JSON or a safe schema-validated format instead of pickle/marshal",
+                f"Tainted input reaches unsafe pickle-based deserializer {name}()",
+                "Use safetensors/JSON/ONNX or a safe schema-validated format instead of pickle-based loaders",
+            )
+            return
+
+    if name == "torch.load" and node.args and not _is_const_bool(_kwarg(node, "weights_only"), True):
+        trace, kinds = _expr_taint(node.args[0], env)
+        if trace and "deser" in kinds:
+            record(
+                "unsafe-deserialize",
+                trace,
+                "torch.load()",
+                "Tainted model path reaches torch.load() without weights_only=True (pickle RCE)",
+                "Pass weights_only=True to torch.load() or migrate model weights to safetensors",
             )
             return
 
@@ -313,7 +352,7 @@ def _check_sink_call(node, env, rel_path, lines, findings):
                 return
 
     # 5. SQL Injection (CWE-89)
-    if name.endswith(".execute") and node.args:
+    if name.endswith(".execute") and node.args and _looks_sql_execute(name, node.args[0]):
         trace, kinds = _expr_taint(node.args[0], env)
         if trace and "sql" in kinds:
             record(

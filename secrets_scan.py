@@ -74,6 +74,34 @@ PATTERNS = [
         "Remove static tokens from code and issue short-lived tokens at runtime",
     ),
     (
+        "anthropic-api-key",
+        re.compile(r"\bsk-ant-api\d{2}-[A-Za-z0-9_-]{20,}\b"),
+        9.1,
+        "Anthropic API key found in source",
+        "Revoke the key in Anthropic Console immediately and inject via environment secrets",
+    ),
+    (
+        "openai-api-key",
+        re.compile(r"\bsk-proj-[A-Za-z0-9_-]{20,}\b"),
+        9.1,
+        "OpenAI project API key found in source",
+        "Revoke the key in OpenAI dashboard immediately and load from environment variables",
+    ),
+    (
+        "npm-token",
+        re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"),
+        9.1,
+        "npm registry auth token found in source (supply-chain publish risk)",
+        "Revoke the npm token immediately and use short-lived CI OIDC / secrets",
+    ),
+    (
+        "pypi-token",
+        re.compile(r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{20,}\b"),
+        9.1,
+        "PyPI API token found in source (supply-chain publish risk)",
+        "Revoke the PyPI token immediately and switch to Trusted Publishers (OIDC)",
+    ),
+    (
         "generic-secret-assign",
         re.compile(
             r"""(?i)(?:\b(?:password|passwd|pwd|api_key|apikey|secret_key|access_token|auth_token|private_key|cookieSecret|cryptoKey|jwtSecret|jwt_secret|signing_key|client_secret)\b|\[['"](?:SECRET_KEY|API_KEY|JWT_SECRET|PRIVATE_KEY)['"]\])\s*[:=]\s*['"]([^'"\s]{4,})['"]"""
@@ -87,10 +115,28 @@ PATTERNS = [
 PLACEHOLDERS = ("example", "changeme", "your_", "your-", "dummy", "placeholder", "xxxx", "test_", "fake", "sample")
 
 PREFILTER = re.compile(
-    r"(?i)PRIVATE KEY|AKIA|ASIA|gh[pousr]_|xox[baprs]-|sk_live_|AIza|eyJ|"
+    r"(?i)PRIVATE KEY|AKIA|ASIA|gh[pousr]_|xox[baprs]-|sk_live_|sk-ant-api|sk-proj-|npm_|pypi-AgEI|AIza|eyJ|"
     r"password|passwd|pwd|api_key|apikey|secret_key|access_token|auth_token|private_key|"
     r"cookiesecret|cryptokey|jwtsecret|jwt_secret|signing_key|client_secret"
 )
+PEM_BODY_LINE = re.compile(r"^[A-Za-z0-9+/=]{16,}$")
+
+
+def _has_pem_body(lines, line_idx, line):
+    # Skip bare PEM header strings inside code (e.g. writer.print("-----BEGIN PRIVATE KEY-----"))
+    after = line.split("PRIVATE KEY-----", 1)[-1]
+    if re.search(r"(?:\\n)?[A-Za-z0-9+/=]{20,}", after):
+        return True
+    # Check next few lines for real base64 key material or PEM Proc-Type/DEK-Info header
+    for nxt in lines[line_idx:line_idx + 4]:
+        s = nxt.strip().strip('"\'+,;\\ ')
+        if not s:
+            continue
+        if s.startswith(("Proc-Type:", "DEK-Info:")):
+            return True
+        if PEM_BODY_LINE.match(s):
+            return True
+    return False
 
 
 def _mask(value):
@@ -137,6 +183,8 @@ def scan_secrets(repo_path):
                     if not match:
                         continue
                     raw = match.group(1) if match.lastindex else match.group(0)
+                    if rule == "private-key" and not _has_pem_body(lines, line_no, line):
+                        continue
                     if rule == "generic-secret-assign" and _looks_placeholder(raw):
                         continue
                     cwe, vector, cvss = rule_metadata(rule)
