@@ -17,7 +17,7 @@ ESC = "__esc__"
 def _esc_bindings():
     kb = KeyBindings()
 
-    @kb.add("escape")
+    @kb.add("escape", eager=True)
     def _on_escape(event):
         event.app.exit(result=ESC)
 
@@ -33,6 +33,7 @@ def _ask(question):
             [question.application.key_bindings, _ESC_KB]
         )
         question.application.ttimeoutlen = 0.05
+        question.application.timeoutlen = 0.05
     return question.ask()
 
 
@@ -58,7 +59,7 @@ HINT = "↑/↓ move · enter select · esc back · ctrl-c quit"
 
 def _item(label, desc, value):
     return Choice(
-        title=[("", f"{label:<22}"), ("class:desc", desc)],
+        title=[("", f"{label:<19}"), ("class:desc", desc)],
         value=value,
     )
 
@@ -78,14 +79,14 @@ def show_banner(version="0.2.0"):
 def choose_scan():
     while True:
         kind = _ask(questionary.select(
-            "Select action",
+            "Action",
             choices=[
-                _item("Full Repo Audit", "Secrets, taint, static, ReDoS, hunt & deps", "audit"),
-                _item("Scan Project Folder", "Check lockfiles across 7 ecosystems via OSV", "folder"),
-                _item("Scan Installed", "Check pip, npm, apt, or rpm on this machine", "packages"),
-                _item("Hunt a Repo", "Sandboxed Hypothesis crash fuzzing (Python)", "hunt"),
-                _item("Lookup Package", "Check a single PyPI package & version", "package"),
-                _item("Settings", "Tune theme, examples, sandbox, OSV & exports", "settings"),
+                _item("Full Repo Audit", "Secrets, taint, static, hunt & deps", "audit"),
+                _item("Project Folder", "Lockfiles across 7 ecosystems (OSV)", "folder"),
+                _item("Installed Packages", "pip, npm, apt, or rpm on this host", "packages"),
+                _item("Hunt a Repo", "Sandboxed Python crash fuzzing", "hunt"),
+                _item("Lookup Package", "Single PyPI package & version", "package"),
+                _item("Settings", "Theme, examples, sandbox & exports", "settings"),
                 Choice(title=[("class:desc", "Exit")], value="__exit__"),
             ],
             qmark=PTR,
