@@ -3,6 +3,8 @@
 import json
 import os
 
+from display import severity_tag
+
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 
 
@@ -78,7 +80,7 @@ def _to_markdown(result):
         lines.append("## Hardcoded Secrets")
         lines.append("")
         for f in secrets:
-            lines.append(f"- **[{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}` (`{f.match}`)")
+            lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}` (`{f.match}`)")
             lines.append(f"  - **CVSS 3.1:** `{f.vector}`")
             lines.append(f"  - **Cause:** {f.cause}")
             lines.append(f"  - **Fix:** {f.fix}")
@@ -88,7 +90,7 @@ def _to_markdown(result):
         lines.append("## Taint / Dataflow Findings")
         lines.append("")
         for f in taint:
-            lines.append(f"- **[{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}`")
+            lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}`")
             lines.append(f"  - **CVSS 3.1:** `{f.vector}`")
             lines.append(f"  - **Dataflow:** `{f.trace}`")
             if f.code:
@@ -101,7 +103,7 @@ def _to_markdown(result):
         lines.append("## Static Security Findings")
         lines.append("")
         for f in static:
-            lines.append(f"- **[{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}`")
+            lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}`")
             lines.append(f"  - **CVSS 3.1:** `{f.vector}`")
             if f.code:
                 lines.append(f"  - **Code:** `{f.code}`")
@@ -114,7 +116,7 @@ def _to_markdown(result):
         lines.append("")
         for f in crashes:
             loc = f"{f.file}:{f.line}" if f.line else f.file
-            lines.append(f"- **[{f.score:.1f}] `{f.exc_type}` ({f.cwe})** — `{f.func}` (`{loc}`)")
+            lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.exc_type}` ({f.cwe})** — `{f.func}` (`{loc}`)")
             lines.append(f"  - **CVSS 3.1:** `{f.vector}`")
             lines.append(f"  - **Repro:** `{f.repro}`")
             if f.code:
@@ -127,9 +129,9 @@ def _to_markdown(result):
         lines.append("## Vulnerable Dependencies (OSV)")
         lines.append("")
         for d in deps:
-            upgrade = f" → `{d['fix']}`" if d["fix"] else ""
+            upgrade = f" → fix: `{d['fix']}`" if d["fix"] else ""
             lines.append(
-                f"- **[{d['score']:.1f}]** `{d['name']} {d['version']}`{upgrade} ({d['count']} advisories)"
+                f"- **{severity_tag(d['score'])} [{d['score']:.1f}]** `{d['name']} {d['version']}`{upgrade} ({d['count']} advisories)"
             )
         lines.append("")
 
@@ -232,12 +234,13 @@ def _to_advisory_markdown(result):
 
     for idx, item in enumerate(candidates, 1):
         sev = _severity_label(item["score"])
+        tag = severity_tag(item["score"])
         lines.extend([
             "---",
             "",
-            f"## Candidate {idx}: {item['title']}",
+            f"## Candidate {idx}: {tag} {item['title']}",
             "",
-            f"- **Severity:** {sev} ({item['score']:.1f})",
+            f"- **Severity:** {tag} {sev} ({item['score']:.1f})",
             f"- **CVSS v3.1 Vector:** `{item['vector']}`",
             f"- **Weakness (CWE):** `{item['cwe']}`",
             f"- **Affected Target / Commit:** `{repo}` @ `{commit}`",

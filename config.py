@@ -4,6 +4,7 @@ import json
 import os
 
 DEFAULTS = {
+    "theme": "dark",
     "examples": 50,
     "check_deps": True,
     "sandbox": "auto",

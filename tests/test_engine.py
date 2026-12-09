@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 from audit import exceeds_threshold
 from config import DEFAULTS, load_config, reset_config, save_config
-from export import build_sarif, export_sarif
+import display
+from export import _to_advisory_markdown, _to_markdown, build_sarif, export_sarif
 from hunt import HuntError, _build_worker_cmd, _normalize_git_url, _scrubbed_env, hunt_python, is_git_url
 import menu
 from project import read_project
@@ -412,6 +413,55 @@ class TestMenuUX(unittest.TestCase):
                     os.environ.pop("CVENGINE_CONFIG", None)
                 else:
                     os.environ["CVENGINE_CONFIG"] = old
+
+    def test_display_themes_no_color_bold_critical_and_export_tags(self):
+        old_nc = os.environ.pop("NO_COLOR", None)
+        try:
+            display.set_theme("dark")
+            self.assertEqual(display.blend(8.0), (240, 80, 80))
+            self.assertEqual(display.blend(10.0), (255, 95, 95))
+            # Bold on Critical (>= 9.0), non-bold on High (< 9.0)
+            self.assertIn("\033[1;38;2;", display.paint("CRIT", 9.5))
+            self.assertNotIn("\033[1;38;2;", display.paint("HIGH", 8.5))
+            self.assertIn("fix:", display.fix_marker())
+
+            display.set_theme("light")
+            self.assertEqual(display.blend(4.0), (135, 95, 0))
+            self.assertEqual(display.blend(8.0), (170, 20, 20))
+            self.assertEqual(display.blend(10.0), (190, 0, 0))
+
+            display.set_theme("mono")
+            self.assertEqual(display.paint("plain", 9.8), "plain")
+            self.assertEqual(display.fix_marker(), "• fix:")
+
+            display.set_theme("dark")
+            os.environ["NO_COLOR"] = "1"
+            self.assertEqual(display.get_theme(), "mono")
+            self.assertEqual(display.paint("plain", 9.8), "plain")
+        finally:
+            if old_nc is None:
+                os.environ.pop("NO_COLOR", None)
+            else:
+                os.environ["NO_COLOR"] = old_nc
+            display.set_theme("dark")
+
+        taint_hits = analyze_python_taint_source(
+            'import os\ndef f(p):\n    return open(os.path.join("/tmp", p))\n',
+            "app.py",
+        )
+        res = {
+            "target": "demo",
+            "commit": "abc",
+            "remote": "",
+            "timestamp": "2026-12-09 20:00 UTC",
+            "secrets": {"scanned": 1, "findings": []},
+            "taint": {"scanned": 1, "findings": taint_hits},
+            "static": {"scanned": 1, "findings": []},
+            "hunt": {"tested": 0, "findings": [], "skipped": [], "note": ""},
+            "deps": {"scanned": 0, "findings": [], "note": ""},
+        }
+        self.assertIn("[HIGH]", _to_markdown(res))
+        self.assertIn("[HIGH]", _to_advisory_markdown(res))
 
 
 if __name__ == "__main__":

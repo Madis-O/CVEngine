@@ -8,18 +8,24 @@ import questionary
 from questionary import Choice, Style
 
 from config import reset_config, save_config
-from display import THEME_ACCENT, THEME_ANSWER, THEME_MUTED, accent, muted, warn
+from display import UI_THEMES, accent, get_theme, muted, set_theme, warn
 
-THEME = Style([
-    ("qmark", f"fg:{THEME_ACCENT} bold"),
-    ("question", "bold"),
-    ("pointer", f"fg:{THEME_ACCENT} bold"),
-    ("highlighted", "bold"),
-    ("selected", f"fg:{THEME_ACCENT}"),
-    ("answer", f"fg:{THEME_ANSWER}"),
-    ("instruction", f"fg:{THEME_MUTED}"),
-    ("desc", f"fg:{THEME_MUTED}"),
-])
+
+def _style():
+    ui = UI_THEMES.get(get_theme())
+    if not ui:
+        return Style([])
+    return Style([
+        ("qmark", f"fg:{ui['accent_hex']} bold"),
+        ("question", "bold"),
+        ("pointer", f"fg:{ui['accent_hex']} bold"),
+        ("highlighted", "bold"),
+        ("selected", f"fg:{ui['accent_hex']}"),
+        ("answer", f"fg:{ui['answer_hex']}"),
+        ("instruction", f"fg:{ui['muted_hex']}"),
+        ("desc", f"fg:{ui['muted_hex']}"),
+    ])
+
 
 PTR = "❯"
 HINT = "↑/↓ move · enter select · ctrl-c quit"
@@ -60,7 +66,7 @@ def choose_scan():
             qmark=PTR,
             pointer=PTR,
             instruction=HINT,
-            style=THEME,
+            style=_style(),
         ).ask()
 
         if kind in (None, "__exit__"):
@@ -85,7 +91,7 @@ def choose_scan():
             qmark=PTR,
             pointer=PTR,
             instruction=HINT,
-            style=THEME,
+            style=_style(),
         ).ask()
 
         if picked == "__back__":
@@ -102,6 +108,7 @@ def choose_settings(cfg):
         choice = questionary.select(
             "Settings (saved to ~/.cvengine.json)",
             choices=[
+                _item("Color theme", f"Current: {cfg['theme']} (dark / light / mono)", "theme"),
                 _item("Hunt examples", f"Current: {cfg['examples']} per target", "examples"),
                 _item("OSV dep checks", f"Current: {deps_label}", "check_deps"),
                 _item("Hunt sandbox", f"Current: {sandbox_label}", "sandbox"),
@@ -113,13 +120,30 @@ def choose_settings(cfg):
             qmark=PTR,
             pointer=PTR,
             instruction=HINT,
-            style=THEME,
+            style=_style(),
         ).ask()
 
         if choice in (None, "__back__"):
             return cfg
 
-        if choice == "examples":
+        if choice == "theme":
+            picked = questionary.select(
+                "Color theme (NO_COLOR env overrides to mono)",
+                choices=[
+                    _item("dark", "High-contrast palette for dark terminals", "dark"),
+                    _item("light", "High-contrast palette for light/glare screens", "light"),
+                    _item("mono", "No ANSI colors, plain text labels only", "mono"),
+                ],
+                qmark=PTR,
+                pointer=PTR,
+                instruction=HINT,
+                style=_style(),
+            ).ask()
+            if picked is not None:
+                cfg["theme"] = picked
+                set_theme(picked)
+                save_config(cfg)
+        elif choice == "examples":
             picked = questionary.select(
                 "Hypothesis examples per hunt target",
                 choices=[
@@ -131,7 +155,7 @@ def choose_settings(cfg):
                 qmark=PTR,
                 pointer=PTR,
                 instruction=HINT,
-                style=THEME,
+                style=_style(),
             ).ask()
             if picked is not None:
                 cfg["examples"] = picked
@@ -149,7 +173,7 @@ def choose_settings(cfg):
                 qmark=PTR,
                 pointer=PTR,
                 instruction=HINT,
-                style=THEME,
+                style=_style(),
             ).ask()
             if picked is not None:
                 cfg["sandbox"] = picked
@@ -168,7 +192,7 @@ def choose_settings(cfg):
                 qmark=PTR,
                 pointer=PTR,
                 instruction=HINT,
-                style=THEME,
+                style=_style(),
             ).ask()
             if picked is not None:
                 cfg["default_export"] = picked
@@ -186,13 +210,14 @@ def choose_settings(cfg):
                 qmark=PTR,
                 pointer=PTR,
                 instruction=HINT,
-                style=THEME,
+                style=_style(),
             ).ask()
             if picked is not None:
                 cfg["fail_on"] = None if picked == "__none__" else picked
                 save_config(cfg)
         elif choice == "reset":
             cfg = reset_config()
+            set_theme(cfg["theme"])
 
 
 def confirm_unsafe_hunt():
@@ -202,7 +227,7 @@ def confirm_unsafe_hunt():
         "Run anyway against a trusted local repo?",
         default=False,
         qmark=PTR,
-        style=THEME,
+        style=_style(),
     ).ask()
     return bool(ans)
 
@@ -212,7 +237,7 @@ def choose_folder():
         "Project folder ('.' for cwd, empty to go back)",
         default="",
         qmark=PTR,
-        style=THEME,
+        style=_style(),
     ).ask()
     return val.strip() if val and val.strip() else None
 
@@ -222,7 +247,7 @@ def choose_repo():
         "Repo path or git URL ('.' for cwd, empty to go back)",
         default="",
         qmark=PTR,
-        style=THEME,
+        style=_style(),
     ).ask()
     return val.strip() if val and val.strip() else None
 
@@ -231,7 +256,7 @@ def choose_package():
     name = questionary.text(
         "PyPI package name (empty to go back)",
         qmark=PTR,
-        style=THEME,
+        style=_style(),
     ).ask()
     if not name or not name.strip():
         return None, None
@@ -267,7 +292,7 @@ def choose_audit_export(default_export="ask"):
         qmark=PTR,
         pointer=PTR,
         instruction=HINT,
-        style=THEME,
+        style=_style(),
     ).ask()
 
     if not kind or kind == "__none__":
@@ -283,7 +308,7 @@ def choose_audit_export(default_export="ask"):
         "Output file",
         default=defaults[kind],
         qmark=PTR,
-        style=THEME,
+        style=_style(),
     ).ask()
     if not path or not path.strip():
         return None, None, None

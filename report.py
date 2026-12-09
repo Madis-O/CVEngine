@@ -1,7 +1,7 @@
 #Report.py  Reporting for the CLI
 # Everything that gets printed is here
 import sys
-from display import message_for, paint
+from display import fix_marker, message_for, paint, severity_tag
 from scoring import vuln_score
 
 
@@ -57,7 +57,7 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
             print()
             print(f"=== Secrets ({len(secrets)}) ===")
             for f in secrets:
-                tag = paint(f"[{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
+                tag = paint(f"{severity_tag(f.score)} [{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
                 print(f"{tag}  {f.file}:{f.line} ({f.match})")
                 print(f"  cause : {f.cause}")
                 print(f"  fix   : {f.fix}")
@@ -66,7 +66,7 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
             print()
             print(f"=== Taint / Dataflow ({len(taint)}) ===")
             for f in taint:
-                tag = paint(f"[{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
+                tag = paint(f"{severity_tag(f.score)} [{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
                 print(f"{tag}  {f.file}:{f.line}")
                 print(f"  trace : {f.trace}")
                 if f.code:
@@ -78,7 +78,7 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
             print()
             print(f"=== Static Security ({len(static)}) ===")
             for f in static:
-                tag = paint(f"[{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
+                tag = paint(f"{severity_tag(f.score)} [{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
                 print(f"{tag}  {f.file}:{f.line}")
                 if f.code:
                     print(f"  code  : {f.code}")
@@ -89,7 +89,7 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
             print()
             print(f"=== Dynamic Crashes ({len(crashes)}) ===")
             for f in crashes:
-                tag = paint(f"[{f.score:.1f}] {f.exc_type} ({f.cwe})", f.score)
+                tag = paint(f"{severity_tag(f.score)} [{f.score:.1f}] {f.exc_type} ({f.cwe})", f.score)
                 loc = f"{f.file}:{f.line}" if f.line else f.file
                 print(f"{tag}  {f.func} ({loc})")
                 print(f"  repro : {f.repro}")
@@ -102,8 +102,8 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
             print()
             print(f"=== Vulnerable Dependencies ({len(deps)}) ===")
             for d in deps:
-                tag = paint(f"[{d['score']:.1f}]", d["score"])
-                upgrade = f" → {d['fix']}" if d["fix"] else ""
+                tag = paint(f"{severity_tag(d['score'])} [{d['score']:.1f}]", d["score"])
+                upgrade = f" {fix_marker()} {d['fix']}" if d["fix"] else ""
                 print(f"{tag}  {d['name']} {d['version']}{upgrade} ({d['count']} advisories)")
 
     notes = []
@@ -133,7 +133,7 @@ def hunt_report(tested, findings, skipped=None, show_skipped=5):
         print(f"Tested {tested} targets, {len(findings)} unique {noun}")
         for item in findings:
             print()
-            tag = paint(f"[{item.score:.1f}] {item.exc_type} ({item.cwe})", item.score)
+            tag = paint(f"{severity_tag(item.score)} [{item.score:.1f}] {item.exc_type} ({item.cwe})", item.score)
             loc = f"{item.file}:{item.line}" if item.line else item.file
             print(f"{tag}  {item.func} ({loc})")
             print(f"  repro : {item.repro}")
@@ -196,15 +196,15 @@ def no_packages():
 def scan_report(scanned, results):
     print(f"Scanned {scanned} packages, {len(results)} with problems")
     for score, name, version, fix in results:
-        dot = " \033[32m•\033[0m" if fix else ""
+        badge = f" {fix_marker()} {fix}" if fix else ""
         print()
         if score is None:
-            print(f"CVSS n/a{dot}")
+            print(f"CVSS n/a{badge}")
         else:
             print(paint(message_for(score), score))
             print()
-            print(f"{paint(f'CVSS {score}', score)}{dot}")
-        print(f"{name} {version} → {fix}" if fix else f"{name} {version}")
+            print(f"{paint(f'CVSS {score}', score)}{badge}")
+        print(f"{name} {version} → fix: {fix}" if fix else f"{name} {version}")
 
 
 def package_report(name, version, vulns):
@@ -216,7 +216,7 @@ def package_report(name, version, vulns):
         print(paint(f"CVSS {top}", top))
     print(f"Found {len(vulns)} problems in {name} {version}")
     for vuln, score in scored:
-        label = paint(f"{score:>4}", score) if score is not None else " n/a"
+        label = paint(f"{severity_tag(score):<6} {score:>4}", score) if score is not None else "[N/A]   n/a"
         print(f"{label} - {vuln['id']} - {vuln.get('summary', 'no summary')}")
 
 

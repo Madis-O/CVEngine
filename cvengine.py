@@ -11,6 +11,7 @@ import report
 from audit import audit_repo, exceeds_threshold
 from config import load_config
 from discover import DISCOVERERS, DiscoverError
+from display import set_theme
 from export import export_advisory, export_report, export_sarif
 from hunt import HuntError, detect_sandbox, hunt_repo
 from menu import (
@@ -99,9 +100,11 @@ def run():
     parser.add_argument("--sarif", help="Write SARIF 2.1.0 output for GitHub Code Scanning / SIEM")
     parser.add_argument("--fail-on", choices=["low", "medium", "high", "critical"], default=None, help="Exit 2 if any finding meets threshold")
     parser.add_argument("--no-deps", action="store_true", help="Skip OSV dependency check during audit")
+    parser.add_argument("--theme", choices=["dark", "light", "mono"], default=None, help="Color theme: dark, light, or mono (respects NO_COLOR)")
     parser.add_argument("-V", "--version", action="version", version=f"CVEngine {VERSION}")
     args = parser.parse_args()
 
+    set_theme(args.theme if args.theme is not None else cfg["theme"])
     examples = args.examples if args.examples is not None else cfg["examples"]
     check_deps = False if args.no_deps else cfg["check_deps"]
     fail_on = args.fail_on if args.fail_on is not None else cfg["fail_on"]

@@ -1,19 +1,51 @@
-#Display.py   Output formatting & high-contrast SOC color theme for CVEngine
-# Calm cyan UI chrome + high-contrast CVSS severity gradient (readable on dark & light screens).
+#Display.py   Output formatting & accessible color themes for CVEngine
+# Dark/light/mono themes tuned for 4.5:1+ contrast on bad SOC/IPS screens, respects NO_COLOR, color never carries meaning alone.
+import os
 
-THEME_ACCENT = "#38bdf8"
-THEME_ANSWER = "#cbd5e1"
-THEME_MUTED = "#7c8594"
-THEME_WARN = "#f5b841"
+THEMES = {
+    "dark": [
+        (1, (150, 150, 150)),   # Low
+        (2, (190, 200, 90)),    # Lime
+        (4, (240, 210, 40)),    # Medium
+        (6, (245, 140, 50)),    # Elevated
+        (8, (240, 80, 80)),     # High
+        (10, (255, 95, 95)),    # Critical (+ bold)
+    ],
+    "light": [
+        (1, (90, 90, 90)),      # Low
+        (2, (95, 105, 0)),      # Olive
+        (4, (135, 95, 0)),      # Medium
+        (6, (175, 80, 0)),      # Elevated
+        (8, (170, 20, 20)),     # High
+        (10, (190, 0, 0)),      # Critical (+ bold)
+    ],
+    "mono": None,
+}
 
-ANCHORS = [
-    (1, (156, 163, 175)),   # slate (None/Info)
-    (2, (195, 212, 118)),   # soft sage-yellow (Low)
-    (4, (245, 214, 92)),    # crisp gold (Medium low)
-    (6, (250, 166, 72)),    # warm amber (Medium high)
-    (8, (255, 110, 88)),    # high-contrast coral-red (High)
-    (10, (255, 78, 98)),    # vivid crimson-rose (Critical)
-]
+UI_THEMES = {
+    "dark": {
+        "accent_hex": "#38bdf8",
+        "accent_rgb": (56, 189, 248),
+        "answer_hex": "#cbd5e1",
+        "muted_hex": "#8a94a6",
+        "muted_rgb": (138, 148, 166),
+        "warn_rgb": (245, 184, 65),
+        "fix_rgb": (60, 200, 105),
+    },
+    "light": {
+        "accent_hex": "#0369a1",
+        "accent_rgb": (3, 105, 161),
+        "answer_hex": "#1e293b",
+        "muted_hex": "#525c6b",
+        "muted_rgb": (82, 92, 107),
+        "warn_rgb": (175, 80, 0),
+        "fix_rgb": (20, 120, 55),
+    },
+    "mono": None,
+}
+
+# Kept for backwards compatibility
+ANCHORS = THEMES["dark"]
 
 MESSAGES = [
     (0.1, "(None) no risk"),
@@ -23,33 +55,84 @@ MESSAGES = [
     (10.1, "(Critical) Update now"),
 ]
 
+_ACTIVE_THEME = "dark"
+
+
+def set_theme(name):
+    global _ACTIVE_THEME
+    if name in THEMES:
+        _ACTIVE_THEME = name
+
+
+def get_theme():
+    if os.environ.get("NO_COLOR"):
+        return "mono"
+    return _ACTIVE_THEME
+
+
+def severity_tag(score):
+    if score is None:
+        return "[N/A]"
+    if score >= 9.0:
+        return "[CRIT]"
+    if score >= 7.0:
+        return "[HIGH]"
+    if score >= 4.0:
+        return "[MED]"
+    if score >= 0.1:
+        return "[LOW]"
+    return "[INFO]"
+
+
+def _fg(text, rgb, bold=False):
+    if rgb is None:
+        return text
+    r, g, b = rgb
+    weight = "1;" if bold else ""
+    return f"\033[{weight}38;2;{r};{g};{b}m{text}\033[0m"
+
 
 def accent(text):
-    return f"\033[1;38;2;56;189;248m{text}\033[0m"
+    ui = UI_THEMES.get(get_theme())
+    return _fg(text, ui["accent_rgb"], bold=True) if ui else text
 
 
 def muted(text):
-    return f"\033[38;2;124;133;148m{text}\033[0m"
+    ui = UI_THEMES.get(get_theme())
+    return _fg(text, ui["muted_rgb"]) if ui else text
 
 
 def warn(text):
-    return f"\033[1;38;2;245;184;65m{text}\033[0m"
+    ui = UI_THEMES.get(get_theme())
+    return _fg(text, ui["warn_rgb"], bold=True) if ui else text
 
 
-def blend(score):
-    if score <= ANCHORS[0][0]:
-        return ANCHORS[0][1]
-    for (low, low_rgb), (high, high_rgb) in zip(ANCHORS, ANCHORS[1:]):
+def fix_marker():
+    ui = UI_THEMES.get(get_theme())
+    if not ui:
+        return "• fix:"
+    return f"{_fg('•', ui['fix_rgb'])} fix:"
+
+
+def blend(score, theme=None):
+    anchors = THEMES.get(theme or get_theme())
+    if not anchors:
+        return None
+    if score <= anchors[0][0]:
+        return anchors[0][1]
+    for (low, low_rgb), (high, high_rgb) in zip(anchors, anchors[1:]):
         if score <= high:
             t = (score - low) / (high - low)
             return tuple(round(a + (b - a) * t) for a, b in zip(low_rgb, high_rgb))
-    return ANCHORS[-1][1]
+    return anchors[-1][1]
 
 
-def paint(text, score):
-    r, g, b = blend(score)
-    weight = "1;" if score >= 7.0 else ""
-    return f"\033[{weight}38;2;{r};{g};{b}m{text}\033[0m"
+def paint(text, score, theme=None):
+    active = theme or get_theme()
+    if active == "mono":
+        return text
+    rgb = blend(score, theme=active)
+    return _fg(text, rgb, bold=(score >= 9.0))
 
 
 def message_for(score):
