@@ -272,22 +272,108 @@ def _scrubbed_env(work_dir):
     return env
 
 
-def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout_sec):
-    cmd = [
+def detect_sandbox():
+    if shutil.which("firejail"):
+        return "firejail"
+    for runtime in ("docker", "podman"):
+        if shutil.which(runtime):
+            try:
+                proc = subprocess.run(
+                    [runtime, "info"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                if proc.returncode == 0:
+                    return runtime
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+    return None
+
+
+def _build_worker_cmd(sandbox, repo_path, work_dir, mod_name, func_name, max_examples):
+    worker_file = os.path.abspath(__file__)
+    cvengine_dir = os.path.dirname(worker_file)
+    repo_abs = os.path.abspath(repo_path)
+
+    if sandbox == "firejail":
+        return [
+            "firejail",
+            "--quiet",
+            "--net=none",
+            f"--private={work_dir}",
+            f"--read-only={repo_abs}",
+            f"--read-only={cvengine_dir}",
+            "--",
+            sys.executable,
+            worker_file,
+            "--worker",
+            repo_abs,
+            mod_name,
+            func_name,
+            str(max_examples),
+        ]
+
+    if sandbox in ("docker", "podman"):
+        image = os.environ.get("CVENGINE_SANDBOX_IMAGE", "python:3.11-slim")
+        return [
+            sandbox,
+            "run",
+            "--rm",
+            "--network=none",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=64m",
+            "--memory=512m",
+            "--cpus=1",
+            "-w",
+            "/tmp",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "PYTHONPATH=/cvengine",
+            "-v",
+            f"{repo_abs}:/repo:ro",
+            "-v",
+            f"{cvengine_dir}:/cvengine:ro",
+            image,
+            "python3",
+            "/cvengine/hunt.py",
+            "--worker",
+            "/repo",
+            mod_name,
+            func_name,
+            str(max_examples),
+        ]
+
+    return [
         sys.executable,
-        os.path.abspath(__file__),
+        worker_file,
         "--worker",
-        repo_path,
+        repo_abs,
         mod_name,
         func_name,
         str(max_examples),
     ]
+
+
+def _remap_container_path(file_path, repo_path):
+    if file_path and file_path.startswith("/repo/"):
+        return os.path.join(os.path.abspath(repo_path), file_path[len("/repo/"):])
+    return file_path
+
+
+def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout_sec, sandbox=None):
     work_dir = tempfile.mkdtemp(prefix="cvengine-work-")
+    cmd = _build_worker_cmd(sandbox, repo_path, work_dir, mod_name, func_name, max_examples)
+    run_env = None if sandbox in ("docker", "podman") else _scrubbed_env(work_dir)
     try:
         proc = subprocess.run(
             cmd,
             cwd=work_dir,
-            env=_scrubbed_env(work_dir),
+            env=run_env,
             capture_output=True,
             text=True,
             timeout=timeout_sec,
@@ -343,7 +429,7 @@ def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout
         return None, f"{mod_name}.{func_name} - {data['reason']}"
 
     crash = data["crash"]
-    file_path = crash.get("file") or ""
+    file_path = _remap_container_path(crash.get("file") or "", repo_path)
     line_no = crash.get("line") or 0
     code = _read_source_line(file_path, line_no)
     rel_file = _safe_relpath(file_path, repo_path)
@@ -373,11 +459,13 @@ def dedupe_findings(findings):
     return sorted(best.values(), key=lambda f: (-f.score, f.func))
 
 
-def hunt_python(repo_path, on_progress=None, max_examples=50, timeout_sec=15):
+def hunt_python(repo_path, on_progress=None, max_examples=50, timeout_sec=15, sandbox="auto"):
     try:
         import hypothesis  # noqa: F401
     except ImportError:
         raise HuntError("python", "hypothesis isn't installed (pip install hypothesis)")
+
+    chosen_sandbox = detect_sandbox() if sandbox == "auto" else sandbox
 
     targets = find_python_targets(repo_path)
     if not targets:
@@ -390,7 +478,7 @@ def hunt_python(repo_path, on_progress=None, max_examples=50, timeout_sec=15):
         if on_progress:
             on_progress(idx, total, f"{mod_name}.{func_name}")
         finding, skip_reason = _run_target_subprocess(
-            repo_path, mod_name, func_name, max_examples, timeout_sec
+            repo_path, mod_name, func_name, max_examples, timeout_sec, sandbox=chosen_sandbox
         )
         if finding:
             findings.append(finding)
