@@ -73,6 +73,12 @@ GO_LINE_RULES = [
     ("os-shell-exec", re.compile(r"""exec\.Command\(\s*["'](?:sh|bash|/bin/sh|cmd)["']\s*,\s*["']-c["']"""),
      "Shell invocation via exec.Command with -c (command injection risk)",
      "Invoke the target binary directly with exec.Command(bin, arg1, arg2) without a shell"),
+    ("sql-injection", re.compile(r'(?i)\.(?:Query|QueryRow|Exec)(?:Context)?\s*\([^)\n]*(?:fmt\.Sprintf\s*\(\s*["`][^"`]*(?:SELECT|INSERT|UPDATE|DELETE)|["`][^"`]*(?:SELECT|INSERT|UPDATE|DELETE)[^"`]*["`]\s*\+\s*[A-Za-z_])'),
+     "Go SQL query built via fmt.Sprintf() or string concatenation",
+     "Use parameterized placeholders ($1 / ?) and pass values as separate arguments to Query/Exec"),
+    ("ssrf-request", re.compile(r'\bhttp\.(?:Get|Post|Head)\s*\(\s*(?!")|\bhttp\.NewRequest(?:WithContext)?\s*\([^,]+,\s*(?!")'),
+     "Go outbound HTTP request takes a dynamic URL (verify SSRF host/IP allowlisting)",
+     "Allowlist schemes/hosts and validate resolved IPs are not loopback, private, or cloud metadata"),
     ("xss-template", re.compile(r"\btemplate\.(?:HTML|JS|URL)\s*\("),
      "Unescaped html/template type cast bypasses Go auto-escaping (XSS risk)",
      "Pass raw strings to html/template so auto-escaping applies, or sanitize strictly first"),
@@ -81,16 +87,38 @@ GO_LINE_RULES = [
      "Use crypto/sha256 or crypto/sha512 (or bcrypt/argon2 for passwords)"),
 ]
 
+GO_HTTP_SOURCE = re.compile(r"\b(?:r\.URL\.Query|r\.FormValue|mux\.Vars|c\.Param|c\.Query)\s*\(")
+GO_FILE_SINK = re.compile(r'\b(?:os\.ReadFile|ioutil\.ReadFile|os\.Open|http\.ServeFile)\s*\(\s*(?!")')
+GO_PATH_GUARD = re.compile(r"strings\.HasPrefix|filepath\.Rel|filepath\.Base")
+
+C_LINE_RULES = [
+    ("buffer-overflow", re.compile(r'\b(?:gets|strcpy|strcat|sprintf|vsprintf)\s*\(|\b(?:scanf|sscanf|fscanf)\s*\([^;\n]*"[^"]*%s'),
+     "Unbounded C/C++ string copy/format/read function (stack/heap buffer overflow risk)",
+     "Replace with bounded alternatives (fgets, strncpy/strlcpy, snprintf, or width-limited scanf) and verify buffer lengths"),
+    ("format-string", re.compile(r'\bprintf\s*\(\s*(?!")[A-Za-z_][A-Za-z0-9_.\->\[\]]*\s*\)|\b(?:fprintf|dprintf|syslog)\s*\([^,]+,\s*(?!")[A-Za-z_][A-Za-z0-9_.\->\[\]]*\s*\)|\bsnprintf\s*\([^,]+,[^,]+,\s*(?!")[A-Za-z_][A-Za-z0-9_.\->\[\]]*\s*\)'),
+     "Non-literal format string passed to C/C++ printf-family function (format string vulnerability)",
+     'Always pass a constant format literal such as printf("%s", user_str)'),
+    ("os-shell-exec", re.compile(r'\b(?:system|popen)\s*\(\s*(?!")'),
+     "Dynamic shell command execution via C/C++ system()/popen() (command injection risk)",
+     "Use execve()/posix_spawn() with an explicit argv array instead of invoking /bin/sh"),
+    ("insecure-temp", re.compile(r"\b(?:mktemp|tmpnam|tempnam)\s*\("),
+     "Insecure C/C++ temporary filename generator (TOCTOU race condition)",
+     "Use mkstemp() with restrictive umask permissions"),
+]
+
 PHP_LINE_RULES = [
     ("code-exec", re.compile(r"\b(?:eval|assert|create_function)\s*\("),
      "Dynamic PHP code execution via eval/assert",
      "Remove eval/assert on dynamic input and use explicit logic or safe parsing"),
-    ("unsafe-deserialize", re.compile(r"\bunserialize\s*\("),
+    ("unsafe-deserialize", re.compile(r"\bunserialize\s*\((?![^)]*allowed_classes['\"]\s*=>\s*false)"),
      "PHP unserialize() on untrusted data leads to PHP object injection / RCE",
      "Use json_decode() or pass ['allowed_classes' => false] to unserialize()"),
     ("os-shell-exec", re.compile(r"\b(?:shell_exec|exec|system|passthru|popen|proc_open)\s*\(.*\$"),
      "PHP shell command execution with variable input (command injection risk)",
      "Avoid shell calls or strictly escape every argument with escapeshellarg()"),
+    ("xxe-xml", re.compile(r"\bLIBXML_NOENT\b"),
+     "PHP XML parser enables LIBXML_NOENT entity substitution (XXE risk)",
+     "Remove LIBXML_NOENT when parsing untrusted XML"),
     ("path-traversal", re.compile(r"\b(?:include|include_once|require|require_once)\s*\(?[^;]*\$_(?:GET|POST|REQUEST|COOKIE)"),
      "Dynamic PHP file inclusion from HTTP request input (LFI/RFI)",
      "Map user input through a strict static allowlist of permitted files"),
@@ -103,6 +131,31 @@ PHP_LINE_RULES = [
     ("weak-hash", re.compile(r"\b(?:md5|sha1)\s*\(\s*\$"),
      "Weak hash (md5/sha1) used in PHP",
      "Use password_hash() for passwords or hash('sha256', ...) for integrity"),
+]
+
+PHP_SOURCE_RE = re.compile(r"\$_(?:GET|POST|REQUEST|COOKIE)\b|file_get_contents\s*\(\s*['\"]php://input['\"]\s*\)")
+PHP_ASSIGN_RE = re.compile(r"^\s*(\$[A-Za-z_][A-Za-z0-9_]*)\s*(\.?=)\s*(.+?);?\s*$")
+PHP_VAR_RE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
+PHP_FULL_SAN_RE = re.compile(r"\(\s*(?:int|integer|float|double|bool|boolean)\s*\)|\b(?:intval|floatval|boolval)\s*\(|FILTER_VALIDATE_INT")
+PHP_PATH_SAN_RE = re.compile(r"\bbasename\s*\(")
+PHP_SHELL_SAN_RE = re.compile(r"\bescapeshell(?:arg|cmd)\s*\(")
+PHP_HTML_SAN_RE = re.compile(r"\b(?:htmlspecialchars|htmlentities|strip_tags)\s*\(")
+PHP_TAINT_SINKS = [
+    ("sql-injection", "sql", re.compile(r"(?i)\b(?:mysqli_query|mysql_query|pg_query)\s*\(|->\s*(?:query|exec)\s*\("),
+     "Tainted PHP request variable flows into SQL query without prepared statements",
+     "Use PDO/mysqli prepared statements ($stmt = $pdo->prepare(...); $stmt->execute([$val]))"),
+    ("path-traversal", "path", re.compile(r"\b(?:include|include_once|require|require_once|readfile|file_get_contents|fopen)\s*\(?"),
+     "Tainted PHP request variable flows into file read/inclusion sink (LFI/Path Traversal)",
+     "Restrict filenames with basename() + an explicit allowlist or realpath() prefix verification"),
+    ("ssrf-request", "ssrf", re.compile(r"\bcurl_setopt\s*\([^,]+,\s*CURLOPT_URL\s*,"),
+     "Tainted PHP request variable flows into cURL target URL (SSRF risk)",
+     "Allowlist schemes/hosts and block resolved private, loopback, and cloud metadata IPs"),
+    ("open-redirect", "redirect", re.compile(r"""(?i)\bheader\s*\(\s*['"]Location\s*:"""),
+     "Tainted PHP request variable flows into Location header (Open Redirect)",
+     "Allowlist redirect hosts or restrict redirects to relative application paths"),
+    ("xss-template", "html", re.compile(r"^\s*(?:echo|print)\b"),
+     "Tainted PHP request variable echoed directly to HTML response without escaping (XSS)",
+     "Escape output with htmlspecialchars($val, ENT_QUOTES, 'UTF-8')"),
 ]
 
 JAVA_LINE_RULES = [
@@ -532,12 +585,14 @@ def _audit_line_rules(rel_path, lines, rules, comment_prefixes=("//",)):
 def _audit_go_file(rel_path, lines):
     findings = _audit_line_rules(rel_path, lines, GO_LINE_RULES, ("//",))
     full_text = "".join(lines)
-    if GO_ARCHIVE_IMPORT.search(full_text) and not GO_ZIP_GUARD.search(full_text):
+    check_zip = bool(GO_ARCHIVE_IMPORT.search(full_text) and not GO_ZIP_GUARD.search(full_text))
+    check_http_path = bool(GO_HTTP_SOURCE.search(full_text) and not GO_PATH_GUARD.search(full_text))
+    if check_zip or check_http_path:
         for lineno, line in enumerate(lines, 1):
             stripped = line.strip()
             if stripped.startswith("//"):
                 continue
-            if GO_ZIP_SINK.search(line):
+            if check_zip and GO_ZIP_SINK.search(line):
                 findings.append(_make_finding(
                     "archive-extractall",
                     rel_path,
@@ -546,6 +601,113 @@ def _audit_go_file(rel_path, lines):
                     "Go archive member name joined via filepath.Join() without prefix/Rel traversal check (Zip/Tar Slip)",
                     "Clean the joined path and verify strings.HasPrefix(dest, filepath.Clean(base)+string(os.PathSeparator))",
                 ))
+            elif check_http_path and GO_FILE_SINK.search(line):
+                findings.append(_make_finding(
+                    "path-traversal",
+                    rel_path,
+                    lineno,
+                    stripped,
+                    "Go HTTP handler reads file path without filepath.Base/HasPrefix/Rel traversal guard",
+                    "Use filepath.Base() or clean and verify strings.HasPrefix(dest, baseDir + string(os.PathSeparator))",
+                ))
+    return findings
+
+
+def _audit_c_file(rel_path, lines):
+    findings = []
+    in_block = False
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if in_block:
+            if "*/" in stripped:
+                in_block = False
+            continue
+        if stripped.startswith("/*"):
+            if "*/" not in stripped[2:]:
+                in_block = True
+            continue
+        if stripped.startswith(("//", "*", "#include", "#define")):
+            continue
+        for rule, regex, cause, fix in C_LINE_RULES:
+            if regex.search(line):
+                findings.append(_make_finding(rule, rel_path, lineno, stripped, cause, fix))
+    return findings
+
+
+def _audit_php_file(rel_path, lines):
+    findings = []
+    seen = set()
+    tainted = {}  # $var -> set of active kinds
+    all_kinds = {"sql", "path", "shell", "ssrf", "redirect", "html"}
+    in_block = False
+
+    def emit(rule, lineno, code, cause, fix):
+        key = (rule, lineno)
+        if key not in seen:
+            seen.add(key)
+            findings.append(_make_finding(rule, rel_path, lineno, code, cause, fix))
+
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if in_block:
+            if "*/" in stripped:
+                in_block = False
+            continue
+        if stripped.startswith("/*"):
+            if "*/" not in stripped[2:]:
+                in_block = True
+            continue
+        if not stripped or stripped.startswith(("//", "#", "*")):
+            continue
+
+        # Direct line rules (skip os-shell-exec if escapeshellarg/escapeshellcmd is used on this line)
+        for rule, regex, cause, fix in PHP_LINE_RULES:
+            if rule == "os-shell-exec" and PHP_SHELL_SAN_RE.search(stripped):
+                continue
+            if regex.search(line):
+                emit(rule, lineno, stripped, cause, fix)
+
+        # Variable-tracking taint sinks
+        for rule, kind, sink_re, cause, fix in PHP_TAINT_SINKS:
+            if not sink_re.search(stripped):
+                continue
+            if rule == "path-traversal" and PHP_PATH_SAN_RE.search(stripped):
+                continue
+            if rule == "xss-template" and PHP_HTML_SAN_RE.search(stripped):
+                continue
+            if rule == "sql-injection" and "prepare(" in stripped:
+                continue
+            has_direct = bool(PHP_SOURCE_RE.search(stripped))
+            vars_used = PHP_VAR_RE.findall(stripped)
+            if has_direct or any(kind in tainted.get(v, ()) for v in vars_used):
+                if rule == "path-traversal" and "php://input" in stripped:
+                    continue
+                emit(rule, lineno, stripped, cause, fix)
+
+        # Track PHP variable assignments ($x = $_GET['id'], $q = "SELECT ... $x", etc.)
+        am = PHP_ASSIGN_RE.match(stripped)
+        if am:
+            var, op, rhs = am.group(1), am.group(2), am.group(3)
+            if PHP_FULL_SAN_RE.search(rhs):
+                tainted.pop(var, None)
+                continue
+            kinds = set(tainted.get(var, ())) if op == ".=" else set()
+            if PHP_SOURCE_RE.search(rhs):
+                kinds |= all_kinds
+            for used in PHP_VAR_RE.findall(rhs):
+                if used in tainted:
+                    kinds |= tainted[used]
+            if PHP_PATH_SAN_RE.search(rhs):
+                kinds.discard("path")
+            if PHP_SHELL_SAN_RE.search(rhs):
+                kinds.discard("shell")
+            if PHP_HTML_SAN_RE.search(rhs):
+                kinds.discard("html")
+            if kinds:
+                tainted[var] = kinds
+            else:
+                tainted.pop(var, None)
+
     return findings
 
 
@@ -743,7 +905,15 @@ def audit_python_static(repo_path, use_external=True, py_ast_cache=None):
                 except OSError:
                     continue
                 scanned += 1
-                findings.extend(_audit_line_rules(rel_path, lines, PHP_LINE_RULES, ("//", "#", "/*", "*")))
+                findings.extend(_audit_php_file(rel_path, lines))
+            elif filename.endswith((".c", ".h", ".cc", ".cpp", ".cxx", ".hpp")):
+                try:
+                    with open(full_path, encoding="utf-8", errors="replace") as handle:
+                        lines = handle.readlines()
+                except OSError:
+                    continue
+                scanned += 1
+                findings.extend(_audit_c_file(rel_path, lines))
             elif filename.endswith(".java") and not filename.endswith("Test.java"):
                 try:
                     with open(full_path, encoding="utf-8", errors="replace") as handle:

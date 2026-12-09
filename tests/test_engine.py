@@ -897,6 +897,93 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             self.assertIn(("private-key", "old.key"), sec_rules)
             self.assertTrue(all("@" in f.file for f in hist_res["secrets"]["findings"]))
 
+    def test_c_cpp_go_and_php_deeper_engines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # C/C++: buffer overflow, format string, dynamic system(), insecure mktemp, safe snprintf/printf ignored
+            with open(os.path.join(tmp, "parser.c"), "w", encoding="utf-8") as h:
+                h.write(
+                    "/* strcpy(a, b); commented out */\n"
+                    "void f(char *in, char *cmd) {\n"
+                    "  char buf[64];\n"
+                    "  strcpy(buf, in);\n"
+                    "  printf(in);\n"
+                    '  printf("%s\\n", in);\n'
+                    "  system(cmd);\n"
+                    '  system("ls -la");\n'
+                    "  char *t = mktemp(buf);\n"
+                    "}\n"
+                )
+            # Go: SQLi, SSRF, HTTP path traversal without guard vs guarded Go file
+            with open(os.path.join(tmp, "handler.go"), "w", encoding="utf-8") as h:
+                h.write(
+                    "package main\n"
+                    "func h(w http.ResponseWriter, r *http.Request) {\n"
+                    "  id := r.URL.Query().Get(\"id\")\n"
+                    '  db.Query(fmt.Sprintf("SELECT * FROM u WHERE id=%s", id))\n'
+                    "  http.Get(id)\n"
+                    "  os.ReadFile(filepath.Join(\"/srv\", id))\n"
+                    "}\n"
+                )
+            with open(os.path.join(tmp, "safe.go"), "w", encoding="utf-8") as h:
+                h.write(
+                    "package main\n"
+                    "func s(r *http.Request) {\n"
+                    "  f := filepath.Base(r.FormValue(\"f\"))\n"
+                    "  os.ReadFile(filepath.Join(\"/srv\", f))\n"
+                    "}\n"
+                )
+            # PHP: variable taint across SQLi, LFI, SSRF, Open Redirect, XSS, XXE + sanitizers & safe unserialize
+            with open(os.path.join(tmp, "vuln.php"), "w", encoding="utf-8") as h:
+                h.write(
+                    "<?php\n"
+                    "$u = $_GET['user'];\n"
+                    "$f = $_POST['file'];\n"
+                    "$url = $_GET['url'];\n"
+                    "mysqli_query($conn, \"SELECT * FROM users WHERE name='$u'\");\n"
+                    "include($f);\n"
+                    "curl_setopt($ch, CURLOPT_URL, $url);\n"
+                    'header("Location: " . $url);\n'
+                    "echo $u;\n"
+                    "$xml->loadXML($body, LIBXML_NOENT);\n"
+                    "$safeId = intval($_GET['id']);\n"
+                    "mysqli_query($conn, \"SELECT * FROM users WHERE id=$safeId\");\n"
+                    "$safeFile = basename($_POST['file']);\n"
+                    "include($safeFile);\n"
+                    "echo htmlspecialchars($u, ENT_QUOTES, 'UTF-8');\n"
+                    "unserialize($data, ['allowed_classes' => false]);\n"
+                    "?>\n"
+                )
+
+            _, hits = audit_python_static(tmp, use_external=False)
+            by_file = {}
+            for hit in hits:
+                by_file.setdefault(hit.file, []).append((hit.line, hit.rule))
+
+            # C/C++ assertions: lines 4, 5, 7, 9 flagged; lines 1 (comment), 6 (literal printf), 8 (literal system) clean
+            self.assertEqual(
+                set(by_file.get("parser.c", [])),
+                {(4, "buffer-overflow"), (5, "format-string"), (7, "os-shell-exec"), (9, "insecure-temp")},
+            )
+            # Go assertions
+            self.assertEqual(
+                {r for _, r in by_file.get("handler.go", [])},
+                {"sql-injection", "ssrf-request", "path-traversal"},
+            )
+            self.assertEqual(by_file.get("safe.go", []), [])
+            # PHP assertions: vuln lines 5..10 caught; sanitized lines 12, 14, 15, 16 clean
+            php_hits = set(by_file.get("vuln.php", []))
+            self.assertEqual(
+                php_hits,
+                {
+                    (5, "sql-injection"),
+                    (6, "path-traversal"),
+                    (7, "ssrf-request"),
+                    (8, "open-redirect"),
+                    (9, "xss-template"),
+                    (10, "xxe-xml"),
+                },
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

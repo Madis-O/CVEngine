@@ -23,7 +23,7 @@ Want raw terminal receipts? See **[PROOF.md](PROOF.md)** for unedited benchmark 
 | `apt` | Ubuntu, Debian | Working |
 | `rpm` | Rocky, AlmaLinux | Experimental (implemented, untested on live RPM host) |
 | Project Folder / Lockfiles | macOS, Linux, Windows | Working — Python (`requirements.txt`, `poetry.lock`, `Pipfile.lock`, `uv.lock`), Node (`package-lock.json`, `package.json`), PHP (`composer.lock`, `composer.json`), Go (`go.mod`), Rust (`Cargo.lock`), Ruby (`Gemfile.lock`), Java/Kotlin (`pom.xml`, `build.gradle`, `build.gradle.kts`, `libs.versions.toml`) |
-| Static, Taint & Stealth Audit | macOS, Linux, Windows | Working — Python (cross-file AST taint + sinks), JS/TS (dataflow taint + destructuring), PHP, Go, Java, Rust, Docker/Compose, GitHub Actions, Trojan Source / homoglyphs / supply-chain hooks (+ auto-wraps `opengrep`, `semgrep`, `bandit` if installed) |
+| Static, Taint & Stealth Audit | macOS, Linux, Windows | Working — Python (cross-file AST taint + sinks), JS/TS (dataflow taint + destructuring), PHP (variable-tracking taint + sanitizers), Go (SQLi, SSRF, Zip/Path traversal), C/C++ (buffer overflow, format strings, shell, temp), Java, Rust, Docker/Compose, GitHub Actions, Trojan Source / homoglyphs / supply-chain hooks (+ auto-wraps `opengrep`, `semgrep`, `bandit` if installed) |
 | Dynamic Crash Hunt | macOS, Linux, Windows | Working — Python (Hypothesis + stress seeds; POSIX `rlimit` + `firejail`/`docker`/`podman` sandbox) |
 | Fedora, Arch / AUR | Linux | Not supported yet (not covered by OSV) |
 
@@ -88,7 +88,7 @@ Runs 6 stages in one pass:
 1. **Secrets & Entropy Scan:** Detects private keys (verifies real PEM body to avoid bare-header noise), AWS/GitHub/Slack/Stripe/Google/Anthropic/OpenAI/npm/PyPI tokens, JWTs, hardcoded credentials, and unknown high-entropy secrets via Shannon entropy (masks values and filters placeholders).
 2. **Stealth, Obfuscation & Supply-Chain Scan:** Catches hidden threats standard linters miss — Trojan Source BiDi control chars, zero-width & mixed-script homoglyph identifiers, malicious `setup.py`/`package.json` install hooks (including following referenced local scripts like `node compile.js`), two-punch behavioral exfiltration (sensitive env/cred read + encoding + outbound network), GitHub Actions Pwn Requests, unpinned third-party actions, `permissions: write-all`, `GITHUB_ENV`/`GITHUB_PATH` & `${{ github.event.* }}` shell injection, obfuscated payloads, and exfil webhooks.
 3. **Cross-File Python & JS/TS Taint / Dataflow Analysis:** Tracks untrusted sources across helper functions and files (2-hop call-graph summaries in Python, plus Express/Fastify/Next.js sources and ES6 destructuring in JS/TS) into dangerous sinks (`open`/`fs.readFile`, `subprocess`/`exec`, `eval`, `pickle`/`yaml`/`torch.load`/`joblib.load`, SQL `.execute`/`.query`, `requests`/`fetch`, `render_template_string`/`ejs.render`, `redirect`, `Markup`, XML, `re.*`), while respecting sanitizers (`os.path.basename`/`path.basename`, `commonpath`, `shlex.quote`, `int()`/`parseInt()`, `html.escape`, `re.escape`). Prints the full `source -> var -> callee -> sink` trace.
-4. **Multi-Language Static Security & Empirical ReDoS Verification:** Audits Python (including ML/AI pickle RCE: `torch.load` without `weights_only=True`, `np.load(allow_pickle=True)`, `joblib`/`dill`/`cloudpickle`), JS/TS (Prototype Pollution, NoSQL `$where`, SSRF, Open Redirect), PHP, Go (Zip/Tar Slip, TLS, shell), Java (Zip Slip, XXE with mitigation awareness, SSRF, SQLi, deserialization), Rust, and Docker/Compose files. Any flagged ReDoS regex is empirically timed in an isolated subprocess across growing input lengths to confirm real super-linear backtracking and eliminate false positives.
+4. **Multi-Language Static Security & Empirical ReDoS Verification:** Audits Python (including ML/AI pickle RCE: `torch.load` without `weights_only=True`, `np.load(allow_pickle=True)`, `joblib`/`dill`/`cloudpickle`), JS/TS (Prototype Pollution, NoSQL `$where`, SSRF, Open Redirect), PHP (variable-tracking taint with sanitizer awareness across SQLi, LFI, SSRF, Open Redirect, XSS, XXE, `unserialize`), Go (SQLi, SSRF, HTTP path traversal, Zip/Tar Slip, TLS, shell), C/C++ (unbounded buffer copies/reads, format strings, dynamic `system()`/`popen()`, insecure temp files), Java (Zip Slip, XXE with mitigation awareness, SSRF, SQLi, deserialization), Rust, and Docker/Compose files. Any flagged ReDoS regex is empirically timed in an isolated subprocess across growing input lengths to confirm real super-linear backtracking and eliminate false positives.
 5. **Dynamic Crash Hunt:** Runs Hypothesis + stress seeds against Python targets inside the sandbox.
 6. **Dependency CVE Check:** Recursively scans all supported lockfiles/manifests in the repo and queries OSV.dev.
 
@@ -140,7 +140,7 @@ Modular by design — one file per responsibility inside `cvengine/`:
 | `cvengine/taint.py` | Interprocedural (cross-function & cross-file) Python AST taint/dataflow engine |
 | `cvengine/js_taint.py` | JavaScript/TypeScript dataflow taint engine with ES6 destructuring & sanitizer awareness |
 | `cvengine/git_audit.py` | Git PR `--diff` scoping and `--history` deleted-secret/backdoor archaeology |
-| `cvengine/static_audit.py` | Multi-language static rules (Python, JS/TS, PHP, Go, Java, Rust, Docker) + `opengrep`/`semgrep`/`bandit` wrappers |
+| `cvengine/static_audit.py` | Multi-language static rules (Python, JS/TS, PHP taint, Go, C/C++, Java, Rust, Docker) + `opengrep`/`semgrep`/`bandit` wrappers |
 | `cvengine/redos.py` | Isolated subprocess timing verifier for CWE-1333 ReDoS regexes |
 | `cvengine/hunt.py` | Sandboxed Hypothesis + stress-seed crash hunter (`HUNTERS` registry) |
 | `cvengine/explain.py` | CWE IDs, computed CVSS 3.1 vectors, root-cause explanations, and fix hints |
@@ -149,7 +149,7 @@ Modular by design — one file per responsibility inside `cvengine/`:
 | `cvengine/display.py` | WCAG-contrast `dark`/`light`/`mono` themes, `NO_COLOR`, Gothic Crimson/Steel palette, and `[CRIT]` tags |
 | `cvengine/report.py` | All terminal progress and report formatting |
 | `install.py` | Zero-dependency isolated installer (`~/.cvengine`) for macOS, Linux, and Windows |
-| `tests/test_engine.py` | Automated test suite (`unittest`, 39 tests across Linux, macOS, and Windows in CI) |
+| `tests/test_engine.py` | Automated test suite (`unittest`, 40 tests across Linux, macOS, and Windows in CI) |
 
 ## Running Tests
 
