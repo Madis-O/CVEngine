@@ -1,5 +1,7 @@
 #Audit.py  Full automated repo security audit (secrets + static sinks + dynamic hunt + dependency CVEs)
 # Ties all defensive scanners together into one pass over a local or cloned repo.
+import ast
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import os
 import shutil
@@ -11,7 +13,7 @@ from osv import OSVError, check_reachable, query_many
 from project import read_project
 from scoring import top_score
 from secrets_scan import scan_secrets
-from static_audit import audit_python_static
+from static_audit import SKIP_DIRS as STATIC_SKIP_DIRS, audit_python_static
 from taint import audit_python_taint
 from versions import fix_version
 
@@ -90,6 +92,25 @@ def _repo_meta(repo_path):
     return meta
 
 
+def _parse_python_files(repo_path):
+    repo_path = os.path.abspath(repo_path)
+    parsed = []
+    for dirpath, dirnames, filenames in os.walk(repo_path):
+        dirnames[:] = [d for d in dirnames if d not in STATIC_SKIP_DIRS and not d.startswith(".")]
+        for filename in sorted(filenames):
+            if not filename.endswith(".py") or filename.startswith("test_") or filename.endswith("_test.py"):
+                continue
+            full_path = os.path.join(dirpath, filename)
+            try:
+                with open(full_path, encoding="utf-8", errors="replace") as handle:
+                    source = handle.read()
+                tree = ast.parse(source, filename=full_path)
+            except (OSError, SyntaxError):
+                continue
+            parsed.append((os.path.relpath(full_path, repo_path), source.splitlines(), tree))
+    return parsed
+
+
 def audit_repo(source, max_examples=50, check_deps=True, on_status=None):
     def notify(msg):
         if on_status:
@@ -98,26 +119,33 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None):
     notify("CVEngine ][ resolving target ...")
     repo_path, is_temp = resolve_target(source)
     try:
-        meta = _repo_meta(repo_path)
-        notify("CVEngine ][ 1/5 scanning for secrets ...")
-        secret_files, secrets = scan_secrets(repo_path)
+        notify("CVEngine ][ scanning secrets, taint, static, and deps ...")
+        py_ast_cache = _parse_python_files(repo_path)
 
-        notify("CVEngine ][ 2/5 running Python taint/dataflow analysis ...")
-        taint_files, taint_findings = audit_python_taint(repo_path)
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            meta_fut = pool.submit(_repo_meta, repo_path)
+            secrets_fut = pool.submit(scan_secrets, repo_path)
+            taint_fut = pool.submit(audit_python_taint, repo_path, py_ast_cache)
+            static_fut = pool.submit(audit_python_static, repo_path, True, py_ast_cache)
+            deps_fut = pool.submit(_audit_deps, repo_path) if check_deps else None
 
-        notify("CVEngine ][ 3/5 running static security & ReDoS audit ...")
-        static_files, raw_static = audit_python_static(repo_path)
+            meta = meta_fut.result()
+            secret_files, secrets = secrets_fut.result()
+            taint_files, taint_findings = taint_fut.result()
+            static_files, raw_static = static_fut.result()
+            deps = deps_fut.result() if deps_fut else {"scanned": 0, "findings": [], "note": "skipped"}
+
         taint_locs = {(f.file, f.line) for f in taint_findings}
         static_findings = [f for f in raw_static if (f.file, f.line) not in taint_locs]
 
-        notify("CVEngine ][ 4/5 running dynamic crash hunt ...")
+        notify("CVEngine ][ running dynamic crash hunt ...")
         hunt_tested = 0
         hunt_findings = []
         hunt_skipped = []
         hunt_note = ""
         try:
             def _hunt_progress(done, total, target):
-                notify(f"CVEngine ][ 4/5 hunting {done}/{total} ({target})")
+                notify(f"CVEngine ][ hunting {done}/{total} ({target})")
 
             hunt_tested, hunt_findings, hunt_skipped = hunt_python(
                 repo_path,
@@ -126,11 +154,6 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None):
             )
         except HuntError as err:
             hunt_note = err.reason
-
-        deps = {"scanned": 0, "findings": [], "note": "skipped"}
-        if check_deps:
-            notify("CVEngine ][ 5/5 checking dependencies against OSV ...")
-            deps = _audit_deps(repo_path)
 
         return {
             "target": source,

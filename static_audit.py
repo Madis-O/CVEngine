@@ -2,6 +2,7 @@
 # Flags risky sinks, XXE, ReDoS regexes (Python + JS/TS), and auto-wraps Bandit and Semgrep when installed.
 import ast
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -513,10 +514,17 @@ def _run_semgrep(repo_path):
     return findings
 
 
-def audit_python_static(repo_path, use_external=True):
+def audit_python_static(repo_path, use_external=True, py_ast_cache=None):
     repo_path = os.path.abspath(repo_path)
     findings = []
     scanned = 0
+
+    cached_py = {}
+    if py_ast_cache is not None:
+        for rel_path, lines, tree in py_ast_cache:
+            cached_py[rel_path] = (lines, tree)
+            scanned += 1
+            findings.extend(_audit_ast(tree, rel_path, lines))
 
     for dirpath, dirnames, filenames in os.walk(repo_path):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
@@ -527,6 +535,8 @@ def audit_python_static(repo_path, use_external=True):
             rel_path = os.path.relpath(full_path, repo_path)
 
             if filename.endswith(".py"):
+                if rel_path in cached_py:
+                    continue
                 try:
                     with open(full_path, encoding="utf-8", errors="replace") as handle:
                         source = handle.read()
@@ -587,12 +597,20 @@ def audit_python_static(repo_path, use_external=True):
                 findings.extend(_audit_line_rules(rel_path, lines, DOCKER_LINE_RULES, ("#",)))
 
     if use_external:
-        existing = {(f.file, f.line) for f in findings}
-        for runner in (_run_bandit, _run_semgrep):
-            for item in runner(repo_path):
-                if (item.file, item.line) not in existing:
-                    findings.append(item)
-                    existing.add((item.file, item.line))
+        ext_runners = []
+        if shutil.which("bandit"):
+            ext_runners.append(_run_bandit)
+        if shutil.which("semgrep"):
+            ext_runners.append(_run_semgrep)
+        if ext_runners:
+            existing = {(f.file, f.line) for f in findings}
+            with ThreadPoolExecutor(max_workers=len(ext_runners)) as pool:
+                batches = list(pool.map(lambda fn: fn(repo_path), ext_runners))
+            for batch in batches:
+                for item in batch:
+                    if (item.file, item.line) not in existing:
+                        findings.append(item)
+                        existing.add((item.file, item.line))
 
     findings.sort(key=lambda f: (-f.score, f.file, f.line))
     return scanned, findings

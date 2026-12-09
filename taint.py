@@ -428,12 +428,7 @@ def _walk_stmts(stmts, env, rel_path, lines, findings):
                     _check_sink_call(child, env, rel_path, lines, findings)
 
 
-def analyze_python_taint_source(source, rel_path):
-    try:
-        tree = ast.parse(source, filename=rel_path)
-    except SyntaxError:
-        return []
-    lines = source.splitlines()
+def analyze_python_taint_tree(tree, lines, rel_path):
     findings = []
 
     for node in ast.walk(tree):
@@ -450,25 +445,38 @@ def analyze_python_taint_source(source, rel_path):
     return findings
 
 
-def audit_python_taint(repo_path):
+def analyze_python_taint_source(source, rel_path):
+    try:
+        tree = ast.parse(source, filename=rel_path)
+    except SyntaxError:
+        return []
+    return analyze_python_taint_tree(tree, source.splitlines(), rel_path)
+
+
+def audit_python_taint(repo_path, py_ast_cache=None):
     repo_path = os.path.abspath(repo_path)
     findings = []
     scanned = 0
 
-    for dirpath, dirnames, filenames in os.walk(repo_path):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
-        for filename in sorted(filenames):
-            if not filename.endswith(".py") or filename.startswith("test_") or filename.endswith("_test.py"):
-                continue
-            full_path = os.path.join(dirpath, filename)
-            try:
-                with open(full_path, encoding="utf-8", errors="replace") as handle:
-                    source = handle.read()
-            except OSError:
-                continue
+    if py_ast_cache is not None:
+        for rel_path, lines, tree in py_ast_cache:
             scanned += 1
-            rel_path = os.path.relpath(full_path, repo_path)
-            findings.extend(analyze_python_taint_source(source, rel_path))
+            findings.extend(analyze_python_taint_tree(tree, lines, rel_path))
+    else:
+        for dirpath, dirnames, filenames in os.walk(repo_path):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+            for filename in sorted(filenames):
+                if not filename.endswith(".py") or filename.startswith("test_") or filename.endswith("_test.py"):
+                    continue
+                full_path = os.path.join(dirpath, filename)
+                try:
+                    with open(full_path, encoding="utf-8", errors="replace") as handle:
+                        source = handle.read()
+                except OSError:
+                    continue
+                scanned += 1
+                rel_path = os.path.relpath(full_path, repo_path)
+                findings.extend(analyze_python_taint_source(source, rel_path))
 
     # Dedupe by (rule, file, line)
     seen = set()
