@@ -29,11 +29,24 @@ I'll cut the bullshit, this is a long term project of mine. Started as a CLI too
 
 Needs Python 3.9+ (works identically on Windows, Linux, and macOS).
 
+**Recommended (isolated — doesn't touch global Python, no clone needed):**
+```bash
+pipx install git+https://github.com/Madis-O/CVEngine.git
+```
+
+**Or with pip (Windows / inside a virtualenv):**
+```bash
+pip install git+https://github.com/Madis-O/CVEngine.git
+```
+
+**From a local clone (for development):**
 ```bash
 git clone https://github.com/Madis-O/CVEngine.git
 cd CVEngine
-pip install .
+pip install -e .
 ```
+
+After install, run `cvng` from any folder — no need to `cd` back into CVEngine. (If `Scripts\` isn't on Windows `PATH`, `python -m cvengine` works everywhere.)
 
 Optional extras: if `semgrep` or `bandit` are installed on your `PATH`, `cvng audit` picks them up automatically.
 
@@ -61,6 +74,8 @@ How it works boiled down:
 2. Parses `.py` files with Python's AST to find testable public functions and class methods (skipping tests, benchmarks, and functions with destructive shell/file side effects).
 3. Runs each target inside an isolated subprocess with deterministic parser stress seeds (deep nesting, null bytes, path traversal strings, surrogates, invalid UTF-8) followed by Hypothesis fuzzing.
 4. Shrinks failing inputs to minimal repros, deduplicates crashes hitting the same `(exception, file, line)`, and assigns a CWE, CVSS 3.1 vector, root cause and fix hint.
+
+**Sandbox safety:** Because `hunt` imports and executes target code, it runs inside `firejail`, `docker`, or `podman` (no network, read-only repo mount) plus scrubbed env and POSIX `rlimit` caps. If no sandbox is available, it refuses to run untrusted code on your host. For your own trusted local code, opt in explicitly with `CVENGINE_UNSAFE_HUNT=1 cvng hunt <path>` (Windows PowerShell: `$env:CVENGINE_UNSAFE_HUNT=1; cvng hunt <path>`).
 
 ### 4. Full Repo Audit (5-Stage Pipeline)
 ```bash
