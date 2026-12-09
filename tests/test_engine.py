@@ -115,6 +115,52 @@ def slugify(value, separator):
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0].rule, "redos-regex")
 
+    def test_ssti_and_open_redirect_taint(self):
+        src = """
+from flask import redirect, render_template_string, request
+
+def greet():
+    name = request.args.get("name")
+    return render_template_string("<h1>Hello " + name + "</h1>")
+
+def go():
+    nxt = request.args.get("next")
+    return redirect(nxt)
+"""
+        findings = analyze_python_taint_source(src, "web.py")
+        rules = {f.rule for f in findings}
+        self.assertIn("ssti-template", rules)
+        self.assertIn("open-redirect", rules)
+
+    def test_obfuscated_exec_nosqli_and_js_block_comments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "sneaky.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import base64\n"
+                    "exec(base64.b64decode('cHJpbnQoMSk='))\n"
+                    "fn = getattr(__builtins__, 'eval')\n"
+                )
+            with open(os.path.join(tmp, "app.js"), "w", encoding="utf-8") as h:
+                h.write(
+                    "/*\n"
+                    "const ignored = { $where: `x == ${a}` };\n"
+                    "*/\n"
+                    "const q = { $where: `x == '${threshold}'` };\n"
+                    "res.redirect(req.query.url);\n"
+                    "needle.get(targetUrl, cb);\n"
+                    "global['eval'](atob(payload));\n"
+                )
+            _, findings = audit_python_static(tmp, use_external=False)
+            rules = {(f.file, f.rule) for f in findings}
+            self.assertIn(("sneaky.py", "obfuscated-exec"), rules)
+            self.assertIn(("app.js", "nosql-injection"), rules)
+            self.assertIn(("app.js", "open-redirect"), rules)
+            self.assertIn(("app.js", "ssrf-request"), rules)
+            self.assertIn(("app.js", "obfuscated-exec"), rules)
+            # Only the active $where (line 4), not the commented one (line 2)
+            nosql_lines = [f.line for f in findings if f.rule == "nosql-injection"]
+            self.assertEqual(nosql_lines, [4])
+
 
 class TestRedosVerifier(unittest.TestCase):
     def test_verifies_exponential_redos(self):

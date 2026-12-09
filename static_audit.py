@@ -40,6 +40,18 @@ JS_LINE_RULES = [
     ("code-exec", re.compile(r"\b(?:eval|new\s+Function)\s*\("),
      "Dynamic JavaScript code execution via eval/Function",
      "Avoid eval/new Function on untrusted input; use JSON.parse or a safe parser"),
+    ("obfuscated-exec", re.compile(r"""(?:global|globalThis|window|this)\s*\[\s*['"](?:eval|Function)['"]\s*\]|(?:eval|Function)\s*\([^)]*(?:atob|Buffer\.from|String\.fromCharCode)"""),
+     "Obfuscated JavaScript dynamic code execution (bracket/base64/charCode evasion)",
+     "Audit immediately for hidden backdoor or remove obfuscated dynamic execution"),
+    ("nosql-injection", re.compile(r"""\$where\s*:\s*(?:`[^`]*\$\{|['"][^'"]*['"]\s*\+|\w+\s*\+)"""),
+     "MongoDB $where operator built with dynamic string interpolation (NoSQL JS injection)",
+     "Replace $where with typed MongoDB query operators and validate input types"),
+    ("open-redirect", re.compile(r"\bres\.redirect\s*\([^)]*\breq\.(?:query|body|params)\b"),
+     "Express res.redirect() uses untrusted request input directly (Open Redirect)",
+     "Validate redirect targets against an allowlist of relative paths or trusted hosts"),
+    ("ssrf-request", re.compile(r"\b(?:needle|axios|got|superagent|request|http|https)\.(?:get|post|put|delete|head|request)\s*\(\s*(?!['\"`])|\bfetch\s*\(\s*(?!['\"`])"),
+     "Outbound Node.js HTTP request takes a dynamic URL (verify SSRF protection if user-controlled)",
+     "Allowlist target hosts/schemes and block resolved private, loopback, and metadata IPs"),
     ("os-shell-exec", re.compile(r"\b(?:child_process\.exec|execSync|exec)\s*\("),
      "Shell command execution in Node.js (command injection risk if input is untrusted)",
      "Use execFile/spawn with an argument array and shell: false"),
@@ -213,11 +225,48 @@ def _audit_ast(tree, rel_path, lines):
             name = _call_name(node)
 
             if name in ("eval", "exec"):
+                obfuscated = any(
+                    isinstance(sub, ast.Call)
+                    and _call_name(sub) in (
+                        "base64.b64decode", "b64decode", "codecs.decode", "zlib.decompress",
+                        "bytes.fromhex", "compile", "__import__",
+                    )
+                    for sub in ast.walk(node)
+                )
+                if obfuscated:
+                    add(
+                        "obfuscated-exec",
+                        node.lineno,
+                        f"Obfuscated dynamic code execution: decoded/decompressed payload passed to {name}()",
+                        "Audit immediately for hidden/supply-chain backdoor and remove dynamic execution",
+                    )
+                else:
+                    add(
+                        "code-exec",
+                        node.lineno,
+                        f"Dynamic code execution via {name}()",
+                        "Avoid eval/exec on untrusted input; use ast.literal_eval() or explicit parsing",
+                    )
+            elif name == "__import__" and node.args and not isinstance(node.args[0], ast.Constant):
                 add(
-                    "code-exec",
+                    "obfuscated-exec",
                     node.lineno,
-                    f"Dynamic code execution via {name}()",
-                    "Avoid eval/exec on untrusted input; use ast.literal_eval() or explicit parsing",
+                    "Dynamic __import__() with non-literal module name (import obfuscation / evasion)",
+                    "Use static import statements or validate against a strict module allowlist",
+                )
+            elif name == "getattr" and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id in ("__builtins__", "builtins"):
+                add(
+                    "obfuscated-exec",
+                    node.lineno,
+                    "Indirect builtin lookup via getattr(__builtins__, ...) (evasion pattern)",
+                    "Call functions directly instead of dynamically resolving builtins",
+                )
+            elif name in ("render_template_string", "flask.render_template_string") and node.args and not isinstance(node.args[0], ast.Constant):
+                add(
+                    "ssti-template",
+                    node.lineno,
+                    "Dynamic template string passed to render_template_string() (Server-Side Template Injection)",
+                    "Use render_template() with a static template file and pass user data as template variables",
                 )
             elif name in ("pickle.loads", "pickle.load", "cPickle.loads", "cPickle.load", "marshal.loads", "shelve.open"):
                 add(
@@ -388,9 +437,18 @@ def _audit_ast(tree, rel_path, lines):
 
 def _audit_js_file(rel_path, lines):
     findings = []
+    in_block = False
     for lineno, line in enumerate(lines, 1):
         stripped = line.strip()
-        if stripped.startswith(("//", "/*", "*")):
+        if in_block:
+            if "*/" in stripped:
+                in_block = False
+            continue
+        if stripped.startswith("/*"):
+            if "*/" not in stripped[2:]:
+                in_block = True
+            continue
+        if stripped.startswith(("//", "*")):
             continue
         for rule, regex, cause, fix in JS_LINE_RULES:
             if regex.search(line):

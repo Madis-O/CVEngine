@@ -76,7 +76,7 @@ PATTERNS = [
     (
         "generic-secret-assign",
         re.compile(
-            r"""(?i)\b(?:password|passwd|pwd|api_key|apikey|secret_key|access_token|auth_token|private_key)\s*[:=]\s*['"]([^'"\s]{8,})['"]"""
+            r"""(?i)(?:\b(?:password|passwd|pwd|api_key|apikey|secret_key|access_token|auth_token|private_key|cookieSecret|cryptoKey|jwtSecret|jwt_secret|signing_key|client_secret)\b|\[['"](?:SECRET_KEY|API_KEY|JWT_SECRET|PRIVATE_KEY)['"]\])\s*[:=]\s*['"]([^'"\s]{4,})['"]"""
         ),
         7.5,
         "Hardcoded credential or API secret assignment",
@@ -88,7 +88,8 @@ PLACEHOLDERS = ("example", "changeme", "your_", "your-", "dummy", "placeholder",
 
 PREFILTER = re.compile(
     r"(?i)PRIVATE KEY|AKIA|ASIA|gh[pousr]_|xox[baprs]-|sk_live_|AIza|eyJ|"
-    r"password|passwd|pwd|api_key|apikey|secret_key|access_token|auth_token|private_key"
+    r"password|passwd|pwd|api_key|apikey|secret_key|access_token|auth_token|private_key|"
+    r"cookiesecret|cryptokey|jwtsecret|jwt_secret|signing_key|client_secret"
 )
 
 
@@ -100,6 +101,8 @@ def _mask(value):
 
 
 def _looks_placeholder(text):
+    if text.startswith(("$", "<", "{", "%", "/")):
+        return True
     lower = text.lower()
     return any(p in lower for p in PLACEHOLDERS)
 

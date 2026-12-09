@@ -27,7 +27,7 @@ REQUEST_ATTRS = {
     "GET", "POST", "FILES", "COOKIES", "META", "body", "query_params", "path_params",
 }
 
-ALL_KINDS = frozenset({"path", "shell", "sql", "code", "deser", "ssrf", "html", "xml", "regex"})
+ALL_KINDS = frozenset({"path", "shell", "sql", "code", "deser", "ssrf", "html", "xml", "regex", "ssti", "redirect"})
 
 FULL_SANITIZERS = {"int", "float", "bool", "len", "uuid.UUID", "UUID"}
 KIND_SANITIZERS = {
@@ -368,7 +368,33 @@ def _check_sink_call(node, env, rel_path, lines, findings):
             )
             return
 
-    # 9. Regex Injection (CWE-1333)
+    # 9. Server-Side Template Injection (CWE-1336)
+    if name in ("render_template_string", "flask.render_template_string", "jinja2.Template", "Template") and node.args:
+        trace, kinds = _expr_taint(node.args[0], env)
+        if trace and "ssti" in kinds:
+            record(
+                "ssti-template",
+                trace,
+                f"{name}()",
+                f"Tainted template string flows into {name}() (Server-Side Template Injection -> RCE)",
+                "Use render_template() with static template files and pass untrusted data as context args",
+            )
+            return
+
+    # 10. Open Redirect (CWE-601)
+    if name in ("redirect", "flask.redirect", "django.shortcuts.redirect", "HttpResponseRedirect") and node.args:
+        trace, kinds = _expr_taint(node.args[0], env)
+        if trace and "redirect" in kinds and not trace[0].startswith("param '"):
+            record(
+                "open-redirect",
+                trace,
+                f"{name}()",
+                f"Untrusted request URL flows into {name}() (Open Redirect)",
+                "Validate redirect URLs are relative paths or match a strict host allowlist",
+            )
+            return
+
+    # 11. Regex Injection (CWE-1333)
     if name in ("re.compile", "re.search", "re.match", "re.sub", "re.findall") and node.args:
         trace, kinds = _expr_taint(node.args[0], env)
         if trace and "regex" in kinds:
