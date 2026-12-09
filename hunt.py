@@ -2,6 +2,7 @@
 # Wraps Hypothesis to throw minimized edge-case inputs at target functions, dedupes crashes by root cause, and explains them.
 import ast
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import importlib
 import inspect
 import json
@@ -481,16 +482,42 @@ def hunt_python(repo_path, on_progress=None, max_examples=50, timeout_sec=15, sa
     findings = []
     skipped = []
     total = len(targets)
-    for idx, (mod_name, func_name, _) in enumerate(targets, 1):
-        if on_progress:
-            on_progress(idx, total, f"{mod_name}.{func_name}")
-        finding, skip_reason = _run_target_subprocess(
-            repo_path, mod_name, func_name, max_examples, timeout_sec, sandbox=chosen_sandbox
-        )
-        if finding:
-            findings.append(finding)
-        elif skip_reason:
-            skipped.append(skip_reason)
+    workers = min(max(1, os.cpu_count() or 2), 4, total)
+
+    if workers == 1:
+        for idx, (mod_name, func_name, _) in enumerate(targets, 1):
+            if on_progress:
+                on_progress(idx, total, f"{mod_name}.{func_name}")
+            finding, skip_reason = _run_target_subprocess(
+                repo_path, mod_name, func_name, max_examples, timeout_sec, sandbox=chosen_sandbox
+            )
+            if finding:
+                findings.append(finding)
+            elif skip_reason:
+                skipped.append(skip_reason)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(
+                    _run_target_subprocess,
+                    repo_path,
+                    mod_name,
+                    func_name,
+                    max_examples,
+                    timeout_sec,
+                    chosen_sandbox,
+                ): f"{mod_name}.{func_name}"
+                for mod_name, func_name, _ in targets
+            }
+            for done, fut in enumerate(as_completed(futures), 1):
+                if on_progress:
+                    on_progress(done, total, futures[fut])
+                finding, skip_reason = fut.result()
+                if finding:
+                    findings.append(finding)
+                elif skip_reason:
+                    skipped.append(skip_reason)
+        skipped.sort()
 
     return total - len(skipped), dedupe_findings(findings), skipped
 
