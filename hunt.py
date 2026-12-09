@@ -253,6 +253,25 @@ def _read_source_line(file_path, line_no):
     return ""
 
 
+def _scrubbed_env(work_dir):
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": work_dir,
+        "TMPDIR": work_dir,
+        "TEMP": work_dir,
+        "TMP": work_dir,
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": os.path.dirname(os.path.abspath(__file__)),
+    }
+    if os.name == "nt":
+        env["USERPROFILE"] = work_dir
+        for key in ("SYSTEMROOT", "COMSPEC", "PATHEXT"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+    return env
+
+
 def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout_sec):
     cmd = [
         sys.executable,
@@ -263,9 +282,12 @@ def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout
         func_name,
         str(max_examples),
     ]
+    work_dir = tempfile.mkdtemp(prefix="cvengine-work-")
     try:
         proc = subprocess.run(
             cmd,
+            cwd=work_dir,
+            env=_scrubbed_env(work_dir),
             capture_output=True,
             text=True,
             timeout=timeout_sec,
@@ -286,6 +308,8 @@ def _run_target_subprocess(repo_path, mod_name, func_name, max_examples, timeout
             cause=cause,
             fix=fix,
         ), None
+    finally:
+        _rmtree_force(work_dir)
 
     sig = _crash_signal(proc.returncode)
     if sig:
