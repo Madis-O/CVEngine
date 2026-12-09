@@ -459,13 +459,20 @@ def dedupe_findings(findings):
     return sorted(best.values(), key=lambda f: (-f.score, f.func))
 
 
-def hunt_python(repo_path, on_progress=None, max_examples=50, timeout_sec=15, sandbox="auto"):
+def hunt_python(repo_path, on_progress=None, max_examples=50, timeout_sec=15, sandbox="auto", allow_unsafe=False):
     try:
         import hypothesis  # noqa: F401
     except ImportError:
         raise HuntError("python", "hypothesis isn't installed (pip install hypothesis)")
 
     chosen_sandbox = detect_sandbox() if sandbox == "auto" else sandbox
+    unsafe_ok = allow_unsafe or os.environ.get("CVENGINE_UNSAFE_HUNT") == "1"
+    if chosen_sandbox is None and not unsafe_ok:
+        raise HuntError(
+            "sandbox",
+            "WARNING: no firejail/docker/podman sandbox available — refusing to run untrusted code on host. "
+            "Install a sandbox or explicitly opt in with CVENGINE_UNSAFE_HUNT=1 (runs with scrubbed env + rlimits only)",
+        )
 
     targets = find_python_targets(repo_path)
     if not targets:
@@ -492,12 +499,17 @@ def hunt_python(repo_path, on_progress=None, max_examples=50, timeout_sec=15, sa
 HUNTERS = {"python": hunt_python}
 
 
-def hunt_repo(source, lang="python", on_progress=None, max_examples=50):
+def hunt_repo(source, lang="python", on_progress=None, max_examples=50, allow_unsafe=False):
     if lang not in HUNTERS:
         raise HuntError(lang, f"{lang} isn't supported yet")
     repo_path, is_temp = resolve_target(source)
     try:
-        return HUNTERS[lang](repo_path, on_progress=on_progress, max_examples=max_examples)
+        return HUNTERS[lang](
+            repo_path,
+            on_progress=on_progress,
+            max_examples=max_examples,
+            allow_unsafe=allow_unsafe,
+        )
     finally:
         if is_temp:
             _rmtree_force(repo_path)
