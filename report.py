@@ -119,7 +119,7 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
                 upgrade = f" {fix_marker()} {d['fix']}" if d["fix"] else ""
                 print(f"{tag}  {d['name']} {d['version']}{upgrade} ({d['count']} advisories)")
 
-    notes = []
+    notes = list(result.get("notes") or [])
     if result["hunt"]["note"]:
         notes.append(f"hunt: {result['hunt']['note']}")
     if result["deps"]["note"]:

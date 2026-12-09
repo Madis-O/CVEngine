@@ -10,7 +10,7 @@ I'll cut the bullshit, this is a long term project of mine. Started as a CLI too
 - **Installed package scanning:** finds packages on your machine (`pip`, `npm`, `apt`, `rpm`), checks them against [OSV.dev](https://osv.dev), scores them with CVSS (grey to blood red), and shows the fix version (green dot) when one exists.
 - **Project & monorepo dependency scanning** it recursively reads lockfiles and manifests across 7 ecosystems (`PyPI`, `npm`, `Packagist/PHP`, `Go`, `crates.io/Rust`, `RubyGems`, `Maven/Java`).
 - **Dynamic crash hunting (`hunt`):** Stress-tests Python functions and class methods with deterministic edge-case seeds + Hypothesis in isolated subprocesses, shrinks crashes to minimal repros, deduplicates them, and explains root cause + fix.
-- **Full 6-stage repo audit (`audit`):** Combines secrets detection, stealth/supply-chain/obfuscation scanning (Trojan Source BiDi, homoglyphs, `setup.py`/`package.json` install hooks, GitHub Actions injection), Python taint/dataflow analysis, multi-language static auditing, empirical ReDoS verification, dynamic hunting, and dependency CVE checks in one command.
+- **Full 6-stage repo audit (`audit`):** Combines secrets detection, stealth/supply-chain/obfuscation scanning (Trojan Source BiDi, homoglyphs, `setup.py`/`package.json` install hooks, GitHub Actions injection), cross-file Python & JS/TS taint/dataflow analysis, multi-language static auditing, empirical ReDoS verification, dynamic hunting, git `--diff`/`--history` archaeology, and dependency CVE checks in one command.
 - **Report & CI exports:** Outputs Markdown/JSON audit reports (`--out`), GHSA/CVE disclosure drafts (`--advisory`), SARIF 2.1.0 for GitHub Code Scanning/SIEM (`--sarif`), and CI severity gating (`--fail-on`).
 - **Accessible themes:** `--theme dark|light|mono` (and respects `NO_COLOR`) with ≥4.5:1 contrast for glare-heavy SOC monitors, bold on Critical, and `[CRIT]`/`[HIGH]` text tags so color never carries meaning alone.
 
@@ -88,7 +88,7 @@ cvng audit <local-path-or-git-url>
 Runs 6 stages in one pass:
 1. **Secrets Scan:** Detects private keys (verified PEM body, no bare-header noise), AWS/GitHub/Slack/Stripe/Google/Anthropic/OpenAI/npm/PyPI tokens, JWTs, hardcoded credentials, and unknown high-entropy secrets via Shannon entropy (masks values and filters placeholders, also if you hardcode any of these I think thats on you gang...)
 2. **Stealth, Obfuscation & Supply-Chain Scan:** Catches hidden threats normal linters miss — Trojan Source BiDi control chars, zero-width & mixed-script homoglyph identifiers, malicious `setup.py`/`package.json` install hooks (including following referenced local scripts like `node compile.js`), two-punch behavioral exfiltration (sensitive env/cred read + encoding + outbound network), GitHub Actions **Pwn Requests**, unpinned third-party actions (`@vN` instead of 40-char SHA), `permissions: write-all`, `GITHUB_ENV`/`GITHUB_PATH` & `${{ github.event.* }}` shell injection, obfuscated `eval`/`\xNN`/`chr()`/`base64 -d | sh`/PowerShell `-enc` payloads, and Discord/Telegram exfil webhooks.
-3. **Python Taint / Dataflow Analysis:** Tracks untrusted sources (parameters, `request.*`, `sys.argv`, `os.environ`) through variables, string formatting, and `os.path.join`/`Path /` into dangerous sinks (`open`, `subprocess`, `eval`, `pickle`/`yaml`/`torch.load`/`joblib.load`, SQL `.execute`, `requests`, `render_template_string`, `redirect`, `Markup`, XML, `re.*`), while respecting sanitizers (`os.path.basename`, `commonpath`, `shlex.quote`, `int()`, `html.escape`, `re.escape`). Prints the exact `source -> var -> sink` trace.
+3. **Cross-File Python & JS/TS Taint / Dataflow Analysis:** Tracks untrusted sources across helper functions and files (2-hop call-graph summaries in Python, plus Express/Fastify/Next.js sources and ES6 destructuring in JS/TS) through variables, string formatting, and `os.path.join`/`path.join` into dangerous sinks (`open`/`fs.readFile`, `subprocess`/`exec`, `eval`, `pickle`/`yaml`/`torch.load`/`joblib.load`, SQL `.execute`/`.query`, `requests`/`fetch`, `render_template_string`/`ejs.render`, `redirect`, `Markup`, XML, `re.*`), while respecting sanitizers (`os.path.basename`/`path.basename`, `commonpath`, `shlex.quote`, `int()`/`parseInt()`, `html.escape`, `re.escape`). Prints the exact `source -> var -> callee -> sink` trace.
 4. **Multi-Language Static Security & Empirical ReDoS Verification:** Audits Python (including ML/AI pickle RCE: `torch.load` without `weights_only=True`, `np.load(allow_pickle=True)`, `joblib`/`dill`/`cloudpickle`), JS/TS (Prototype Pollution, NoSQL `$where`, SSRF, Open Redirect), PHP, Go (Zip/Tar Slip, TLS, shell), Java (Zip Slip, XXE with mitigation awareness, SQLi, deserialization), Rust, and Docker/Compose files. Any flagged ReDoS regex is empirically timed in an isolated subprocess across growing input lengths to confirm real super-linear backtracking and eliminate false positives.
 5. **Dynamic Crash Hunt:** Runs Hypothesis + stress seeds against Python targets.
 6. **Dependency CVE Check:** Recursively scans all supported lockfiles/manifests in the repo and queries OSV.dev.
@@ -110,6 +110,12 @@ cvng audit <path-or-url> --fail-on high
 
 # Offline-only audit (skip OSV.dev network lookup)
 cvng audit <path-or-url> --no-deps
+
+# Fast PR/branch diff audit (only changed files vs a git ref)
+cvng audit . --diff main
+
+# Git history archaeology (catch deleted secrets/backdoors in last N commits)
+cvng audit . --history 50
 
 # Switch terminal color theme (default: dark; respects NO_COLOR)
 cvng --theme light audit <path-or-url>
@@ -133,8 +139,10 @@ Everything is kept flat and modular, one file per job, modularity is king:
 | `versions.py` | Fixed-version lookup per ecosystem |
 | `secrets_scan.py` | Offline hardcoded secret and private-key scanner |
 | `stealth.py` | Trojan Source BiDi, homoglyph, supply-chain hook, GitHub Actions injection & obfuscation scanner |
-| `taint.py` | Intraprocedural Python AST taint/dataflow engine with sanitizer awareness |
-| `static_audit.py` | Multi-language static rules (Python, JS/TS, PHP, Go, Java, Rust, Docker) + `bandit`/`semgrep` wrappers |
+| `taint.py` | Interprocedural (cross-function & cross-file) Python AST taint/dataflow engine |
+| `js_taint.py` | JavaScript/TypeScript dataflow taint engine with ES6 destructuring & sanitizer awareness |
+| `git_audit.py` | Git PR `--diff` scoping and `--history` deleted-secret/backdoor archaeology |
+| `static_audit.py` | Multi-language static rules (Python, JS/TS, PHP, Go, Java, Rust, Docker) + `opengrep`/`semgrep`/`bandit` wrappers |
 | `redos.py` | Isolated subprocess timing verifier for CWE-1333 ReDoS regexes |
 | `hunt.py` | Subprocess-isolated Hypothesis + stress-seed crash hunter (`HUNTERS` registry) |
 | `explain.py` | CWE IDs, computed CVSS 3.1 vectors, root-cause explanations, and fix hints |
@@ -142,7 +150,7 @@ Everything is kept flat and modular, one file per job, modularity is king:
 | `export.py` | Markdown, JSON, GHSA/CVE advisory draft, and SARIF 2.1.0 exporters |
 | `display.py` | WCAG-contrast `dark`/`light`/`mono` themes, `NO_COLOR`, Gothic Crimson/Steel palette, and `[CRIT]` tags |
 | `report.py` | All terminal progress and report formatting |
-| `tests/test_engine.py` | Unit test suite (`unittest`, 36 tests) |
+| `tests/test_engine.py` | Unit test suite (`unittest`, 39 tests) |
 
 ## Running Tests
 

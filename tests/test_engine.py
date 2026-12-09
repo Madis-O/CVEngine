@@ -1,21 +1,24 @@
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from audit import exceeds_threshold
+from audit import audit_repo, exceeds_threshold
 from config import DEFAULTS, load_config, reset_config, save_config
 import display
 from export import _to_advisory_markdown, _to_markdown, build_sarif, export_sarif
+from git_audit import changed_files_for_diff
 from hunt import HuntError, _build_worker_cmd, _normalize_git_url, _scrubbed_env, hunt_python, is_git_url
+from js_taint import analyze_js_taint_source
 import menu
 from project import read_project
 from redos import verify_redos
 from secrets_scan import scan_secrets
 from static_audit import audit_python_static
 from stealth import scan_stealth
-from taint import analyze_python_taint_source
+from taint import analyze_python_taint_source, audit_python_taint
 
 
 class TestTaintEngine(unittest.TestCase):
@@ -769,6 +772,130 @@ class TestModernSecurityAndPrecision(unittest.TestCase):
             self.assertIn(("Service.java", "path-traversal"), pairs)
             self.assertNotIn(("ConfigReader.java", "path-traversal"), pairs)
             self.assertNotIn(("client.ts", "ssrf-request"), pairs)
+
+
+class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
+    def test_cross_file_multihop_and_return_taint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "db.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "def run_user_sql(cursor, username):\n"
+                    "    q = f'SELECT * FROM users WHERE name = {username}'\n"
+                    "    return cursor.execute(q)\n"
+                )
+            with open(os.path.join(tmp, "service.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import db\n"
+                    "def lookup_account(cursor, name):\n"
+                    "    return db.run_user_sql(cursor, name)\n"
+                )
+            with open(os.path.join(tmp, "routes.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import os, shlex, service\n"
+                    "def make_ping(host):\n"
+                    "    return f'ping -c 1 {host}'\n"
+                    "def make_safe_ping(host):\n"
+                    "    return f'ping -c 1 {shlex.quote(host)}'\n"
+                    "def endpoint(cursor, request):\n"
+                    "    u = request.args.get('u')\n"
+                    "    service.lookup_account(cursor, u)\n"
+                    "    os.system(make_ping(u))\n"
+                    "    os.system(make_safe_ping(u))\n"
+                )
+            _, findings = audit_python_taint(tmp)
+            routes_sql = [f for f in findings if f.file == "routes.py" and f.rule == "sql-injection"]
+            self.assertEqual(len(routes_sql), 1)
+            self.assertIn("[db.py]", routes_sql[0].trace)
+            self.assertIn("request.args.get()", routes_sql[0].trace)
+            routes_shell = [f for f in findings if f.file == "routes.py" and f.rule == "os-shell-exec"]
+            self.assertEqual([f.line for f in routes_shell], [9])
+            self.assertIn("make_ping()", routes_shell[0].trace)
+
+    def test_js_ts_taint_destructuring_sanitizers_and_scoping(self):
+        src = (
+            "app.get('/vuln', async (req, res) => {\n"
+            "  const { file, url, q } = req.query;\n"
+            "  const full = path.join(BASE, file);\n"
+            "  fs.readFile(full, cb);\n"
+            "  await fetch(url);\n"
+            "  db.query(`SELECT * FROM items WHERE q = '${q}'`);\n"
+            "  res.redirect(url);\n"
+            "});\n"
+            "app.get('/safe', async (req, res) => {\n"
+            "  const { file, q } = req.query;\n"
+            "  const id = parseInt(q, 10);\n"
+            "  db.query('SELECT * FROM items WHERE id = $1', [q]);\n"
+            "  db.query(`SELECT * FROM items WHERE id = ${id}`);\n"
+            "  const safeName = path.basename(file);\n"
+            "  fs.readFile(path.join(BASE, safeName), cb);\n"
+            "  const resolved = path.resolve(BASE, file);\n"
+            "  if (!resolved.startsWith(BASE)) return;\n"
+            "  fs.readFile(resolved, cb);\n"
+            "  await fetch(url);\n"
+            "});\n"
+        )
+        hits = analyze_js_taint_source(src, "server.ts")
+        hit_rules = {(h.line, h.rule) for h in hits}
+        self.assertIn((4, "path-traversal"), hit_rules)
+        self.assertIn((5, "ssrf-request"), hit_rules)
+        self.assertIn((6, "sql-injection"), hit_rules)
+        self.assertIn((7, "open-redirect"), hit_rules)
+        # Everything inside /safe (lines 10..20) must be clean, including out-of-scope `url` on line 19
+        self.assertEqual([h for h in hits if h.line >= 10], [])
+
+    def test_git_diff_scoping_and_deleted_secret_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                subprocess.run(
+                    ["git", "-C", tmp, *args],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+            git("init")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+
+            # Commit 1: clean baseline
+            with open(os.path.join(tmp, "base.py"), "w", encoding="utf-8") as h:
+                h.write("def ok():\n    return 1\n")
+            git("add", ".")
+            git("commit", "-m", "init")
+
+            # Commit 2: leak an AWS key + PEM key
+            with open(os.path.join(tmp, "leaked.py"), "w", encoding="utf-8") as h:
+                h.write('KEY = "' + "AKIA" + "IOSFODNN7EXAMPLE"\
+                        + '"\n')
+            with open(os.path.join(tmp, "old.key"), "w", encoding="utf-8") as h:
+                h.write(
+                    "-----BEGIN " + "PRIVATE KEY-----\n"
+                    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ==\n"
+                    "-----END " + "PRIVATE KEY-----\n"
+                )
+            git("add", ".")
+            git("commit", "-m", "oops leaked")
+
+            # Commit 3: delete the leaked files, add a vulnerable Express route
+            os.remove(os.path.join(tmp, "leaked.py"))
+            os.remove(os.path.join(tmp, "old.key"))
+            with open(os.path.join(tmp, "api.js"), "w", encoding="utf-8") as h:
+                h.write("app.get('/go', (req, res) => { const { next } = req.query; res.redirect(next); });\n")
+            git("add", "-A")
+            git("commit", "-m", "remove leak and add route")
+
+            # PR diff vs HEAD~1 should scope strictly to api.js
+            changed, _ = changed_files_for_diff(tmp, "HEAD~1")
+            self.assertEqual(changed, {"api.js"})
+            diff_res = audit_repo(tmp, check_deps=False, diff_ref="HEAD~1")
+            self.assertTrue(any(f.file == "api.js" and f.rule == "open-redirect" for f in diff_res["taint"]["findings"]))
+
+            # History scan must resurrect BOTH deleted secrets with @<commit> tag
+            hist_res = audit_repo(tmp, check_deps=False, history_commits=10)
+            sec_rules = {(f.rule, f.file.split("@")[0]) for f in hist_res["secrets"]["findings"]}
+            self.assertIn(("aws-access-key", "leaked.py"), sec_rules)
+            self.assertIn(("private-key", "old.key"), sec_rules)
+            self.assertTrue(all("@" in f.file for f in hist_res["secrets"]["findings"]))
 
 
 if __name__ == "__main__":

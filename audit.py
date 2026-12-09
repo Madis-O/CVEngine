@@ -8,7 +8,9 @@ import shutil
 import subprocess
 
 from discover import DiscoverError
+from git_audit import changed_files_for_diff, scan_git_history
 from hunt import HuntError, _rmtree_force, hunt_python, resolve_target
+from js_taint import audit_js_taint
 from osv import OSVError, check_reachable, query_many
 from project import read_project
 from scoring import top_score
@@ -112,7 +114,11 @@ def _parse_python_files(repo_path):
     return parsed
 
 
-def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_unsafe=False):
+def _norm_rel(path):
+    return path.replace("\\", "/")
+
+
+def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_unsafe=False, diff_ref=None, history_commits=0):
     def notify(msg):
         if on_status:
             on_status(msg)
@@ -120,23 +126,66 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
     notify("CVEngine ][ resolving target ...")
     repo_path, is_temp = resolve_target(source)
     try:
+        extra_notes = []
+        only_files = None
+        if diff_ref:
+            only_files, diff_note = changed_files_for_diff(repo_path, diff_ref)
+            if diff_note:
+                extra_notes.append(diff_note)
+
         notify("CVEngine ][ scanning secrets, stealth, taint, static, and deps ...")
         py_ast_cache = _parse_python_files(repo_path)
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=8) as pool:
             meta_fut = pool.submit(_repo_meta, repo_path)
             secrets_fut = pool.submit(scan_secrets, repo_path)
             stealth_fut = pool.submit(scan_stealth, repo_path)
-            taint_fut = pool.submit(audit_python_taint, repo_path, py_ast_cache)
+            py_taint_fut = pool.submit(audit_python_taint, repo_path, py_ast_cache)
+            js_taint_fut = pool.submit(audit_js_taint, repo_path, only_files)
             static_fut = pool.submit(audit_python_static, repo_path, True, py_ast_cache)
             deps_fut = pool.submit(_audit_deps, repo_path) if check_deps else None
+            hist_fut = pool.submit(scan_git_history, repo_path, history_commits) if history_commits else None
 
             meta = meta_fut.result()
             secret_files, secrets = secrets_fut.result()
             stealth_files, stealth_findings = stealth_fut.result()
-            taint_files, taint_findings = taint_fut.result()
+            py_taint_files, py_taint_findings = py_taint_fut.result()
+            js_taint_files, js_taint_findings = js_taint_fut.result()
             static_files, raw_static = static_fut.result()
             deps = deps_fut.result() if deps_fut else {"scanned": 0, "findings": [], "note": "skipped"}
+
+            if hist_fut is not None:
+                _commits, hist_secrets, hist_stealth, hist_note = hist_fut.result()
+                if hist_note:
+                    extra_notes.append(hist_note)
+            else:
+                hist_secrets, hist_stealth = [], []
+
+        taint_files = py_taint_files + js_taint_files
+        taint_findings = py_taint_findings + js_taint_findings
+        taint_findings.sort(key=lambda f: (-f.score, f.file, f.line))
+
+        if only_files is not None:
+            secrets = [f for f in secrets if _norm_rel(f.file) in only_files]
+            stealth_findings = [f for f in stealth_findings if _norm_rel(f.file) in only_files]
+            taint_findings = [f for f in taint_findings if _norm_rel(f.file) in only_files]
+            raw_static = [f for f in raw_static if _norm_rel(f.file) in only_files]
+
+        if hist_secrets:
+            live_keys = {(f.rule, _norm_rel(f.file), f.match) for f in secrets}
+            for hs in hist_secrets:
+                base_file = _norm_rel(hs.file).split("@", 1)[0]
+                if (hs.rule, base_file, hs.match) not in live_keys:
+                    secrets.append(hs)
+            secrets.sort(key=lambda f: (-f.score, f.file, f.line))
+
+        if hist_stealth:
+            live_st = {(f.rule, _norm_rel(f.file), f.line) for f in stealth_findings}
+            for hs in hist_stealth:
+                base_file = _norm_rel(hs.file).split("@", 1)[0]
+                if (hs.rule, base_file, hs.line) not in live_st:
+                    stealth_findings.append(hs)
+            stealth_findings.sort(key=lambda f: (-f.score, f.file, f.line))
 
         taint_locs = {(f.file, f.line) for f in taint_findings}
         static_findings = [f for f in raw_static if (f.file, f.line) not in taint_locs]
@@ -146,18 +195,21 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
         hunt_findings = []
         hunt_skipped = []
         hunt_note = ""
-        try:
-            def _hunt_progress(done, total, target):
-                notify(f"CVEngine ][ hunting {done}/{total} ({target})")
+        if only_files is not None and not any(p.endswith(".py") for p in only_files):
+            hunt_note = "no changed Python files in diff"
+        else:
+            try:
+                def _hunt_progress(done, total, target):
+                    notify(f"CVEngine ][ hunting {done}/{total} ({target})")
 
-            hunt_tested, hunt_findings, hunt_skipped = hunt_python(
-                repo_path,
-                on_progress=_hunt_progress,
-                max_examples=max_examples,
-                allow_unsafe=allow_unsafe,
-            )
-        except HuntError as err:
-            hunt_note = err.reason
+                hunt_tested, hunt_findings, hunt_skipped = hunt_python(
+                    repo_path,
+                    on_progress=_hunt_progress,
+                    max_examples=max_examples,
+                    allow_unsafe=allow_unsafe,
+                )
+            except HuntError as err:
+                hunt_note = err.reason
 
         return {
             "target": source,
@@ -165,6 +217,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
             "commit": meta["commit"],
             "remote": meta["remote"],
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            "notes": extra_notes,
             "secrets": {"scanned": secret_files, "findings": secrets},
             "stealth": {"scanned": stealth_files, "findings": stealth_findings},
             "taint": {"scanned": taint_files, "findings": taint_findings},

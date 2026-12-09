@@ -33,7 +33,9 @@ VERSION = "0.2.0"
 
 HELP_EXAMPLES = """examples:
   cvng                                      interactive menu
-  cvng audit .                              full 5-stage audit on current repo
+  cvng audit .                              full 6-stage audit on current repo
+  cvng audit . --diff main                  fast PR audit (changed files vs main)
+  cvng audit . --history 50                 also scan last 50 git commits for deleted secrets
   cvng audit <url> --advisory draft.md      audit + GHSA/CVE disclosure draft
   cvng audit . --sarif out.sarif --fail-on high
   cvng hunt <path-or-url> --examples 100    sandboxed Python crash hunt
@@ -61,7 +63,7 @@ def run_hunt(target, max_examples=50, allow_unsafe=False):
     report.hunt_report(tested, findings, skipped)
 
 
-def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_path=None, sarif_path=None, fail_on=None, allow_unsafe=False):
+def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_path=None, sarif_path=None, fail_on=None, allow_unsafe=False, diff_ref=None, history_commits=0):
     try:
         result = audit_repo(
             target,
@@ -69,6 +71,8 @@ def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_
             check_deps=check_deps,
             on_status=report.status,
             allow_unsafe=allow_unsafe,
+            diff_ref=diff_ref,
+            history_commits=history_commits,
         )
     except HuntError as error:
         report.clear_status()
@@ -100,6 +104,8 @@ def run():
     parser.add_argument("--sarif", help="Write SARIF 2.1.0 output for GitHub Code Scanning / SIEM")
     parser.add_argument("--fail-on", choices=["low", "medium", "high", "critical"], default=None, help="Exit 2 if any finding meets threshold")
     parser.add_argument("--no-deps", action="store_true", help="Skip OSV dependency check during audit")
+    parser.add_argument("--diff", metavar="REF", default=None, help="Audit only files changed vs a git ref (e.g. main or HEAD~1)")
+    parser.add_argument("--history", nargs="?", const=50, type=int, default=0, metavar="N", help="Scan last N git commits for deleted secrets/backdoors (default: 50)")
     parser.add_argument("--theme", choices=["dark", "light", "mono"], default=None, help="Color theme: dark, light, or mono (respects NO_COLOR)")
     parser.add_argument("-V", "--version", action="version", version=f"CVEngine {VERSION}")
     args = parser.parse_args()
@@ -128,6 +134,8 @@ def run():
             sarif_path=args.sarif,
             fail_on=fail_on,
             allow_unsafe=allow_unsafe,
+            diff_ref=args.diff,
+            history_commits=args.history,
         )
         raise SystemExit
 
