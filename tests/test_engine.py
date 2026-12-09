@@ -359,9 +359,12 @@ class TestMenuUX(unittest.TestCase):
         with patch("menu.questionary.select", return_value=_FakePrompt("__exit__")):
             self.assertIsNone(menu.choose_scan())
 
-        answers = iter(["packages", "__back__", "audit"])
+        answers = iter(["packages", "__back__", "packages", menu.ESC, "audit"])
         with patch("menu.questionary.select", side_effect=lambda *a, **k: _FakePrompt(next(answers))):
             self.assertEqual(menu.choose_scan(), "audit")
+
+        with patch("menu.questionary.select", return_value=_FakePrompt(menu.ESC)):
+            self.assertIsNone(menu.choose_scan())
 
     def test_choose_audit_export_all_modes(self):
         with patch("menu.questionary.select", return_value=_FakePrompt("__none__")):

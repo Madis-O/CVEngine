@@ -1,14 +1,39 @@
 #Menu.py  Interactive terminal UX for CVEngine
-# Clean arrow-key menus with inline descriptions, subtle styling, back navigation, export picker, and persistent Settings.
+# Clean arrow-key menus with inline descriptions, Esc-to-back support, export picker, and persistent Settings.
 import os
 import platform
 import shutil
 import sys
 import questionary
+from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
 from questionary import Choice, Style
 
 from config import reset_config, save_config
 from display import UI_THEMES, accent, get_theme, muted, set_theme, warn
+
+ESC = "__esc__"
+
+
+def _esc_bindings():
+    kb = KeyBindings()
+
+    @kb.add("escape")
+    def _on_escape(event):
+        event.app.exit(result=ESC)
+
+    return kb
+
+
+_ESC_KB = _esc_bindings()
+
+
+def _ask(question):
+    if hasattr(question, "application"):
+        question.application.key_bindings = merge_key_bindings(
+            [question.application.key_bindings, _ESC_KB]
+        )
+        question.application.ttimeoutlen = 0.05
+    return question.ask()
 
 
 def _style():
@@ -28,7 +53,7 @@ def _style():
 
 
 PTR = "❯"
-HINT = "↑/↓ move · enter select · ctrl-c quit"
+HINT = "↑/↓ move · enter select · esc back · ctrl-c quit"
 
 
 def _item(label, desc, value):
@@ -52,7 +77,7 @@ def show_banner(version="0.2.0"):
 
 def choose_scan():
     while True:
-        kind = questionary.select(
+        kind = _ask(questionary.select(
             "Select action",
             choices=[
                 _item("Full Repo Audit", "Secrets, taint, static, ReDoS, hunt & deps", "audit"),
@@ -60,16 +85,16 @@ def choose_scan():
                 _item("Scan Installed", "Check pip, npm, apt, or rpm on this machine", "packages"),
                 _item("Hunt a Repo", "Sandboxed Hypothesis crash fuzzing (Python)", "hunt"),
                 _item("Lookup Package", "Check a single PyPI package & version", "package"),
-                _item("Settings", "Tune fuzz examples, sandbox, OSV & exports", "settings"),
+                _item("Settings", "Tune theme, examples, sandbox, OSV & exports", "settings"),
                 Choice(title=[("class:desc", "Exit")], value="__exit__"),
             ],
             qmark=PTR,
             pointer=PTR,
             instruction=HINT,
             style=_style(),
-        ).ask()
+        ))
 
-        if kind in (None, "__exit__"):
+        if kind in (None, ESC, "__exit__"):
             return None
         if kind != "packages":
             return kind
@@ -85,16 +110,16 @@ def choose_scan():
                 pkg_choices.append(_item("rpm", "Rocky / AlmaLinux system packages", "rpm"))
         pkg_choices.append(Choice(title=[("class:desc", "← Back")], value="__back__"))
 
-        picked = questionary.select(
+        picked = _ask(questionary.select(
             "Package ecosystem",
             choices=pkg_choices,
             qmark=PTR,
             pointer=PTR,
             instruction=HINT,
             style=_style(),
-        ).ask()
+        ))
 
-        if picked == "__back__":
+        if picked in (ESC, "__back__"):
             continue
         return picked
 
@@ -105,7 +130,7 @@ def choose_settings(cfg):
         sandbox_label = "auto (strict)" if cfg["sandbox"] == "auto" else "unsafe (scrubbed env + rlimits)"
         fail_label = cfg["fail_on"] or "none"
 
-        choice = questionary.select(
+        choice = _ask(questionary.select(
             "Settings (saved to ~/.cvengine.json)",
             choices=[
                 _item("Color theme", f"Current: {cfg['theme']} (dark / light / mono)", "theme"),
@@ -121,13 +146,13 @@ def choose_settings(cfg):
             pointer=PTR,
             instruction=HINT,
             style=_style(),
-        ).ask()
+        ))
 
-        if choice in (None, "__back__"):
+        if choice in (None, ESC, "__back__"):
             return cfg
 
         if choice == "theme":
-            picked = questionary.select(
+            picked = _ask(questionary.select(
                 "Color theme (NO_COLOR env overrides to mono)",
                 choices=[
                     _item("dark", "High-contrast palette for dark terminals", "dark"),
@@ -138,13 +163,13 @@ def choose_settings(cfg):
                 pointer=PTR,
                 instruction=HINT,
                 style=_style(),
-            ).ask()
-            if picked is not None:
+            ))
+            if picked not in (None, ESC):
                 cfg["theme"] = picked
                 set_theme(picked)
                 save_config(cfg)
         elif choice == "examples":
-            picked = questionary.select(
+            picked = _ask(questionary.select(
                 "Hypothesis examples per hunt target",
                 choices=[
                     _item("25", "Fast quick-check", 25),
@@ -156,15 +181,15 @@ def choose_settings(cfg):
                 pointer=PTR,
                 instruction=HINT,
                 style=_style(),
-            ).ask()
-            if picked is not None:
+            ))
+            if picked not in (None, ESC):
                 cfg["examples"] = picked
                 save_config(cfg)
         elif choice == "check_deps":
             cfg["check_deps"] = not cfg["check_deps"]
             save_config(cfg)
         elif choice == "sandbox":
-            picked = questionary.select(
+            picked = _ask(questionary.select(
                 "Hunt sandbox mode",
                 choices=[
                     _item("auto (strict)", "Require firejail/docker/podman; warn if missing", "auto"),
@@ -174,12 +199,12 @@ def choose_settings(cfg):
                 pointer=PTR,
                 instruction=HINT,
                 style=_style(),
-            ).ask()
-            if picked is not None:
+            ))
+            if picked not in (None, ESC):
                 cfg["sandbox"] = picked
                 save_config(cfg)
         elif choice == "default_export":
-            picked = questionary.select(
+            picked = _ask(questionary.select(
                 "Default audit report export",
                 choices=[
                     _item("ask", "Ask after picking repo", "ask"),
@@ -193,12 +218,12 @@ def choose_settings(cfg):
                 pointer=PTR,
                 instruction=HINT,
                 style=_style(),
-            ).ask()
-            if picked is not None:
+            ))
+            if picked not in (None, ESC):
                 cfg["default_export"] = picked
                 save_config(cfg)
         elif choice == "fail_on":
-            picked = questionary.select(
+            picked = _ask(questionary.select(
                 "Exit with code 2 when finding reaches",
                 choices=[
                     _item("none", "Never fail exit code on findings", "__none__"),
@@ -211,8 +236,8 @@ def choose_settings(cfg):
                 pointer=PTR,
                 instruction=HINT,
                 style=_style(),
-            ).ask()
-            if picked is not None:
+            ))
+            if picked not in (None, ESC):
                 cfg["fail_on"] = None if picked == "__none__" else picked
                 save_config(cfg)
         elif choice == "reset":
@@ -223,45 +248,49 @@ def choose_settings(cfg):
 def confirm_unsafe_hunt():
     print(f"\n{warn('WARNING:')} No firejail/docker/podman sandbox detected.")
     print(muted("Hunting imports target Python modules on your host (scrubbed env + rlimits only).") + "\n")
-    ans = questionary.confirm(
+    ans = _ask(questionary.confirm(
         "Run anyway against a trusted local repo?",
         default=False,
         qmark=PTR,
         style=_style(),
-    ).ask()
-    return bool(ans)
+    ))
+    return ans is True
 
 
 def choose_folder():
-    val = questionary.path(
-        "Project folder ('.' for cwd, empty to go back)",
+    val = _ask(questionary.path(
+        "Project folder ('.' for cwd, esc to go back)",
         default="",
         qmark=PTR,
         style=_style(),
-    ).ask()
-    return val.strip() if val and val.strip() else None
+    ))
+    if not val or val == ESC or not val.strip():
+        return None
+    return val.strip()
 
 
 def choose_repo():
-    val = questionary.text(
-        "Repo path or git URL ('.' for cwd, empty to go back)",
+    val = _ask(questionary.text(
+        "Repo path or git URL ('.' for cwd, esc to go back)",
         default="",
         qmark=PTR,
         style=_style(),
-    ).ask()
-    return val.strip() if val and val.strip() else None
+    ))
+    if not val or val == ESC or not val.strip():
+        return None
+    return val.strip()
 
 
 def choose_package():
-    name = questionary.text(
-        "PyPI package name (empty to go back)",
+    name = _ask(questionary.text(
+        "PyPI package name (esc to go back)",
         qmark=PTR,
         style=_style(),
-    ).ask()
-    if not name or not name.strip():
+    ))
+    if not name or name == ESC or not name.strip():
         return None, None
-    version = questionary.text("Version (e.g. 3.0.0)", qmark=PTR, style=THEME).ask()
-    if not version or not version.strip():
+    version = _ask(questionary.text("Version (e.g. 3.0.0)", qmark=PTR, style=_style()))
+    if not version or version == ESC or not version.strip():
         return None, None
     return name.strip(), version.strip()
 
@@ -280,7 +309,7 @@ def choose_audit_export(default_export="ask"):
     if default_export and default_export != "ask":
         return resolve_export_preset(default_export)
 
-    kind = questionary.select(
+    kind = _ask(questionary.select(
         "Export report",
         choices=[
             _item("Terminal only", "Print findings here, no file written", "__none__"),
@@ -293,9 +322,9 @@ def choose_audit_export(default_export="ask"):
         pointer=PTR,
         instruction=HINT,
         style=_style(),
-    ).ask()
+    ))
 
-    if not kind or kind == "__none__":
+    if not kind or kind in (ESC, "__none__"):
         return None, None, None
 
     defaults = {
@@ -304,13 +333,13 @@ def choose_audit_export(default_export="ask"):
         "advisory": "cvengine-advisory.md",
         "sarif": "cvengine.sarif",
     }
-    path = questionary.text(
+    path = _ask(questionary.text(
         "Output file",
         default=defaults[kind],
         qmark=PTR,
         style=_style(),
-    ).ask()
-    if not path or not path.strip():
+    ))
+    if not path or path == ESC or not path.strip():
         return None, None, None
     path = path.strip()
     if kind in ("md", "json"):
