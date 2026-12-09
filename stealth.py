@@ -21,13 +21,18 @@ SKIP_DIRS = {
 CODE_EXTS = {
     ".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".go", ".php",
     ".java", ".rs", ".rb", ".sh", ".bash", ".zsh", ".ps1", ".yml", ".yaml", ".json",
+    ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".sol", ".swift", ".kt", ".sql",
 }
 
 MAX_FILE_BYTES = 512 * 1024
 
-# Trojan Source Unicode BiDi overrides (CVE-2021-42574) & stealth zero-width chars
+# Trojan Source Unicode BiDi overrides (CVE-2021-42574), zero-width & mixed-script homoglyph spoofing
 BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f]")
 ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\u2060]")
+HOMOGLYPH_IDENT_RE = re.compile(
+    r"(?<!\w)(?:[A-Za-z_]+[\u0370-\u03ff\u0400-\u04ff][\w\u0370-\u03ff\u0400-\u04ff]*|"
+    r"[\u0370-\u03ff\u0400-\u04ff]+[A-Za-z_][\w\u0370-\u03ff\u0400-\u04ff]*)"
+)
 
 # Obfuscation & hidden payload patterns
 HEX_ESCAPE_CHAIN = re.compile(r"(?:\\x[0-9a-fA-F]{2}){8,}")
@@ -211,7 +216,7 @@ def scan_stealth(repo_path):
                         "Hidden Unicode BiDi override character detected (Trojan Source CVE-2021-42574)",
                         "Remove all invisible bidirectional control characters and inspect the true execution order",
                     ))
-                elif ZERO_WIDTH_RE.search(line) and ext in (".py", ".js", ".ts", ".go", ".php", ".java", ".rs", ".sh"):
+                elif ZERO_WIDTH_RE.search(line) and ext not in (".yml", ".yaml", ".json"):
                     findings.append(_make(
                         "trojan-source",
                         rel_path,
@@ -219,6 +224,16 @@ def scan_stealth(repo_path):
                         repr(line.strip()),
                         "Invisible zero-width Unicode character embedded in source code",
                         "Strip zero-width characters and verify identifiers/strings weren't spoofing another symbol",
+                    ))
+                elif HOMOGLYPH_IDENT_RE.search(line) and ext not in (".yml", ".yaml", ".json"):
+                    match = HOMOGLYPH_IDENT_RE.search(line)
+                    findings.append(_make(
+                        "trojan-source",
+                        rel_path,
+                        lineno,
+                        repr(match.group(0)),
+                        f"Mixed-script homoglyph identifier {match.group(0)!r} mixes Latin with Cyrillic/Greek characters",
+                        "Replace confusable non-ASCII characters with plain ASCII identifiers and audit for shadowed functions",
                     ))
 
                 if is_test:

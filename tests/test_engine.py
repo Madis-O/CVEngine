@@ -521,10 +521,13 @@ class TestStealthAndSupplyChain(unittest.TestCase):
                 h.write("access = 'user'\n# \u202eCheck if admin\n")
             with open(os.path.join(tmp, "zw.js"), "w", encoding="utf-8") as h:
                 h.write("const is\u200bAdmin = true;\n")
+            with open(os.path.join(tmp, "spoof.c"), "w", encoding="utf-8") as h:
+                h.write("void say\u041dello() {}\n")
             _, findings = scan_stealth(tmp)
             rules = {(f.file, f.rule) for f in findings}
             self.assertIn(("auth.py", "trojan-source"), rules)
             self.assertIn(("zw.js", "trojan-source"), rules)
+            self.assertIn(("spoof.c", "trojan-source"), rules)
 
     def test_supply_chain_hooks_and_gha_injection(self):
         with tempfile.TemporaryDirectory() as tmp:
