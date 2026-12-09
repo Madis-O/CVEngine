@@ -751,12 +751,23 @@ class TestModernSecurityAndPrecision(unittest.TestCase):
                     "  }\n"
                     "}\n"
                 )
+            with open(os.path.join(tmp, "ConfigReader.java"), "w", encoding="utf-8") as h:
+                h.write(
+                    "public class ConfigReader {\n"
+                    "  void read(File cfg) throws Exception {\n"
+                    "    BufferedReader r = new BufferedReader(new FileReader(cfg));\n"
+                    "    String line = r.readLine();\n"
+                    "    if (line.startsWith(\"#\")) return;\n"
+                    "  }\n"
+                    "}\n"
+                )
             with open(os.path.join(tmp, "client.ts"), "w", encoding="utf-8") as h:
                 h.write("this.http.get(this.apiUrl + '/items');\n")
             _, hits = audit_python_static(tmp, use_external=False)
             pairs = {(f.file, f.rule) for f in hits}
             self.assertIn(("Service.java", "ssrf-request"), pairs)
             self.assertIn(("Service.java", "path-traversal"), pairs)
+            self.assertNotIn(("ConfigReader.java", "path-traversal"), pairs)
             self.assertNotIn(("client.ts", "ssrf-request"), pairs)
 
 

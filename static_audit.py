@@ -124,7 +124,7 @@ JAVA_LINE_RULES = [
     ("ssrf-request", re.compile(r"(?:\b(?:rest|restTemplate|httpClient)\.(?:exchange|getForObject|getForEntity|postForObject|postForEntity)\s*\(\s*(?!\"http)|new\s+URL\s*\(\s*(?!\")[^)]+\)\.open(?:Connection|Stream))"),
      "Java outbound HTTP request takes a dynamic URL (verify SSRF host/IP allowlisting)",
      "Validate URL scheme/host against an allowlist and block resolved loopback, private, and cloud metadata IPs"),
-    ("path-traversal", re.compile(r"new\s+(?:FileReader|FileInputStream)\s*\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*\)"),
+    ("path-traversal", re.compile(r"new\s+(?:FileReader|FileInputStream)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)"),
      "Java file read relies on raw startsWith() prefix check without canonicalization (bypassable via '../')",
      "Resolve with Path.toRealPath() or File.getCanonicalPath() before checking containment inside the allowed base dir"),
 ]
@@ -132,7 +132,6 @@ JAVA_LINE_RULES = [
 JAVA_XXE_GUARD = re.compile(r"disallow-doctype-decl|ACCESS_EXTERNAL_DTD|IS_SUPPORTING_EXTERNAL_ENTITIES|SUPPORT_DTD")
 JAVA_ZIP_ENTRY = re.compile(r"\b(?:ZipEntry|JarEntry|TarArchiveEntry|ZipInputStream)\b")
 JAVA_ZIP_GUARD = re.compile(r"getCanonicalPath|getCanonicalFile|\.normalize\s*\(\s*\)|toRealPath")
-JAVA_WEAK_PREFIX_GUARD = re.compile(r"\.startsWith\s*\(")
 GO_ARCHIVE_IMPORT = re.compile(r'"archive/(?:zip|tar)"')
 GO_ZIP_SINK = re.compile(r"filepath\.Join\s*\([^)]*\.(?:Name)\b")
 GO_ZIP_GUARD = re.compile(r"strings\.HasPrefix|filepath\.Rel")
@@ -569,7 +568,6 @@ def _audit_java_file(rel_path, lines):
     has_xxe_guard = bool(JAVA_XXE_GUARD.search(full_text))
     is_zip_file = bool(JAVA_ZIP_ENTRY.search(full_text))
     has_zip_guard = bool(JAVA_ZIP_GUARD.search(full_text))
-    has_weak_prefix = bool(JAVA_WEAK_PREFIX_GUARD.search(full_text)) and not has_zip_guard
     for lineno, line in enumerate(lines, 1):
         stripped = line.strip()
         if any(stripped.startswith(p) for p in ("//", "/*", "*")):
@@ -579,9 +577,14 @@ def _audit_java_file(rel_path, lines):
                 continue
             if rule == "archive-extractall" and (not is_zip_file or has_zip_guard):
                 continue
-            if rule == "path-traversal" and not has_weak_prefix:
+            if rule == "path-traversal" and has_zip_guard:
                 continue
-            if regex.search(line):
+            match = regex.search(line)
+            if match:
+                if rule == "path-traversal":
+                    var = match.group(1)
+                    if not re.search(rf"\b{re.escape(var)}\.startsWith\s*\(", full_text):
+                        continue
                 if rule == "sql-injection" and _is_java_literal_concat(lines, lineno, line):
                     continue
                 findings.append(_make_finding(rule, rel_path, lineno, stripped, cause, fix))
