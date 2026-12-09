@@ -54,7 +54,7 @@ def choose_scan():
                 _item("Hunt a Repo", "Sandboxed Hypothesis crash fuzzing (Python)", "hunt"),
                 _item("Lookup Package", "Check a single PyPI package & version", "package"),
                 _item("Settings", "Tune fuzz examples, sandbox, OSV & exports", "settings"),
-                Choice(title=[("class:desc", "Exit")], value=None),
+                Choice(title=[("class:desc", "Exit")], value="__exit__"),
             ],
             qmark=PTR,
             pointer=PTR,
@@ -62,6 +62,8 @@ def choose_scan():
             style=THEME,
         ).ask()
 
+        if kind in (None, "__exit__"):
+            return None
         if kind != "packages":
             return kind
 
@@ -174,7 +176,7 @@ def choose_settings(cfg):
             picked = questionary.select(
                 "Exit with code 2 when finding reaches",
                 choices=[
-                    _item("none", "Never fail exit code on findings", None),
+                    _item("none", "Never fail exit code on findings", "__none__"),
                     _item("critical", "CVSS >= 9.0", "critical"),
                     _item("high", "CVSS >= 7.0", "high"),
                     _item("medium", "CVSS >= 4.0", "medium"),
@@ -185,8 +187,8 @@ def choose_settings(cfg):
                 instruction=HINT,
                 style=THEME,
             ).ask()
-            if picked is not None or choice == "fail_on":
-                cfg["fail_on"] = picked
+            if picked is not None:
+                cfg["fail_on"] = None if picked == "__none__" else picked
                 save_config(cfg)
         elif choice == "reset":
             cfg = reset_config()
@@ -255,7 +257,7 @@ def choose_audit_export(default_export="ask"):
     kind = questionary.select(
         "Export report",
         choices=[
-            _item("Terminal only", "Print findings here, no file written", None),
+            _item("Terminal only", "Print findings here, no file written", "__none__"),
             _item("Markdown report", "Ticket-ready summary (.md)", "md"),
             _item("GHSA / CVE draft", "Disclosure template with CWE & CVSS 3.1 (.md)", "advisory"),
             _item("SARIF 2.1.0", "GitHub Code Scanning / SIEM format (.sarif)", "sarif"),
@@ -267,7 +269,7 @@ def choose_audit_export(default_export="ask"):
         style=THEME,
     ).ask()
 
-    if not kind:
+    if not kind or kind == "__none__":
         return None, None, None
 
     defaults = {
