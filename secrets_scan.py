@@ -86,6 +86,11 @@ PATTERNS = [
 
 PLACEHOLDERS = ("example", "changeme", "your_", "your-", "dummy", "placeholder", "xxxx", "test_", "fake", "sample")
 
+PREFILTER = re.compile(
+    r"(?i)PRIVATE KEY|AKIA|ASIA|gh[pousr]_|xox[baprs]-|sk_live_|AIza|eyJ|"
+    r"password|passwd|pwd|api_key|apikey|secret_key|access_token|auth_token|private_key"
+)
+
 
 def _mask(value):
     text = value.strip()
@@ -122,6 +127,8 @@ def scan_secrets(repo_path):
             scanned += 1
             rel_path = os.path.relpath(full_path, repo_path)
             for line_no, line in enumerate(lines, 1):
+                if len(line) < 10 or not PREFILTER.search(line):
+                    continue
                 for rule, regex, score, cause, fix in PATTERNS:
                     match = regex.search(line)
                     if not match:

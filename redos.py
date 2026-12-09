@@ -1,5 +1,6 @@
 #Redos.py  Empirical ReDoS timing-growth verifier (CWE-1333)
 # Runs a candidate regex in an isolated subprocess against short growing inputs to separate real exponential backtracking from harmless regexes.
+from functools import lru_cache
 import json
 import os
 import re
@@ -8,11 +9,14 @@ import subprocess
 import sys
 import time
 
+_CLASS_RE = re.compile(r"\[([^\]]+)\]")
+_PREFIX_RE = re.compile(r"\(([a-zA-Z0-9])[+*]")
+
 
 def _pump_candidates(pattern):
     pumps = []
     # Extract literal characters inside character classes or tokens
-    classes = re.findall(r"\[([^\]]+)\]", pattern)
+    classes = _CLASS_RE.findall(pattern)
     for cls in classes:
         if "a-z" in cls or "A-Z" in cls or "\\w" in cls:
             pumps.append("a")
@@ -32,7 +36,7 @@ def _pump_candidates(pattern):
     if "\\s" in pattern or " " in pattern:
         pumps.append(" ")
     # Also grab literal prefix characters that might appear right before the loop (e.g. "a" in (a+)+)
-    for ch in re.findall(r"\(([a-zA-Z0-9])[+*]", pattern):
+    for ch in _PREFIX_RE.findall(pattern):
         pumps.insert(0, ch)
 
     # Deduplicate while preserving order
@@ -106,6 +110,7 @@ def _probe_worker(pattern):
     print(json.dumps({"verified": False}))
 
 
+@lru_cache(maxsize=256)
 def verify_redos(pattern, timeout_sec=3):
     cmd = [sys.executable, os.path.abspath(__file__), "--check", pattern]
     try:
