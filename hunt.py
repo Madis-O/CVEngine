@@ -516,7 +516,31 @@ def _innermost_repo_frame(tb, repo_path):
     return "", 0
 
 
+def _apply_rlimits(cpu_sec=10, mem_bytes=512 * 1024 * 1024, fsize_bytes=1 * 1024 * 1024):
+    try:
+        import resource
+    except ImportError:
+        return
+
+    def _cap(name, limit):
+        res = getattr(resource, name, None)
+        if res is None:
+            return
+        try:
+            _, hard = resource.getrlimit(res)
+            val = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
+            resource.setrlimit(res, (val, val))
+        except (ValueError, OSError):
+            pass
+
+    _cap("RLIMIT_CPU", cpu_sec)
+    _cap("RLIMIT_FSIZE", fsize_bytes)
+    # RLIMIT_AS breaks macOS dyld virtual reservations; use RLIMIT_DATA on non-Linux POSIX
+    _cap("RLIMIT_AS" if sys.platform.startswith("linux") else "RLIMIT_DATA", mem_bytes)
+
+
 def _worker_main(repo_path, mod_name, func_name, max_examples):
+    _apply_rlimits()
     from hypothesis import HealthCheck, Phase, given, settings
     from hypothesis import strategies as st
 
