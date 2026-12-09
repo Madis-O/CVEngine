@@ -1,18 +1,18 @@
-#Display.py   Output formatting & color theme for CVEngine
-# Shared Crimson Steel theme + CVSS gradient (slate grey -> ember -> blood red).
+#Display.py   Output formatting & high-contrast SOC color theme for CVEngine
+# Calm cyan UI chrome + high-contrast CVSS severity gradient (readable on dark & light screens).
 
-THEME_ACCENT = "#dc3232"
-THEME_ANSWER = "#d4d4d8"
-THEME_MUTED = "#7a808c"
-THEME_WARN = "#f0aa2d"
+THEME_ACCENT = "#38bdf8"
+THEME_ANSWER = "#cbd5e1"
+THEME_MUTED = "#7c8594"
+THEME_WARN = "#f5b841"
 
 ANCHORS = [
-    (1, (140, 140, 140)),
-    (2, (190, 200, 90)),
-    (4, (240, 210, 40)),
-    (6, (240, 130, 30)),
-    (8, (150, 0, 0)),
-    (10, (220, 0, 0)),
+    (1, (156, 163, 175)),   # slate (None/Info)
+    (2, (195, 212, 118)),   # soft sage-yellow (Low)
+    (4, (245, 214, 92)),    # crisp gold (Medium low)
+    (6, (250, 166, 72)),    # warm amber (Medium high)
+    (8, (255, 110, 88)),    # high-contrast coral-red (High)
+    (10, (255, 78, 98)),    # vivid crimson-rose (Critical)
 ]
 
 MESSAGES = [
@@ -25,16 +25,15 @@ MESSAGES = [
 
 
 def accent(text):
-    return f"\033[1;38;2;220;50;50m{text}\033[0m"
+    return f"\033[1;38;2;56;189;248m{text}\033[0m"
 
 
 def muted(text):
-    return f"\033[38;2;122;128;140m{text}\033[0m"
+    return f"\033[38;2;124;133;148m{text}\033[0m"
 
 
 def warn(text):
-    return f"\033[1;38;2;240;170;45m{text}\033[0m"
-
+    return f"\033[1;38;2;245;184;65m{text}\033[0m"
 
 
 def blend(score):
@@ -49,7 +48,8 @@ def blend(score):
 
 def paint(text, score):
     r, g, b = blend(score)
-    return f"\033[38;2;{r};{g};{b}m{text}\033[0m"
+    weight = "1;" if score >= 7.0 else ""
+    return f"\033[{weight}38;2;{r};{g};{b}m{text}\033[0m"
 
 
 def message_for(score):
