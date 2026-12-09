@@ -5,7 +5,7 @@ import os
 import re
 from collections import namedtuple
 import xml.etree.ElementTree as ET
-from discover import DiscoverError
+from cvengine.discover import DiscoverError
 
 Unpinned = namedtuple("Unpinned", ["name", "version", "reason"])
 

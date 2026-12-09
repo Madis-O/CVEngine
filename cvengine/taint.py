@@ -4,7 +4,7 @@ import ast
 from collections import defaultdict, namedtuple
 import os
 
-from explain import rule_metadata
+from cvengine.explain import rule_metadata
 
 TaintFinding = namedtuple(
     "TaintFinding",

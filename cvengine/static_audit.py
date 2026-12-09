@@ -9,8 +9,8 @@ import re
 import shutil
 import subprocess
 
-from explain import cvss_score, rule_metadata
-from redos import verify_redos
+from cvengine.explain import cvss_score, rule_metadata
+from cvengine.redos import verify_redos
 
 StaticFinding = namedtuple(
     "StaticFinding",

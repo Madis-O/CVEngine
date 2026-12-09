@@ -5,20 +5,20 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from audit import audit_repo, exceeds_threshold
-from config import DEFAULTS, load_config, reset_config, save_config
-import display
-from export import _to_advisory_markdown, _to_markdown, build_sarif, export_sarif
-from git_audit import changed_files_for_diff
-from hunt import HuntError, _build_worker_cmd, _normalize_git_url, _scrubbed_env, hunt_python, is_git_url
-from js_taint import analyze_js_taint_source
-import menu
-from project import read_project
-from redos import verify_redos
-from secrets_scan import scan_secrets
-from static_audit import audit_python_static
-from stealth import scan_stealth
-from taint import analyze_python_taint_source, audit_python_taint
+from cvengine.audit import audit_repo, exceeds_threshold
+from cvengine.config import DEFAULTS, load_config, reset_config, save_config
+from cvengine import display
+from cvengine.export import _to_advisory_markdown, _to_markdown, build_sarif, export_sarif
+from cvengine.git_audit import changed_files_for_diff
+from cvengine.hunt import HuntError, _build_worker_cmd, _normalize_git_url, _scrubbed_env, hunt_python, is_git_url
+from cvengine.js_taint import analyze_js_taint_source
+from cvengine import menu
+from cvengine.project import read_project
+from cvengine.redos import verify_redos
+from cvengine.secrets_scan import scan_secrets
+from cvengine.static_audit import audit_python_static
+from cvengine.stealth import scan_stealth
+from cvengine.taint import analyze_python_taint_source, audit_python_taint
 
 
 class TestTaintEngine(unittest.TestCase):
@@ -406,18 +406,18 @@ class _FakePrompt:
 
 class TestMenuUX(unittest.TestCase):
     def test_choose_scan_exit_and_back_navigation(self):
-        with patch("menu.questionary.select", return_value=_FakePrompt("__exit__")):
+        with patch("cvengine.menu.questionary.select", return_value=_FakePrompt("__exit__")):
             self.assertIsNone(menu.choose_scan())
 
         answers = iter(["packages", "__back__", "packages", menu.ESC, "audit"])
-        with patch("menu.questionary.select", side_effect=lambda *a, **k: _FakePrompt(next(answers))):
+        with patch("cvengine.menu.questionary.select", side_effect=lambda *a, **k: _FakePrompt(next(answers))):
             self.assertEqual(menu.choose_scan(), "audit")
 
-        with patch("menu.questionary.select", return_value=_FakePrompt(menu.ESC)):
+        with patch("cvengine.menu.questionary.select", return_value=_FakePrompt(menu.ESC)):
             self.assertIsNone(menu.choose_scan())
 
     def test_choose_audit_export_all_modes(self):
-        with patch("menu.questionary.select", return_value=_FakePrompt("__none__")):
+        with patch("cvengine.menu.questionary.select", return_value=_FakePrompt("__none__")):
             self.assertEqual(menu.choose_audit_export("ask"), (None, None, None))
 
         for kind, expected_idx, default_name in (
@@ -426,8 +426,8 @@ class TestMenuUX(unittest.TestCase):
             ("advisory", 1, "cvengine-advisory.md"),
             ("sarif", 2, "cvengine.sarif"),
         ):
-            with patch("menu.questionary.select", return_value=_FakePrompt(kind)), \
-                 patch("menu.questionary.text", return_value=_FakePrompt(default_name)):
+            with patch("cvengine.menu.questionary.select", return_value=_FakePrompt(kind)), \
+                 patch("cvengine.menu.questionary.text", return_value=_FakePrompt(default_name)):
                 out = menu.choose_audit_export("ask")
                 self.assertEqual(out[expected_idx], default_name)
 
@@ -435,10 +435,10 @@ class TestMenuUX(unittest.TestCase):
         self.assertEqual(menu.choose_audit_export("sarif"), (None, None, "cvengine.sarif"))
 
     def test_empty_text_prompts_return_none(self):
-        with patch("menu.questionary.text", return_value=_FakePrompt("   ")):
+        with patch("cvengine.menu.questionary.text", return_value=_FakePrompt("   ")):
             self.assertIsNone(menu.choose_repo())
             self.assertEqual(menu.choose_package(), (None, None))
-        with patch("menu.questionary.path", return_value=_FakePrompt("")):
+        with patch("cvengine.menu.questionary.path", return_value=_FakePrompt("")):
             self.assertIsNone(menu.choose_folder())
 
     def test_settings_menu_toggles_and_fail_on_none(self):
@@ -455,7 +455,7 @@ class TestMenuUX(unittest.TestCase):
                     "fail_on", "__none__",
                     "__back__",
                 ])
-                with patch("menu.questionary.select", side_effect=lambda *a, **k: _FakePrompt(next(answers))):
+                with patch("cvengine.menu.questionary.select", side_effect=lambda *a, **k: _FakePrompt(next(answers))):
                     updated = menu.choose_settings(cfg)
                 self.assertFalse(updated["check_deps"])
                 self.assertEqual(updated["examples"], 100)

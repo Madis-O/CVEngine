@@ -16,7 +16,7 @@ import tempfile
 import traceback
 import typing
 
-from explain import explain_crash
+from cvengine.explain import explain_crash
 
 Finding = namedtuple(
     "Finding",
@@ -272,7 +272,7 @@ def _scrubbed_env(work_dir):
         "TMP": work_dir,
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONPATH": os.path.dirname(os.path.abspath(__file__)),
+        "PYTHONPATH": os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     }
     if os.name == "nt":
         env["USERPROFILE"] = work_dir
@@ -343,14 +343,14 @@ def _build_worker_cmd(sandbox, repo_path, work_dir, mod_name, func_name, max_exa
             "-e",
             "PYTHONDONTWRITEBYTECODE=1",
             "-e",
-            "PYTHONPATH=/cvengine",
+            "PYTHONPATH=/opt/cvengine",
             "-v",
             f"{repo_abs}:/repo:ro",
             "-v",
-            f"{cvengine_dir}:/cvengine:ro",
+            f"{cvengine_dir}:/opt/cvengine/cvengine:ro",
             image,
             "python3",
-            "/cvengine/hunt.py",
+            "/opt/cvengine/cvengine/hunt.py",
             "--worker",
             "/repo",
             mod_name,

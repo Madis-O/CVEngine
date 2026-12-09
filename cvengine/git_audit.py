@@ -5,9 +5,9 @@ import re
 import shutil
 import subprocess
 
-from explain import rule_metadata
-import secrets_scan
-import stealth
+from cvengine.explain import rule_metadata
+from cvengine import secrets_scan
+from cvengine import stealth
 
 COMMIT_MARKER = re.compile(r"^===COMMIT:([0-9a-fA-F]+)===.*$")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")

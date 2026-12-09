@@ -1,8 +1,8 @@
 #Report.py  Reporting for the CLI
 # Everything that gets printed is here
 import sys
-from display import fix_marker, message_for, paint, severity_tag
-from scoring import vuln_score
+from cvengine.display import fix_marker, message_for, paint, severity_tag
+from cvengine.scoring import vuln_score
 
 
 def status(text):

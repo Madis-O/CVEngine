@@ -5,7 +5,7 @@ import math
 import os
 import re
 
-from explain import rule_metadata
+from cvengine.explain import rule_metadata
 
 SecretFinding = namedtuple(
     "SecretFinding",

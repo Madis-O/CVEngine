@@ -7,14 +7,14 @@ import warnings
 
 warnings.filterwarnings("ignore", message=".*urllib3 v2 only supports OpenSSL.*")
 
-import report
-from audit import audit_repo, exceeds_threshold
-from config import load_config
-from discover import DISCOVERERS, DiscoverError
-from display import set_theme
-from export import export_advisory, export_report, export_sarif
-from hunt import HuntError, detect_sandbox, hunt_repo
-from menu import (
+from cvengine import __version__ as VERSION, report
+from cvengine.audit import audit_repo, exceeds_threshold
+from cvengine.config import load_config
+from cvengine.discover import DISCOVERERS, DiscoverError
+from cvengine.display import set_theme
+from cvengine.export import export_advisory, export_report, export_sarif
+from cvengine.hunt import HuntError, detect_sandbox, hunt_repo
+from cvengine.menu import (
     choose_audit_export,
     choose_folder,
     choose_package,
@@ -24,12 +24,10 @@ from menu import (
     confirm_unsafe_hunt,
     show_banner,
 )
-from osv import OSVError, check_reachable, query_many, query_package
-from project import read_project
-from scoring import top_score
-from versions import fix_version
-
-VERSION = "0.2.0"
+from cvengine.osv import OSVError, check_reachable, query_many, query_package
+from cvengine.project import read_project
+from cvengine.scoring import top_score
+from cvengine.versions import fix_version
 
 HELP_EXAMPLES = """examples:
   cvng                                      interactive menu

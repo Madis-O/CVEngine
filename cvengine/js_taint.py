@@ -3,8 +3,8 @@
 import os
 import re
 
-from explain import rule_metadata
-from taint import TaintFinding
+from cvengine.explain import rule_metadata
+from cvengine.taint import TaintFinding
 
 SKIP_DIRS = {
     ".git", ".venv", "venv", "env", "__pycache__", "node_modules",

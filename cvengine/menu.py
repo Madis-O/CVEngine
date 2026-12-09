@@ -8,8 +8,8 @@ import questionary
 from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
 from questionary import Choice, Style
 
-from config import reset_config, save_config
-from display import UI_THEMES, accent, get_theme, muted, set_theme, warn
+from cvengine.config import reset_config, save_config
+from cvengine.display import UI_THEMES, accent, get_theme, muted, set_theme, warn
 
 ESC = "__esc__"
 

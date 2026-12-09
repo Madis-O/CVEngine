@@ -3,7 +3,7 @@
 import json
 import os
 
-from display import severity_tag
+from cvengine.display import severity_tag
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 

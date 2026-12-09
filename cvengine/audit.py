@@ -7,18 +7,18 @@ import os
 import shutil
 import subprocess
 
-from discover import DiscoverError
-from git_audit import changed_files_for_diff, scan_git_history
-from hunt import HuntError, _rmtree_force, hunt_python, resolve_target
-from js_taint import audit_js_taint
-from osv import OSVError, check_reachable, query_many
-from project import read_project
-from scoring import top_score
-from secrets_scan import scan_secrets
-from static_audit import SKIP_DIRS as STATIC_SKIP_DIRS, audit_python_static
-from stealth import scan_stealth
-from taint import audit_python_taint
-from versions import fix_version
+from cvengine.discover import DiscoverError
+from cvengine.git_audit import changed_files_for_diff, scan_git_history
+from cvengine.hunt import HuntError, _rmtree_force, hunt_python, resolve_target
+from cvengine.js_taint import audit_js_taint
+from cvengine.osv import OSVError, check_reachable, query_many
+from cvengine.project import read_project
+from cvengine.scoring import top_score
+from cvengine.secrets_scan import scan_secrets
+from cvengine.static_audit import SKIP_DIRS as STATIC_SKIP_DIRS, audit_python_static
+from cvengine.stealth import scan_stealth
+from cvengine.taint import audit_python_taint
+from cvengine.versions import fix_version
 
 FAIL_THRESHOLDS = {"low": 0.1, "medium": 4.0, "high": 7.0, "critical": 9.0}
 
