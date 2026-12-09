@@ -257,6 +257,10 @@ def run():
 def main():
     try:
         run()
+    except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        raise SystemExit(0)
     except KeyboardInterrupt:
         report.clear_status()
         report.interrupted()

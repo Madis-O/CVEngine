@@ -27,8 +27,10 @@ CODE_EXTS = {
 MAX_FILE_BYTES = 512 * 1024
 
 # Trojan Source Unicode BiDi overrides (CVE-2021-42574), zero-width & mixed-script homoglyph spoofing
+BIDI_OVERRIDE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
 BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f]")
 ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\u2060]")
+EMOJI_ZWJ_RE = re.compile(r"[\U00010000-\U0010ffff\u2600-\u27bf]\u200d|\u200d[\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]")
 HOMOGLYPH_IDENT_RE = re.compile(
     r"(?<!\w)(?:[A-Za-z_]+[\u0370-\u03ff\u0400-\u04ff][\w\u0370-\u03ff\u0400-\u04ff]*|"
     r"[\u0370-\u03ff\u0400-\u04ff]+[A-Za-z_][\w\u0370-\u03ff\u0400-\u04ff]*)"
@@ -42,11 +44,21 @@ PS_ENCODED = re.compile(r"\b(?:powershell|pwsh)(?:\.exe)?\s+[^\n]*(?:-e(?:nc(?:o
 EXFIL_WEBHOOK = re.compile(r"https://(?:discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+|hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+|api\.telegram\.org/bot[0-9]+:[A-Za-z0-9_-]+/)")
 PY_SUSPICIOUS_IMPORT = re.compile(r"""__import__\(\s*['"](?:os|subprocess|socket|urllib|urllib\.request|http\.client|pty|ctypes)['"]\s*\)""")
 
-# Malicious npm lifecycle hooks
+# Malicious npm lifecycle hooks (inline commands + referenced local scripts)
 NPM_HOOKS = ("preinstall", "install", "postinstall", "prepare", "preuninstall")
 NPM_RISKY_CMD = re.compile(r"(?:\bcurl\b|\bwget\b|\bbase64\b|\bpowershell\b|\bpwsh\b|\bnc\b|\bncat\b|node\s+-e\b|python[3]?\s+-c\b|/dev/tcp/)", re.IGNORECASE)
+NPM_SCRIPT_REF = re.compile(r"\b(?:node|python3?|sh|bash)\s+([./A-Za-z0-9_-]+\.(?:js|mjs|cjs|py|sh))\b")
+HOOK_SCRIPT_RISKY = re.compile(
+    r"(?:https?\s*\.\s*(?:get|request)|fetch\s*\(|axios\.|net\.connect|child_process|os\.system|subprocess\.|"
+    r"urllib\.request|requests\.(?:get|post)|process\.env\.GITHUB_|fs\.writeFile(?:Sync)?)"
+)
 
-# GitHub Actions untrusted expression injection & Pwn Request patterns
+# GuardDog-style two-punch behavioral exfiltration correlation
+EXFIL_SOURCE_RE = re.compile(r"(?:os\.environ|process\.env\.GITHUB_|process\.env\.AWS_|/\.ssh/|/\.aws/credentials|/etc/passwd)")
+EXFIL_ENCODE_RE = re.compile(r"(?:base64\.b64encode|Buffer\.from\([^)]*\)\.toString\(\s*['\"](?:base64|hex)['\"]|btoa\s*\()")
+EXFIL_NETWORK_RE = re.compile(r"(?:requests\.post|urllib\.request\.urlopen|https?\.request|fetch\s*\(|socket\.create_connection|\.connect\s*\()")
+
+# GitHub Actions untrusted expression injection, Pwn Requests, unpinned actions & excessive perms
 GHA_UNTRUSTED_EXPR = re.compile(
     r"\$\{\{\s*github\.event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label))|"
     r"comment\.body|review\.body|review_comment\.body|discussion\.(?:title|body)|"
@@ -60,6 +72,10 @@ GHA_UNTRUSTED_CHECKOUT = re.compile(
 GHA_ENV_INJECT = re.compile(
     r"\$\{\{\s*(?:github\.event\.|github\.head_ref|inputs\.)[^}]+\}\}[^\n]*>>\s*\"?\$\{?GITHUB_(?:ENV|PATH)\}?"
 )
+GHA_USES_RE = re.compile(r"^(?:-\s+)?uses\s*:\s*['\"]?([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)@([^\s'\"#]+)")
+GHA_FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
+GHA_TRUSTED_OWNERS = {"actions", "github", "dependabot"}
+GHA_WRITE_ALL = re.compile(r"^permissions\s*:\s*write-all\b")
 
 SETUP_DANGEROUS_CALLS = {
     "os.system", "os.popen", "subprocess.run", "subprocess.Popen", "subprocess.call",
@@ -112,7 +128,7 @@ def _scan_setup_py(full_path, rel_path, text, lines):
     return findings
 
 
-def _scan_package_json_hooks(rel_path, text):
+def _scan_package_json_hooks(full_path, rel_path, text):
     findings = []
     try:
         data = json.loads(text)
@@ -121,9 +137,12 @@ def _scan_package_json_hooks(rel_path, text):
     scripts = data.get("scripts")
     if not isinstance(scripts, dict):
         return findings
+    pkg_dir = os.path.dirname(full_path)
     for hook in NPM_HOOKS:
         cmd = scripts.get(hook)
-        if isinstance(cmd, str) and NPM_RISKY_CMD.search(cmd):
+        if not isinstance(cmd, str):
+            continue
+        if NPM_RISKY_CMD.search(cmd):
             findings.append(_make(
                 "supply-chain-hook",
                 rel_path,
@@ -132,6 +151,28 @@ def _scan_package_json_hooks(rel_path, text):
                 f"Suspicious npm lifecycle hook '{hook}' executes shell/network/inline code on install",
                 "Inspect the install script for supply-chain backdoors and run npm install --ignore-scripts if untrusted",
             ))
+            continue
+        # GuardDog-style follow-through: inspect local script invoked by install hook
+        ref_m = NPM_SCRIPT_REF.search(cmd)
+        if ref_m:
+            script_rel = ref_m.group(1)
+            script_path = os.path.normpath(os.path.join(pkg_dir, script_rel))
+            if script_path.startswith(pkg_dir) and os.path.isfile(script_path):
+                try:
+                    with open(script_path, encoding="utf-8", errors="ignore") as sh:
+                        script_body = sh.read(65536)
+                except OSError:
+                    script_body = ""
+                hit = HOOK_SCRIPT_RISKY.search(script_body)
+                if hit:
+                    findings.append(_make(
+                        "supply-chain-hook",
+                        rel_path,
+                        1,
+                        f'"{hook}": "{cmd}" -> {hit.group(0)}',
+                        f"npm lifecycle hook '{hook}' runs {script_rel} which performs network/shell/workspace-tampering ({hit.group(0)})",
+                        "Audit the referenced install script for credential exfiltration or build backdoors before installing",
+                    ))
     return findings
 
 
@@ -148,6 +189,30 @@ def _scan_github_workflow(rel_path, lines):
         indent = len(raw) - len(raw.lstrip(" "))
         if in_run_block and indent <= run_indent:
             in_run_block = False
+
+        if GHA_WRITE_ALL.match(stripped):
+            findings.append(_make(
+                "gha-excessive-perms",
+                rel_path,
+                lineno,
+                stripped,
+                "GitHub Actions workflow grants broad permissions: write-all to GITHUB_TOKEN",
+                "Follow least privilege: set permissions: {} at workflow level and grant only needed scopes per job",
+            ))
+
+        uses_m = GHA_USES_RE.match(stripped)
+        if uses_m:
+            action_ref, tag = uses_m.group(1), uses_m.group(2)
+            owner = action_ref.split("/", 1)[0].lower()
+            if owner not in GHA_TRUSTED_OWNERS and not GHA_FULL_SHA.match(tag):
+                findings.append(_make(
+                    "gha-unpinned-action",
+                    rel_path,
+                    lineno,
+                    stripped,
+                    f"Third-party GitHub Action '{action_ref}@{tag}' is pinned to a mutable tag/branch instead of a 40-char commit SHA",
+                    "Pin third-party actions to a full immutable 40-char commit SHA (e.g. uses: owner/repo@<sha> # v1.2.3)",
+                ))
 
         if has_pr_target and GHA_UNTRUSTED_CHECKOUT.search(stripped):
             findings.append(_make(
@@ -237,14 +302,31 @@ def scan_stealth(repo_path):
             if filename == "setup.py":
                 findings.extend(_scan_setup_py(full_path, rel_path, text, lines))
             elif filename == "package.json":
-                findings.extend(_scan_package_json_hooks(rel_path, text))
+                findings.extend(_scan_package_json_hooks(full_path, rel_path, text))
             elif norm_rel.startswith(".github/workflows/") and ext in (".yml", ".yaml"):
                 findings.extend(_scan_github_workflow(rel_path, lines))
 
             # Skip self-tests when checking pattern signatures
             is_test = filename.startswith("test_") or filename.endswith("_test.py") or "/tests/" in f"/{norm_rel}"
+
+            # GuardDog-style behavioral correlation: sensitive env/cred access + encoding + outbound network in same file
+            if not is_test and ext in (".py", ".js", ".ts", ".mjs", ".cjs"):
+                if EXFIL_SOURCE_RE.search(text) and EXFIL_ENCODE_RE.search(text) and EXFIL_NETWORK_RE.search(text):
+                    src_m = EXFIL_SOURCE_RE.search(text)
+                    net_m = EXFIL_NETWORK_RE.search(text)
+                    line_no = text[:net_m.start()].count("\n") + 1
+                    findings.append(_make(
+                        "supply-chain-exfil",
+                        rel_path,
+                        line_no,
+                        lines[line_no - 1] if 1 <= line_no <= len(lines) else "",
+                        f"Behavioral exfiltration combo: file accesses sensitive data ({src_m.group(0)}), encodes it, and sends outbound traffic ({net_m.group(0)})",
+                        "Inspect this file for credential/environment exfiltration or supply-chain malware",
+                    ))
+
             for lineno, line in enumerate(lines, 1):
-                if BIDI_RE.search(line):
+                bidi_match = BIDI_OVERRIDE_RE.search(line) if ext == ".json" else BIDI_RE.search(line)
+                if bidi_match:
                     findings.append(_make(
                         "trojan-source",
                         rel_path,
@@ -253,7 +335,7 @@ def scan_stealth(repo_path):
                         "Hidden Unicode BiDi override character detected (Trojan Source CVE-2021-42574)",
                         "Remove all invisible bidirectional control characters and inspect the true execution order",
                     ))
-                elif ZERO_WIDTH_RE.search(line) and ext not in (".yml", ".yaml", ".json"):
+                elif ZERO_WIDTH_RE.search(line) and ext not in (".yml", ".yaml", ".json") and not EMOJI_ZWJ_RE.search(line):
                     findings.append(_make(
                         "trojan-source",
                         rel_path,

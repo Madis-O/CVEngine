@@ -52,7 +52,7 @@ This creates an isolated environment in `~/.cvengine` (never touches global Pyth
 pip install -e .
 ```
 
-Optional extras: if `semgrep` or `bandit` are installed on your `PATH`, `cvng audit` picks them up automatically.
+Optional extras: if `opengrep`, `semgrep`, or `bandit` are installed on your `PATH`, `cvng audit` picks them up automatically.
 
 ## Commands & How Each Mode Works
 
@@ -86,8 +86,8 @@ How it works boiled down:
 cvng audit <local-path-or-git-url>
 ```
 Runs 6 stages in one pass:
-1. **Secrets Scan:** Detects private keys (verified PEM body, no bare-header noise), AWS/GitHub/Slack/Stripe/Google/Anthropic/OpenAI/npm/PyPI tokens, JWTs, and hardcoded credentials (masks values and filters placeholders, also if you hardcode any of these I think thats on you gang...)
-2. **Stealth, Obfuscation & Supply-Chain Scan:** Catches hidden threats normal linters miss — Trojan Source BiDi control chars, zero-width & mixed-script homoglyph identifiers, malicious `setup.py`/`package.json` install hooks, GitHub Actions **Pwn Requests** (`pull_request_target` + untrusted PR head checkout), `GITHUB_ENV`/`GITHUB_PATH` & `${{ github.event.* }}` shell injection, obfuscated `eval`/`\xNN`/`chr()`/`base64 -d | sh`/PowerShell `-enc` payloads, and Discord/Telegram exfil webhooks.
+1. **Secrets Scan:** Detects private keys (verified PEM body, no bare-header noise), AWS/GitHub/Slack/Stripe/Google/Anthropic/OpenAI/npm/PyPI tokens, JWTs, hardcoded credentials, and unknown high-entropy secrets via Shannon entropy (masks values and filters placeholders, also if you hardcode any of these I think thats on you gang...)
+2. **Stealth, Obfuscation & Supply-Chain Scan:** Catches hidden threats normal linters miss — Trojan Source BiDi control chars, zero-width & mixed-script homoglyph identifiers, malicious `setup.py`/`package.json` install hooks (including following referenced local scripts like `node compile.js`), two-punch behavioral exfiltration (sensitive env/cred read + encoding + outbound network), GitHub Actions **Pwn Requests**, unpinned third-party actions (`@vN` instead of 40-char SHA), `permissions: write-all`, `GITHUB_ENV`/`GITHUB_PATH` & `${{ github.event.* }}` shell injection, obfuscated `eval`/`\xNN`/`chr()`/`base64 -d | sh`/PowerShell `-enc` payloads, and Discord/Telegram exfil webhooks.
 3. **Python Taint / Dataflow Analysis:** Tracks untrusted sources (parameters, `request.*`, `sys.argv`, `os.environ`) through variables, string formatting, and `os.path.join`/`Path /` into dangerous sinks (`open`, `subprocess`, `eval`, `pickle`/`yaml`/`torch.load`/`joblib.load`, SQL `.execute`, `requests`, `render_template_string`, `redirect`, `Markup`, XML, `re.*`), while respecting sanitizers (`os.path.basename`, `commonpath`, `shlex.quote`, `int()`, `html.escape`, `re.escape`). Prints the exact `source -> var -> sink` trace.
 4. **Multi-Language Static Security & Empirical ReDoS Verification:** Audits Python (including ML/AI pickle RCE: `torch.load` without `weights_only=True`, `np.load(allow_pickle=True)`, `joblib`/`dill`/`cloudpickle`), JS/TS (Prototype Pollution, NoSQL `$where`, SSRF, Open Redirect), PHP, Go (Zip/Tar Slip, TLS, shell), Java (Zip Slip, XXE with mitigation awareness, SQLi, deserialization), Rust, and Docker/Compose files. Any flagged ReDoS regex is empirically timed in an isolated subprocess across growing input lengths to confirm real super-linear backtracking and eliminate false positives.
 5. **Dynamic Crash Hunt:** Runs Hypothesis + stress seeds against Python targets.
@@ -142,7 +142,7 @@ Everything is kept flat and modular, one file per job, modularity is king:
 | `export.py` | Markdown, JSON, GHSA/CVE advisory draft, and SARIF 2.1.0 exporters |
 | `display.py` | WCAG-contrast `dark`/`light`/`mono` themes, `NO_COLOR`, Gothic Crimson/Steel palette, and `[CRIT]` tags |
 | `report.py` | All terminal progress and report formatting |
-| `tests/test_engine.py` | Unit test suite (`unittest`, 34 tests) |
+| `tests/test_engine.py` | Unit test suite (`unittest`, 36 tests) |
 
 ## Running Tests
 

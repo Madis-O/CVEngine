@@ -52,7 +52,7 @@ JS_LINE_RULES = [
     ("prototype-pollution", re.compile(r"(?:\b(?:_|lodash|deepmerge|merge)\.(?:merge|defaultsDeep|set)\s*\([^)]*\breq\.(?:body|query|params)\b|\bextend\s*\(\s*true\s*,[^)]*\breq\.(?:body|query|params)\b|\[\s*(?:key|prop|k)\s*\]\s*\[\s*(?:subkey|key2|k2|p)\s*\]\s*=)"),
      "Potential JavaScript Prototype Pollution via unsafe deep merge or nested dynamic property write",
      "Block __proto__, constructor, and prototype keys (or use Object.create(null) / Map) before merging untrusted objects"),
-    ("ssrf-request", re.compile(r"\b(?:needle|axios|got|superagent|request|http|https)\.(?:get|post|put|delete|head|request)\s*\(\s*(?!['\"`])|\bfetch\s*\(\s*(?!['\"`])"),
+    ("ssrf-request", re.compile(r"(?<!this\.)\b(?:needle|axios|got|superagent|request|http|https)\.(?:get|post|put|delete|head|request)\s*\(\s*(?!['\"`])|\bfetch\s*\(\s*(?!['\"`])"),
      "Outbound Node.js HTTP request takes a dynamic URL (verify SSRF protection if user-controlled)",
      "Allowlist target hosts/schemes and block resolved private, loopback, and metadata IPs"),
     ("os-shell-exec", re.compile(r"\b(?:child_process\.exec|execSync|exec)\s*\("),
@@ -121,11 +121,18 @@ JAVA_LINE_RULES = [
     ("archive-extractall", re.compile(r"(?:new\s+File\s*\([^;\n]*\.getName\s*\(\s*\)|Paths\.get\s*\([^;\n]*\.getName\s*\(\s*\)|\.resolve\s*\([^;\n]*\.getName\s*\(\s*\))"),
      "Java archive entry name joined directly into file path without canonical containment check (Zip Slip)",
      "Verify target.getCanonicalPath().startsWith(destDir.getCanonicalPath() + File.separator) before writing"),
+    ("ssrf-request", re.compile(r"(?:\b(?:rest|restTemplate|httpClient)\.(?:exchange|getForObject|getForEntity|postForObject|postForEntity)\s*\(\s*(?!\"http)|new\s+URL\s*\(\s*(?!\")[^)]+\)\.open(?:Connection|Stream))"),
+     "Java outbound HTTP request takes a dynamic URL (verify SSRF host/IP allowlisting)",
+     "Validate URL scheme/host against an allowlist and block resolved loopback, private, and cloud metadata IPs"),
+    ("path-traversal", re.compile(r"new\s+(?:FileReader|FileInputStream)\s*\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*\)"),
+     "Java file read relies on raw startsWith() prefix check without canonicalization (bypassable via '../')",
+     "Resolve with Path.toRealPath() or File.getCanonicalPath() before checking containment inside the allowed base dir"),
 ]
 
 JAVA_XXE_GUARD = re.compile(r"disallow-doctype-decl|ACCESS_EXTERNAL_DTD|IS_SUPPORTING_EXTERNAL_ENTITIES|SUPPORT_DTD")
 JAVA_ZIP_ENTRY = re.compile(r"\b(?:ZipEntry|JarEntry|TarArchiveEntry|ZipInputStream)\b")
-JAVA_ZIP_GUARD = re.compile(r"getCanonicalPath|getCanonicalFile|\.normalize\s*\(\s*\)")
+JAVA_ZIP_GUARD = re.compile(r"getCanonicalPath|getCanonicalFile|\.normalize\s*\(\s*\)|toRealPath")
+JAVA_WEAK_PREFIX_GUARD = re.compile(r"\.startsWith\s*\(")
 GO_ARCHIVE_IMPORT = re.compile(r'"archive/(?:zip|tar)"')
 GO_ZIP_SINK = re.compile(r"filepath\.Join\s*\([^)]*\.(?:Name)\b")
 GO_ZIP_GUARD = re.compile(r"strings\.HasPrefix|filepath\.Rel")
@@ -562,6 +569,7 @@ def _audit_java_file(rel_path, lines):
     has_xxe_guard = bool(JAVA_XXE_GUARD.search(full_text))
     is_zip_file = bool(JAVA_ZIP_ENTRY.search(full_text))
     has_zip_guard = bool(JAVA_ZIP_GUARD.search(full_text))
+    has_weak_prefix = bool(JAVA_WEAK_PREFIX_GUARD.search(full_text)) and not has_zip_guard
     for lineno, line in enumerate(lines, 1):
         stripped = line.strip()
         if any(stripped.startswith(p) for p in ("//", "/*", "*")):
@@ -570,6 +578,8 @@ def _audit_java_file(rel_path, lines):
             if rule == "xxe-xml" and has_xxe_guard:
                 continue
             if rule == "archive-extractall" and (not is_zip_file or has_zip_guard):
+                continue
+            if rule == "path-traversal" and not has_weak_prefix:
                 continue
             if regex.search(line):
                 if rule == "sql-injection" and _is_java_literal_concat(lines, lineno, line):
@@ -627,12 +637,13 @@ def _run_bandit(repo_path):
 
 
 def _run_semgrep(repo_path):
-    semgrep = shutil.which("semgrep")
-    if semgrep is None:
+    engine = shutil.which("opengrep") or shutil.which("semgrep")
+    if engine is None:
         return []
+    engine_name = os.path.basename(engine).split(".")[0]
     try:
         proc = subprocess.run(
-            [semgrep, "--config", "auto", "--json", "--quiet", repo_path],
+            [engine, "--config", "auto", "--json", "--quiet", repo_path],
             capture_output=True,
             text=True,
             timeout=120,
@@ -658,18 +669,18 @@ def _run_semgrep(repo_path):
         else:
             cwe = "CWE-20"
         vec = sev_vectors.get(extra.get("severity", "WARNING"), sev_vectors["WARNING"])
-        rule_short = item.get("check_id", "semgrep").split(".")[-1]
+        rule_short = item.get("check_id", engine_name).split(".")[-1]
         findings.append(
             StaticFinding(
-                rule=f"semgrep:{rule_short}",
+                rule=f"{engine_name}:{rule_short}",
                 cwe=cwe,
                 vector=vec,
                 file=_safe_rel(item.get("path", ""), repo_path),
                 line=(item.get("start") or {}).get("line", 0),
                 code=(extra.get("lines") or "").strip().splitlines()[0] if extra.get("lines") else "",
                 score=cvss_score(vec),
-                cause=extra.get("message", "Semgrep security finding"),
-                fix=extra.get("fix") or "Review Semgrep finding and remediate the vulnerable pattern",
+                cause=extra.get("message", f"{engine_name} security finding"),
+                fix=extra.get("fix") or f"Review {engine_name} finding and remediate the vulnerable pattern",
             )
         )
     return findings
@@ -761,7 +772,7 @@ def audit_python_static(repo_path, use_external=True, py_ast_cache=None):
         ext_runners = []
         if shutil.which("bandit"):
             ext_runners.append(_run_bandit)
-        if shutil.which("semgrep"):
+        if shutil.which("opengrep") or shutil.which("semgrep"):
             ext_runners.append(_run_semgrep)
         if ext_runners:
             existing = {(f.file, f.line) for f in findings}

@@ -1,6 +1,7 @@
 #Secrets_scan.py  Offline hardcoded secret and credential scanner
 # Walks a repo for leaked API keys, private keys, tokens, and hardcoded passwords.
-from collections import namedtuple
+from collections import Counter, namedtuple
+import math
 import os
 import re
 
@@ -117,9 +118,20 @@ PLACEHOLDERS = ("example", "changeme", "your_", "your-", "dummy", "placeholder",
 PREFILTER = re.compile(
     r"(?i)PRIVATE KEY|AKIA|ASIA|gh[pousr]_|xox[baprs]-|sk_live_|sk-ant-api|sk-proj-|npm_|pypi-AgEI|AIza|eyJ|"
     r"password|passwd|pwd|api_key|apikey|secret_key|access_token|auth_token|private_key|"
-    r"cookiesecret|cryptokey|jwtsecret|jwt_secret|signing_key|client_secret"
+    r"cookiesecret|cryptokey|jwtsecret|jwt_secret|signing_key|client_secret|token|secret|bearer|credential"
+)
+ENTROPY_ASSIGN = re.compile(
+    r"""(?i)\b[A-Za-z0-9_]*(?:token|secret|key|auth|bearer|credential)[A-Za-z0-9_]*\b\s*[:=]\s*['"]([A-Za-z0-9+/=_\-]{20,120})['"]"""
 )
 PEM_BODY_LINE = re.compile(r"^[A-Za-z0-9+/=]{16,}$")
+
+
+def _shannon_entropy(text):
+    if not text:
+        return 0.0
+    counts = Counter(text)
+    length = len(text)
+    return -sum((c / length) * math.log2(c / length) for c in counts.values())
 
 
 def _has_pem_body(lines, line_idx, line):
@@ -178,6 +190,7 @@ def scan_secrets(repo_path):
             for line_no, line in enumerate(lines, 1):
                 if len(line) < 10 or not PREFILTER.search(line):
                     continue
+                matched = False
                 for rule, regex, score, cause, fix in PATTERNS:
                     match = regex.search(line)
                     if not match:
@@ -201,7 +214,27 @@ def scan_secrets(repo_path):
                             fix=fix,
                         )
                     )
+                    matched = True
                     break
+                if not matched:
+                    ent_m = ENTROPY_ASSIGN.search(line)
+                    if ent_m:
+                        val = ent_m.group(1)
+                        if not _looks_placeholder(val) and not val.startswith("http") and _shannon_entropy(val) >= 4.2:
+                            cwe, vector, cvss = rule_metadata("high-entropy-secret")
+                            findings.append(
+                                SecretFinding(
+                                    rule="high-entropy-secret",
+                                    cwe=cwe,
+                                    vector=vector,
+                                    file=rel_path,
+                                    line=line_no,
+                                    match=_mask(val),
+                                    score=cvss,
+                                    cause=f"High-entropy credential/token literal (Shannon entropy {_shannon_entropy(val):.2f})",
+                                    fix="Verify whether this high-entropy value is a live secret; rotate and move to environment variables",
+                                )
+                            )
 
     findings.sort(key=lambda f: (-f.score, f.file, f.line))
     return scanned, findings
