@@ -208,8 +208,8 @@ def confirm_unsafe_hunt():
 
 def choose_folder():
     val = questionary.path(
-        "Project folder (empty to go back)",
-        default=".",
+        "Project folder ('.' for cwd, empty to go back)",
+        default="",
         qmark=PTR,
         style=THEME,
     ).ask()
@@ -218,8 +218,8 @@ def choose_folder():
 
 def choose_repo():
     val = questionary.text(
-        "Repo path or git URL (empty to go back)",
-        default=".",
+        "Repo path or git URL ('.' for cwd, empty to go back)",
+        default="",
         qmark=PTR,
         style=THEME,
     ).ask()

@@ -2,11 +2,13 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from audit import exceeds_threshold
 from config import DEFAULTS, load_config, reset_config, save_config
 from export import build_sarif, export_sarif
 from hunt import HuntError, _build_worker_cmd, _normalize_git_url, _scrubbed_env, hunt_python, is_git_url
+import menu
 from project import read_project
 from redos import verify_redos
 from secrets_scan import scan_secrets
@@ -336,6 +338,75 @@ class TestHuntEngine(unittest.TestCase):
                 reset = reset_config()
                 self.assertEqual(reset, DEFAULTS)
                 self.assertEqual(load_config(), DEFAULTS)
+            finally:
+                if old is None:
+                    os.environ.pop("CVENGINE_CONFIG", None)
+                else:
+                    os.environ["CVENGINE_CONFIG"] = old
+
+
+class _FakePrompt:
+    def __init__(self, answer):
+        self._answer = answer
+
+    def ask(self):
+        return self._answer
+
+
+class TestMenuUX(unittest.TestCase):
+    def test_choose_scan_exit_and_back_navigation(self):
+        with patch("menu.questionary.select", return_value=_FakePrompt("__exit__")):
+            self.assertIsNone(menu.choose_scan())
+
+        answers = iter(["packages", "__back__", "audit"])
+        with patch("menu.questionary.select", side_effect=lambda *a, **k: _FakePrompt(next(answers))):
+            self.assertEqual(menu.choose_scan(), "audit")
+
+    def test_choose_audit_export_all_modes(self):
+        with patch("menu.questionary.select", return_value=_FakePrompt("__none__")):
+            self.assertEqual(menu.choose_audit_export("ask"), (None, None, None))
+
+        for kind, expected_idx, default_name in (
+            ("md", 0, "cvengine-report.md"),
+            ("json", 0, "cvengine-report.json"),
+            ("advisory", 1, "cvengine-advisory.md"),
+            ("sarif", 2, "cvengine.sarif"),
+        ):
+            with patch("menu.questionary.select", return_value=_FakePrompt(kind)), \
+                 patch("menu.questionary.text", return_value=_FakePrompt(default_name)):
+                out = menu.choose_audit_export("ask")
+                self.assertEqual(out[expected_idx], default_name)
+
+        self.assertEqual(menu.choose_audit_export("none"), (None, None, None))
+        self.assertEqual(menu.choose_audit_export("sarif"), (None, None, "cvengine.sarif"))
+
+    def test_empty_text_prompts_return_none(self):
+        with patch("menu.questionary.text", return_value=_FakePrompt("   ")):
+            self.assertIsNone(menu.choose_repo())
+            self.assertEqual(menu.choose_package(), (None, None))
+        with patch("menu.questionary.path", return_value=_FakePrompt("")):
+            self.assertIsNone(menu.choose_folder())
+
+    def test_settings_menu_toggles_and_fail_on_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.environ.get("CVENGINE_CONFIG")
+            os.environ["CVENGINE_CONFIG"] = os.path.join(tmp, "cfg.json")
+            try:
+                cfg = load_config()
+                answers = iter([
+                    "check_deps",
+                    "examples", 100,
+                    "sandbox", "unsafe",
+                    "fail_on", "high",
+                    "fail_on", "__none__",
+                    "__back__",
+                ])
+                with patch("menu.questionary.select", side_effect=lambda *a, **k: _FakePrompt(next(answers))):
+                    updated = menu.choose_settings(cfg)
+                self.assertFalse(updated["check_deps"])
+                self.assertEqual(updated["examples"], 100)
+                self.assertEqual(updated["sandbox"], "unsafe")
+                self.assertIsNone(updated["fail_on"])
             finally:
                 if old is None:
                     os.environ.pop("CVENGINE_CONFIG", None)
