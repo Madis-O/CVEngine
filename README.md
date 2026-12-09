@@ -27,26 +27,27 @@ I'll cut the bullshit, this is a long term project of mine. Started as a CLI too
 
 ## Install
 
-Needs Python 3.9+ (works identically on Windows, Linux, and macOS).
+Needs Python 3.9+ (works identically on Windows, Linux, and macOS — never touches your global Python).
 
-**Recommended (isolated — doesn't touch global Python, no clone needed):**
+**If you have `pipx` or `uv` (one command, no clone needed):**
 ```bash
 pipx install git+https://github.com/Madis-O/CVEngine.git
+# or:
+uv tool install git+https://github.com/Madis-O/CVEngine.git
 ```
 
-**Or with pip (Windows / inside a virtualenv):**
-```bash
-pip install git+https://github.com/Madis-O/CVEngine.git
-```
-
-**From a local clone (for development):**
+**Only have Python? Use the built-in isolated installer (macOS, Linux, Windows):**
 ```bash
 git clone https://github.com/Madis-O/CVEngine.git
 cd CVEngine
+python3 install.py        # Windows: python install.py
+```
+This creates an isolated environment in `~/.cvengine` (never touches global Python, no PEP 668 errors) and links `cvng` + `cvengine` so you can run `cvng` from any folder. To remove it cleanly later: `python3 install.py --uninstall`.
+
+**For development (editable inside your own venv):**
+```bash
 pip install -e .
 ```
-
-After install, run `cvng` from any folder — no need to `cd` back into CVEngine. (If `Scripts\` isn't on Windows `PATH`, `python -m cvengine` works everywhere.)
 
 Optional extras: if `semgrep` or `bandit` are installed on your `PATH`, `cvng audit` picks them up automatically.
 
