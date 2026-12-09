@@ -166,3 +166,7 @@ python3 -m unittest discover -s tests -v
 ---
 
 *Built and directed by Madis with AI engineering assistance on implementation and documentation.*
+
+<a href="https://nullsec.nl">
+  <img src="https://nullsec.nl/88x31.gif?v=1" alt="NullSec" width="88" height="31">
+</a>
