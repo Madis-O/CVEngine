@@ -529,6 +529,14 @@ HUNTERS = {"python": hunt_python}
 def hunt_repo(source, lang="python", on_progress=None, max_examples=50, allow_unsafe=False):
     if lang not in HUNTERS:
         raise HuntError(lang, f"{lang} isn't supported yet")
+    if lang == "python":
+        unsafe_ok = allow_unsafe or os.environ.get("CVENGINE_UNSAFE_HUNT") == "1"
+        if detect_sandbox() is None and not unsafe_ok:
+            raise HuntError(
+                "sandbox",
+                "WARNING: no firejail/docker/podman sandbox available — refusing to run untrusted code on host. "
+                "Install a sandbox or explicitly opt in with CVENGINE_UNSAFE_HUNT=1 (runs with scrubbed env + rlimits only)",
+            )
     repo_path, is_temp = resolve_target(source)
     try:
         return HUNTERS[lang](

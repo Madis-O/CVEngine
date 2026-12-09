@@ -1,11 +1,13 @@
 #Menu.py  Interactive terminal UX for CVEngine
-# Clean arrow-key menus with inline descriptions, subtle styling, back navigation, and export picker.
+# Clean arrow-key menus with inline descriptions, subtle styling, back navigation, export picker, and persistent Settings.
 import os
 import platform
 import shutil
 import sys
 import questionary
 from questionary import Choice, Style
+
+from config import reset_config, save_config
 
 THEME = Style([
     ("qmark", "fg:#d97757 bold"),
@@ -51,6 +53,7 @@ def choose_scan():
                 _item("Scan Installed", "Check pip, npm, apt, or rpm on this machine", "packages"),
                 _item("Hunt a Repo", "Sandboxed Hypothesis crash fuzzing (Python)", "hunt"),
                 _item("Lookup Package", "Check a single PyPI package & version", "package"),
+                _item("Settings", "Tune fuzz examples, sandbox, OSV & exports", "settings"),
                 Choice(title=[("class:desc", "Exit")], value=None),
             ],
             qmark=PTR,
@@ -87,26 +90,146 @@ def choose_scan():
         return picked
 
 
+def choose_settings(cfg):
+    while True:
+        deps_label = "On" if cfg["check_deps"] else "Off (offline)"
+        sandbox_label = "auto (strict)" if cfg["sandbox"] == "auto" else "unsafe (scrubbed env + rlimits)"
+        fail_label = cfg["fail_on"] or "none"
+
+        choice = questionary.select(
+            "Settings (saved to ~/.cvengine.json)",
+            choices=[
+                _item("Hunt examples", f"Current: {cfg['examples']} per target", "examples"),
+                _item("OSV dep checks", f"Current: {deps_label}", "check_deps"),
+                _item("Hunt sandbox", f"Current: {sandbox_label}", "sandbox"),
+                _item("Default export", f"Current: {cfg['default_export']}", "default_export"),
+                _item("CI fail-on gate", f"Current: {fail_label}", "fail_on"),
+                _item("Reset defaults", "Restore factory settings", "reset"),
+                Choice(title=[("class:desc", "← Back")], value="__back__"),
+            ],
+            qmark=PTR,
+            pointer=PTR,
+            instruction=HINT,
+            style=THEME,
+        ).ask()
+
+        if choice in (None, "__back__"):
+            return cfg
+
+        if choice == "examples":
+            picked = questionary.select(
+                "Hypothesis examples per hunt target",
+                choices=[
+                    _item("25", "Fast quick-check", 25),
+                    _item("50", "Balanced default", 50),
+                    _item("100", "Thorough", 100),
+                    _item("250", "Deep stress test", 250),
+                ],
+                qmark=PTR,
+                pointer=PTR,
+                instruction=HINT,
+                style=THEME,
+            ).ask()
+            if picked is not None:
+                cfg["examples"] = picked
+                save_config(cfg)
+        elif choice == "check_deps":
+            cfg["check_deps"] = not cfg["check_deps"]
+            save_config(cfg)
+        elif choice == "sandbox":
+            picked = questionary.select(
+                "Hunt sandbox mode",
+                choices=[
+                    _item("auto (strict)", "Require firejail/docker/podman; warn if missing", "auto"),
+                    _item("unsafe (opt-in)", "Allow host run with scrubbed env + rlimits only", "unsafe"),
+                ],
+                qmark=PTR,
+                pointer=PTR,
+                instruction=HINT,
+                style=THEME,
+            ).ask()
+            if picked is not None:
+                cfg["sandbox"] = picked
+                save_config(cfg)
+        elif choice == "default_export":
+            picked = questionary.select(
+                "Default audit report export",
+                choices=[
+                    _item("ask", "Ask after picking repo", "ask"),
+                    _item("none", "Terminal output only", "none"),
+                    _item("md", "Markdown report (cvengine-report.md)", "md"),
+                    _item("advisory", "GHSA / CVE draft (cvengine-advisory.md)", "advisory"),
+                    _item("sarif", "SARIF 2.1.0 (cvengine.sarif)", "sarif"),
+                    _item("json", "JSON report (cvengine-report.json)", "json"),
+                ],
+                qmark=PTR,
+                pointer=PTR,
+                instruction=HINT,
+                style=THEME,
+            ).ask()
+            if picked is not None:
+                cfg["default_export"] = picked
+                save_config(cfg)
+        elif choice == "fail_on":
+            picked = questionary.select(
+                "Exit with code 2 when finding reaches",
+                choices=[
+                    _item("none", "Never fail exit code on findings", None),
+                    _item("critical", "CVSS >= 9.0", "critical"),
+                    _item("high", "CVSS >= 7.0", "high"),
+                    _item("medium", "CVSS >= 4.0", "medium"),
+                    _item("low", "CVSS >= 0.1", "low"),
+                ],
+                qmark=PTR,
+                pointer=PTR,
+                instruction=HINT,
+                style=THEME,
+            ).ask()
+            if picked is not None or choice == "fail_on":
+                cfg["fail_on"] = picked
+                save_config(cfg)
+        elif choice == "reset":
+            cfg = reset_config()
+
+
+def confirm_unsafe_hunt():
+    print("\n\033[33mWARNING:\033[0m No firejail/docker/podman sandbox detected.")
+    print("Hunting imports target Python modules on your host (scrubbed env + rlimits only).\n")
+    ans = questionary.confirm(
+        "Run anyway against a trusted local repo?",
+        default=False,
+        qmark=PTR,
+        style=THEME,
+    ).ask()
+    return bool(ans)
+
+
 def choose_folder():
-    return questionary.path(
-        "Project folder",
+    val = questionary.path(
+        "Project folder (empty to go back)",
         default=".",
         qmark=PTR,
         style=THEME,
     ).ask()
+    return val.strip() if val and val.strip() else None
 
 
 def choose_repo():
-    return questionary.text(
-        "Repo path or git URL",
+    val = questionary.text(
+        "Repo path or git URL (empty to go back)",
         default=".",
         qmark=PTR,
         style=THEME,
     ).ask()
+    return val.strip() if val and val.strip() else None
 
 
 def choose_package():
-    name = questionary.text("PyPI package name", qmark=PTR, style=THEME).ask()
+    name = questionary.text(
+        "PyPI package name (empty to go back)",
+        qmark=PTR,
+        style=THEME,
+    ).ask()
     if not name or not name.strip():
         return None, None
     version = questionary.text("Version (e.g. 3.0.0)", qmark=PTR, style=THEME).ask()
@@ -115,7 +238,20 @@ def choose_package():
     return name.strip(), version.strip()
 
 
-def choose_audit_export():
+def resolve_export_preset(preset):
+    defaults = {
+        "md": ("cvengine-report.md", None, None),
+        "json": ("cvengine-report.json", None, None),
+        "advisory": (None, "cvengine-advisory.md", None),
+        "sarif": (None, None, "cvengine.sarif"),
+    }
+    return defaults.get(preset, (None, None, None))
+
+
+def choose_audit_export(default_export="ask"):
+    if default_export and default_export != "ask":
+        return resolve_export_preset(default_export)
+
     kind = questionary.select(
         "Export report",
         choices=[

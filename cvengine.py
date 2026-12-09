@@ -9,15 +9,18 @@ warnings.filterwarnings("ignore", message=".*urllib3 v2 only supports OpenSSL.*"
 
 import report
 from audit import audit_repo, exceeds_threshold
+from config import load_config
 from discover import DISCOVERERS, DiscoverError
 from export import export_advisory, export_report, export_sarif
-from hunt import HuntError, hunt_repo
+from hunt import HuntError, detect_sandbox, hunt_repo
 from menu import (
     choose_audit_export,
     choose_folder,
     choose_package,
     choose_repo,
     choose_scan,
+    choose_settings,
+    confirm_unsafe_hunt,
     show_banner,
 )
 from osv import OSVError, check_reachable, query_many, query_package
@@ -40,12 +43,13 @@ os.system("")
 sys.stdout.reconfigure(encoding="utf-8")
 
 
-def run_hunt(target, max_examples=50):
+def run_hunt(target, max_examples=50, allow_unsafe=False):
     try:
         tested, findings, skipped = hunt_repo(
             target,
             on_progress=report.hunting,
             max_examples=max_examples,
+            allow_unsafe=allow_unsafe,
         )
     except HuntError as error:
         report.clear_status()
@@ -56,13 +60,14 @@ def run_hunt(target, max_examples=50):
     report.hunt_report(tested, findings, skipped)
 
 
-def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_path=None, sarif_path=None, fail_on=None):
+def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_path=None, sarif_path=None, fail_on=None, allow_unsafe=False):
     try:
         result = audit_repo(
             target,
             max_examples=max_examples,
             check_deps=check_deps,
             on_status=report.status,
+            allow_unsafe=allow_unsafe,
         )
     except HuntError as error:
         report.clear_status()
@@ -79,6 +84,7 @@ def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_
 
 
 def run():
+    cfg = load_config()
     parser = argparse.ArgumentParser(
         prog="cvng",
         description="CVEngine — dependency, taint, static, ReDoS, and crash security CLI",
@@ -87,19 +93,24 @@ def run():
     )
     parser.add_argument("package", nargs="?", metavar="command|package", help="audit, hunt, or a PyPI package name")
     parser.add_argument("version", nargs="?", metavar="target|version", help="repo path/URL or package version")
-    parser.add_argument("--examples", type=int, default=50, help="Hypothesis examples per target (default: 50)")
+    parser.add_argument("--examples", type=int, default=None, help="Hypothesis examples per target (default: 50)")
     parser.add_argument("--out", help="Write audit report to a .md or .json file")
     parser.add_argument("--advisory", help="Write GHSA/CVE disclosure draft to a .md file")
     parser.add_argument("--sarif", help="Write SARIF 2.1.0 output for GitHub Code Scanning / SIEM")
-    parser.add_argument("--fail-on", choices=["low", "medium", "high", "critical"], help="Exit 2 if any finding meets threshold")
+    parser.add_argument("--fail-on", choices=["low", "medium", "high", "critical"], default=None, help="Exit 2 if any finding meets threshold")
     parser.add_argument("--no-deps", action="store_true", help="Skip OSV dependency check during audit")
     parser.add_argument("-V", "--version", action="version", version=f"CVEngine {VERSION}")
     args = parser.parse_args()
 
+    examples = args.examples if args.examples is not None else cfg["examples"]
+    check_deps = False if args.no_deps else cfg["check_deps"]
+    fail_on = args.fail_on if args.fail_on is not None else cfg["fail_on"]
+    allow_unsafe = cfg["sandbox"] == "unsafe"
+
     if args.package == "hunt":
         if args.version is None:
             parser.error("repo path or git URL is required with hunt")
-        run_hunt(args.version, max_examples=args.examples)
+        run_hunt(args.version, max_examples=examples, allow_unsafe=allow_unsafe)
         raise SystemExit
 
     if args.package == "audit":
@@ -107,56 +118,76 @@ def run():
             parser.error("repo path or git URL is required with audit")
         run_audit(
             args.version,
-            max_examples=args.examples,
-            check_deps=not args.no_deps,
+            max_examples=examples,
+            check_deps=check_deps,
             out_path=args.out,
             advisory_path=args.advisory,
             sarif_path=args.sarif,
-            fail_on=args.fail_on,
+            fail_on=fail_on,
+            allow_unsafe=allow_unsafe,
         )
         raise SystemExit
 
     if args.package is None:
         show_banner(VERSION)
-        source = choose_scan()
-        if source is None:
-            raise SystemExit
-        if source == "package":
-            pkg, ver = choose_package()
-            if not pkg or not ver:
+        while True:
+            source = choose_scan()
+            if source is None:
                 raise SystemExit
-            try:
-                vulns = query_package(pkg, ver, "PyPI")
-            except OSVError as error:
-                report.unchecked([error])
-                raise SystemExit(1)
-            if not vulns:
-                report.clean()
-            else:
-                report.package_report(pkg, ver, vulns)
-            raise SystemExit
-        if source == "hunt":
-            target = choose_repo()
-            if target:
-                run_hunt(target, max_examples=args.examples)
-            raise SystemExit
-        if source == "audit":
-            target = choose_repo()
-            if target:
+            if source == "settings":
+                cfg = choose_settings(cfg)
+                examples = args.examples if args.examples is not None else cfg["examples"]
+                check_deps = False if args.no_deps else cfg["check_deps"]
+                fail_on = args.fail_on if args.fail_on is not None else cfg["fail_on"]
+                allow_unsafe = cfg["sandbox"] == "unsafe"
+                continue
+            if source == "package":
+                pkg, ver = choose_package()
+                if not pkg or not ver:
+                    continue
+                try:
+                    vulns = query_package(pkg, ver, "PyPI")
+                except OSVError as error:
+                    report.unchecked([error])
+                    raise SystemExit(1)
+                if not vulns:
+                    report.clean()
+                else:
+                    report.package_report(pkg, ver, vulns)
+                raise SystemExit
+            if source == "hunt":
+                target = choose_repo()
+                if not target:
+                    continue
+                unsafe_ok = allow_unsafe or os.environ.get("CVENGINE_UNSAFE_HUNT") == "1"
+                if not unsafe_ok and detect_sandbox() is None:
+                    if not confirm_unsafe_hunt():
+                        continue
+                    unsafe_ok = True
+                run_hunt(target, max_examples=examples, allow_unsafe=unsafe_ok)
+                raise SystemExit
+            if source == "audit":
+                target = choose_repo()
+                if not target:
+                    continue
                 out_path, advisory_path, sarif_path = args.out, args.advisory, args.sarif
                 if not any((out_path, advisory_path, sarif_path)):
-                    out_path, advisory_path, sarif_path = choose_audit_export()
+                    out_path, advisory_path, sarif_path = choose_audit_export(cfg["default_export"])
                 run_audit(
                     target,
-                    max_examples=args.examples,
-                    check_deps=not args.no_deps,
+                    max_examples=examples,
+                    check_deps=check_deps,
                     out_path=out_path,
                     advisory_path=advisory_path,
                     sarif_path=sarif_path,
-                    fail_on=args.fail_on,
+                    fail_on=fail_on,
+                    allow_unsafe=allow_unsafe,
                 )
-            raise SystemExit
-        folder = choose_folder() if source == "folder" else None #new project folder scanning option here
+                raise SystemExit
+            folder = choose_folder() if source == "folder" else None
+            if source == "folder" and not folder:
+                continue
+            break
         if source in DISCOVERERS or folder:
             report.finding()
             skipped = []

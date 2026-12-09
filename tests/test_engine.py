@@ -4,6 +4,7 @@ import tempfile
 import unittest
 
 from audit import exceeds_threshold
+from config import DEFAULTS, load_config, reset_config, save_config
 from export import build_sarif, export_sarif
 from hunt import HuntError, _build_worker_cmd, _scrubbed_env, hunt_python
 from project import read_project
@@ -310,6 +311,30 @@ class TestHuntEngine(unittest.TestCase):
             self.assertIn("--network=none", dk)
             self.assertIn("--read-only", dk)
             self.assertTrue(any(arg.endswith(":/repo:ro") for arg in dk))
+
+    def test_config_roundtrip_and_reset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.environ.get("CVENGINE_CONFIG")
+            os.environ["CVENGINE_CONFIG"] = os.path.join(tmp, "cfg.json")
+            try:
+                cfg = load_config()
+                self.assertEqual(cfg, DEFAULTS)
+                cfg["examples"] = 100
+                cfg["check_deps"] = False
+                cfg["default_export"] = "advisory"
+                save_config(cfg)
+                reloaded = load_config()
+                self.assertEqual(reloaded["examples"], 100)
+                self.assertFalse(reloaded["check_deps"])
+                self.assertEqual(reloaded["default_export"], "advisory")
+                reset = reset_config()
+                self.assertEqual(reset, DEFAULTS)
+                self.assertEqual(load_config(), DEFAULTS)
+            finally:
+                if old is None:
+                    os.environ.pop("CVENGINE_CONFIG", None)
+                else:
+                    os.environ["CVENGINE_CONFIG"] = old
 
 
 if __name__ == "__main__":

@@ -111,7 +111,7 @@ def _parse_python_files(repo_path):
     return parsed
 
 
-def audit_repo(source, max_examples=50, check_deps=True, on_status=None):
+def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_unsafe=False):
     def notify(msg):
         if on_status:
             on_status(msg)
@@ -151,6 +151,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None):
                 repo_path,
                 on_progress=_hunt_progress,
                 max_examples=max_examples,
+                allow_unsafe=allow_unsafe,
             )
         except HuntError as err:
             hunt_note = err.reason

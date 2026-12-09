@@ -14,4 +14,4 @@ cvng = "cvengine:main"
 cvengine = "cvengine:main"
 
 [tool.setuptools]
-py-modules = ["audit", "cvengine", "discover", "display", "explain", "export", "hunt", "menu", "osv", "project", "redos", "report", "scoring", "secrets_scan", "static_audit", "taint", "versions"]
+py-modules = ["audit", "config", "cvengine", "discover", "display", "explain", "export", "hunt", "menu", "osv", "project", "redos", "report", "scoring", "secrets_scan", "static_audit", "taint", "versions"]
