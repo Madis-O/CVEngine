@@ -177,6 +177,32 @@ def _guarded_path_vars(test_node):
     return names
 
 
+def _is_path_composed_or_external(expr, trace):
+    # External/HTTP sources are always untrusted even without path joining
+    if trace and not trace[0].startswith("param '"):
+        return True
+    # Multi-step path composition (os.path.join, Path / x, f-string, +, %, .format, or derived var)
+    if len(trace) >= 2:
+        # Check if the expression itself or earlier assignment composed a path (not just abspath/expanduser of a direct file-reader arg)
+        return True
+    if isinstance(expr, (ast.JoinedStr, ast.BinOp)):
+        return True
+    if isinstance(expr, ast.Call):
+        cname = _call_name(expr)
+        if cname in ("os.path.join", "posixpath.join", "ntpath.join") or cname.endswith(".format"):
+            return True
+    return False
+
+
+def _is_direct_path_passthrough(stmt_value):
+    # `path = os.path.abspath(os.path.expanduser(path))` isn't joining onto a base directory
+    if isinstance(stmt_value, ast.Call):
+        cname = _call_name(stmt_value)
+        if cname in ("os.path.abspath", "os.path.expanduser", "os.path.normpath", "os.path.realpath", "str"):
+            return True
+    return False
+
+
 def _check_sink_call(node, env, rel_path, lines, findings):
     name = _call_name(node)
     if not name:
@@ -191,7 +217,9 @@ def _check_sink_call(node, env, rel_path, lines, findings):
     # 1. Path traversal (CWE-22): open(), send_file(), Path(tainted).read_text()/open()
     if name in ("open", "io.open", "flask.send_file", "send_file", "shutil.copy", "shutil.copyfile") and node.args:
         trace, kinds = _expr_taint(node.args[0], env)
-        if trace and "path" in kinds:
+        if trace and "path" in kinds and (
+            name in ("flask.send_file", "send_file") or _is_path_composed_or_external(node.args[0], trace)
+        ):
             record(
                 "path-traversal",
                 trace,
@@ -364,7 +392,10 @@ def _walk_stmts(stmts, env, rel_path, lines, findings):
             for target in stmt.targets:
                 if isinstance(target, ast.Name):
                     if trace:
-                        env[target.id] = (trace + [f"var '{target.id}' (L{stmt.lineno})"], kinds)
+                        if len(trace) == 1 and trace[0] == f"param '{target.id}' (L{trace[0].split('(L')[1]}" and _is_direct_path_passthrough(stmt.value):
+                            env[target.id] = (trace, kinds)
+                        else:
+                            env[target.id] = (trace + [f"var '{target.id}' (L{stmt.lineno})"], kinds)
                     else:
                         env.pop(target.id, None)
         elif isinstance(stmt, ast.AnnAssign):

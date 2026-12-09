@@ -190,8 +190,19 @@ def _make_finding(rule, rel_path, lineno, code, cause, fix):
     return StaticFinding(rule, cwe, vector, rel_path, lineno, code, score, cause, fix)
 
 
+def _module_const_strings(tree):
+    consts = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    consts.add(target.id)
+    return consts
+
+
 def _audit_ast(tree, rel_path, lines):
     findings = []
+    const_strings = _module_const_strings(tree)
 
     def add(rule, lineno, cause, fix):
         code = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
@@ -231,12 +242,13 @@ def _audit_ast(tree, rel_path, lines):
                         "Use yaml.safe_load() or pass Loader=yaml.SafeLoader",
                     )
             elif name in ("os.system", "os.popen"):
-                add(
-                    "os-shell-exec",
-                    node.lineno,
-                    f"Shell command execution via {name}()",
-                    "Use subprocess.run([...], shell=False) with an explicit argument list",
-                )
+                if not (node.args and isinstance(node.args[0], ast.Constant)):
+                    add(
+                        "os-shell-exec",
+                        node.lineno,
+                        f"Shell command execution via {name}()",
+                        "Use subprocess.run([...], shell=False) with an explicit argument list",
+                    )
             elif name.startswith("subprocess.") and _is_const_bool(_kwarg(node, "shell"), True):
                 add(
                     "subprocess-shell",
@@ -294,12 +306,15 @@ def _audit_ast(tree, rel_path, lines):
                     "Use ssl.create_default_context()",
                 )
             elif name in HTTP_FUNCS and node.args and not isinstance(node.args[0], ast.Constant):
-                add(
-                    "ssrf-request",
-                    node.lineno,
-                    f"Outbound HTTP request {name}() takes a dynamic URL (verify SSRF protection if user-controlled)",
-                    "Validate URL scheme (http/https only), resolve DNS, and block private/loopback/link-local IP ranges",
-                )
+                url_arg = node.args[1] if name.endswith(".request") and len(node.args) > 1 else node.args[0]
+                is_const_var = isinstance(url_arg, ast.Name) and url_arg.id in const_strings
+                if not isinstance(url_arg, ast.Constant) and not is_const_var:
+                    add(
+                        "ssrf-request",
+                        node.lineno,
+                        f"Outbound HTTP request {name}() takes a dynamic URL (verify SSRF protection if user-controlled)",
+                        "Validate URL scheme (http/https only), resolve DNS, and block private/loopback/link-local IP ranges",
+                    )
             elif name.endswith("Environment") and _is_const_bool(_kwarg(node, "autoescape"), False):
                 add(
                     "xss-template",
