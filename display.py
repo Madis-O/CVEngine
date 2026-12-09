@@ -1,5 +1,11 @@
-#Display.py   Output formatting for the CLI
-# The pretty part. Turns a CVSS score into a color (grey -> blood red scaling with the score) and picks the blunt message that goes with it
+#Display.py   Output formatting & color theme for CVEngine
+# Shared Crimson Steel theme + CVSS gradient (slate grey -> ember -> blood red).
+
+THEME_ACCENT = "#dc3232"
+THEME_ANSWER = "#d4d4d8"
+THEME_MUTED = "#7a808c"
+THEME_WARN = "#f0aa2d"
+
 ANCHORS = [
     (1, (140, 140, 140)),
     (2, (190, 200, 90)),
@@ -16,6 +22,18 @@ MESSAGES = [
     (9.0, "(High) update soon"),
     (10.1, "(Critical) Update now"),
 ]
+
+
+def accent(text):
+    return f"\033[1;38;2;220;50;50m{text}\033[0m"
+
+
+def muted(text):
+    return f"\033[38;2;122;128;140m{text}\033[0m"
+
+
+def warn(text):
+    return f"\033[1;38;2;240;170;45m{text}\033[0m"
 
 
 

@@ -8,16 +8,17 @@ import questionary
 from questionary import Choice, Style
 
 from config import reset_config, save_config
+from display import THEME_ACCENT, THEME_ANSWER, THEME_MUTED, accent, muted, warn
 
 THEME = Style([
-    ("qmark", "fg:#d97757 bold"),
+    ("qmark", f"fg:{THEME_ACCENT} bold"),
     ("question", "bold"),
-    ("pointer", "fg:#d97757 bold"),
+    ("pointer", f"fg:{THEME_ACCENT} bold"),
     ("highlighted", "bold"),
-    ("selected", "fg:#d97757"),
-    ("answer", "fg:#6bbf8e bold"),
-    ("instruction", "fg:#777777"),
-    ("desc", "fg:#808080"),
+    ("selected", f"fg:{THEME_ACCENT}"),
+    ("answer", f"fg:{THEME_ANSWER}"),
+    ("instruction", f"fg:{THEME_MUTED}"),
+    ("desc", f"fg:{THEME_MUTED}"),
 ])
 
 PTR = "❯"
@@ -37,8 +38,8 @@ def show_banner(version="0.2.0"):
     if cwd.startswith(home):
         cwd = "~" + cwd[len(home):]
     if sys.stdout.isatty():
-        print(f"\n\033[1;38;2;217;119;87m╭─ CVEngine\033[0m \033[90mv{version}\033[0m")
-        print(f"\033[90m╰─ OSV · taint · static · ReDoS · hunt  |  {cwd}\033[0m\n")
+        print(f"\n{accent('╭─ CVEngine')} {muted(f'v{version}')}")
+        print(f"{muted(f'╰─ OSV · taint · static · ReDoS · hunt  |  {cwd}')}\n")
     else:
         print(f"CVEngine v{version} | {cwd}")
 
@@ -195,8 +196,8 @@ def choose_settings(cfg):
 
 
 def confirm_unsafe_hunt():
-    print("\n\033[33mWARNING:\033[0m No firejail/docker/podman sandbox detected.")
-    print("Hunting imports target Python modules on your host (scrubbed env + rlimits only).\n")
+    print(f"\n{warn('WARNING:')} No firejail/docker/podman sandbox detected.")
+    print(muted("Hunting imports target Python modules on your host (scrubbed env + rlimits only).") + "\n")
     ans = questionary.confirm(
         "Run anyway against a trusted local repo?",
         default=False,
