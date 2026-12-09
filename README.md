@@ -10,8 +10,11 @@ I'll cut the bullshit, this is a long term project of mine. Started as a CLI too
 - **Installed package scanning:** finds packages on your machine (`pip`, `npm`, `apt`, `rpm`), checks them against [OSV.dev](https://osv.dev), scores them with CVSS (grey to blood red), and shows the fix version (green dot) when one exists.
 - **Project & monorepo dependency scanning** it recursively reads lockfiles and manifests across 7 ecosystems (`PyPI`, `npm`, `Packagist/PHP`, `Go`, `crates.io/Rust`, `RubyGems`, `Maven/Java`).
 - **Dynamic crash hunting (`hunt`):** Stress-tests Python functions and class methods with deterministic edge-case seeds + Hypothesis in isolated subprocesses, shrinks crashes to minimal repros, deduplicates them, and explains root cause + fix.
-- **Full 5-stage repo audit (`audit`):** Combines secrets detection, Python taint/dataflow analysis, multi-language static auditing, empirical ReDoS verification, dynamic hunting, and dependency CVE checks in one command.
+- **Full 6-stage repo audit (`audit`):** Combines secrets detection, stealth/supply-chain/obfuscation scanning (Trojan Source BiDi, homoglyphs, `setup.py`/`package.json` install hooks, GitHub Actions injection), Python taint/dataflow analysis, multi-language static auditing, empirical ReDoS verification, dynamic hunting, and dependency CVE checks in one command.
 - **Report & CI exports:** Outputs Markdown/JSON audit reports (`--out`), GHSA/CVE disclosure drafts (`--advisory`), SARIF 2.1.0 for GitHub Code Scanning/SIEM (`--sarif`), and CI severity gating (`--fail-on`).
+- **Accessible themes:** `--theme dark|light|mono` (and respects `NO_COLOR`) with ≥4.5:1 contrast for glare-heavy SOC monitors, bold on Critical, and `[CRIT]`/`[HIGH]` text tags so color never carries meaning alone.
+
+Want raw terminal receipts? See **[PROOF.md](PROOF.md)** for unedited benchmark runs (OWASP crAPI, VAmPI, OWASP NodeGoat, Cambridge Trojan Source) and full OS test transparency.
 
 ## What it can scan
 
@@ -21,7 +24,7 @@ I'll cut the bullshit, this is a long term project of mine. Started as a CLI too
 | `apt` | Ubuntu, Debian | Working |
 | `rpm` | Rocky, AlmaLinux | Written but don't fully trust it (untested on live box) |
 | Project Folder / Lockfiles | Windows, Linux, macOS | Working. Python (`requirements.txt`, `poetry.lock`, `Pipfile.lock`, `uv.lock`), Node (`package-lock.json`, `package.json`), PHP (`composer.lock`, `composer.json`), Go (`go.mod`), Rust (`Cargo.lock`), Ruby (`Gemfile.lock`), Java (`pom.xml`) had to go full fuckin fledged >:) |
-| Static & Taint Audit | Windows, Linux, macOS | Working !! Python (AST taint + sinks), JS/TS, PHP, Go, Java, Rust, Docker/Compose (+ auto-wraps `bandit` & `semgrep` if installed) |
+| Static, Taint & Stealth Audit | Windows, Linux, macOS | Working !! Python (AST taint + sinks), JS/TS, PHP, Go, Java, Rust, Docker/Compose, GitHub Actions, Trojan Source / homoglyphs / supply-chain hooks (+ auto-wraps `bandit` & `semgrep` if installed) |
 | Dynamic Crash Hunt | Windows, Linux, macOS | Working. Python (Hypothesis + stress seeds) |
 | Fedora, Arch / AUR | Linux | Not supported yet (OSV doesn't cover them so too bad too bad.) |
 
@@ -57,7 +60,7 @@ Optional extras: if `semgrep` or `bandit` are installed on your `PATH`, `cvng au
 ```bash
 cvng
 ```
-(`cvengine` does the same thing.) Pick **Packages**, **A Project Folder**, **Hunt a Repo**, or **Full Repo Audit** using arrow keys.
+(`cvengine` does the same thing.) Pick **Scan Installed**, **Scan Project Folder**, **Lookup Package**, **Hunt a Repo**, **Full Repo Audit**, or **Settings** (saved to `~/.cvengine.json`) using arrow keys — hit `Esc` anytime to go back or exit.
 
 ### 2. Check a Single PyPI Package
 ```bash
@@ -78,16 +81,17 @@ How it works boiled down:
 
 **Sandbox safety:** Because `hunt` imports and executes target code, it runs inside `firejail`, `docker`, or `podman` (no network, read-only repo mount) plus scrubbed env and POSIX `rlimit` caps. If no sandbox is available, it refuses to run untrusted code on your host. For your own trusted local code, opt in explicitly with `CVENGINE_UNSAFE_HUNT=1 cvng hunt <path>` (Windows PowerShell: `$env:CVENGINE_UNSAFE_HUNT=1; cvng hunt <path>`).
 
-### 4. Full Repo Audit (5-Stage Pipeline)
+### 4. Full Repo Audit (6-Stage Pipeline)
 ```bash
 cvng audit <local-path-or-git-url>
 ```
-Runs 5 stages in one pass:
+Runs 6 stages in one pass:
 1. **Secrets Scan:** Detects private keys, AWS/GitHub/Slack/Stripe/Google keys, JWTs, and hardcoded credentials (masks values and filters placeholders, also if you hardcode any of these I think thats on you gang...)
-2. **Python Taint / Dataflow Analysis:** Tracks untrusted sources (parameters, `request.*`, `sys.argv`, `os.environ`) through variables, string formatting, and `os.path.join`/`Path /` into dangerous sinks (`open`, `subprocess`, `eval`, `pickle`/`yaml`, SQL `.execute`, `requests`, `Markup`, XML, `re.*`), while respecting sanitizers (`os.path.basename`, `commonpath`, `shlex.quote`, `int()`, `html.escape`, `re.escape`). Prints the exact `source -> var -> sink` trace.
-3. **Multi-Language Static Security & Empirical ReDoS Verification:** Audits Python, JS/TS, PHP, Go, Java, Rust, and Docker/Compose files. Any flagged ReDoS regex is empirically timed in an isolated subprocess across growing input lengths to confirm real super-linear backtracking and eliminate false positives.
-4. **Dynamic Crash Hunt:** Runs Hypothesis + stress seeds against Python targets.
-5. **Dependency CVE Check:** Recursively scans all supported lockfiles/manifests in the repo and queries OSV.dev.
+2. **Stealth, Obfuscation & Supply-Chain Scan:** Catches hidden threats normal linters miss — Trojan Source BiDi control chars, zero-width & mixed-script homoglyph identifiers, malicious `setup.py`/`package.json` install hooks, GitHub Actions `${{ github.event.* }}` shell injection, obfuscated `eval`/`\xNN`/`chr()`/`base64 -d | sh`/PowerShell `-enc` payloads, and Discord/Telegram exfil webhooks.
+3. **Python Taint / Dataflow Analysis:** Tracks untrusted sources (parameters, `request.*`, `sys.argv`, `os.environ`) through variables, string formatting, and `os.path.join`/`Path /` into dangerous sinks (`open`, `subprocess`, `eval`, `pickle`/`yaml`, SQL `.execute`, `requests`, `render_template_string`, `redirect`, `Markup`, XML, `re.*`), while respecting sanitizers (`os.path.basename`, `commonpath`, `shlex.quote`, `int()`, `html.escape`, `re.escape`). Prints the exact `source -> var -> sink` trace.
+4. **Multi-Language Static Security & Empirical ReDoS Verification:** Audits Python, JS/TS, PHP, Go, Java, Rust, and Docker/Compose files. Any flagged ReDoS regex is empirically timed in an isolated subprocess across growing input lengths to confirm real super-linear backtracking and eliminate false positives.
+5. **Dynamic Crash Hunt:** Runs Hypothesis + stress seeds against Python targets.
+6. **Dependency CVE Check:** Recursively scans all supported lockfiles/manifests in the repo and queries OSV.dev.
 
 ### 5. Exports & CI Gating Flags
 ```bash
@@ -106,6 +110,10 @@ cvng audit <path-or-url> --fail-on high
 
 # Offline-only audit (skip OSV.dev network lookup)
 cvng audit <path-or-url> --no-deps
+
+# Switch terminal color theme (default: dark; respects NO_COLOR)
+cvng --theme light audit <path-or-url>
+cvng --theme mono audit <path-or-url>
 ```
 
 ## Module Layout
@@ -115,23 +123,26 @@ Everything is kept flat and modular, one file per job, modularity is king:
 | File | What it does |
 |---|---|
 | `cvengine.py` | CLI entrypoint, arg parsing, and top level flow |
-| `menu.py` | Cross-platform arrow-key menus (`questionary`) |
+| `config.py` | Persistent user preferences (`~/.cvengine.json`) |
+| `menu.py` | Cross-platform arrow-key menus (`questionary`), Settings screen, instant `Esc` navigation |
+| `install.py` | Zero-dependency isolated installer (`~/.cvengine`) for macOS, Linux, and Windows |
 | `discover.py` | Plugin registry (`DISCOVERERS`) for installed `pip`, `npm`, `apt`, `rpm` packages |
 | `project.py` | Recursive lockfile/manifest readers (`READERS`) across 7 ecosystems |
 | `osv.py` | Concurrent OSV.dev API client with retries and reachability check |
 | `scoring.py` | CVSS score extraction from OSV advisories |
 | `versions.py` | Fixed-version lookup per ecosystem |
 | `secrets_scan.py` | Offline hardcoded secret and private-key scanner |
+| `stealth.py` | Trojan Source BiDi, homoglyph, supply-chain hook, GitHub Actions injection & obfuscation scanner |
 | `taint.py` | Intraprocedural Python AST taint/dataflow engine with sanitizer awareness |
 | `static_audit.py` | Multi-language static rules (Python, JS/TS, PHP, Go, Java, Rust, Docker) + `bandit`/`semgrep` wrappers |
 | `redos.py` | Isolated subprocess timing verifier for CWE-1333 ReDoS regexes |
 | `hunt.py` | Subprocess-isolated Hypothesis + stress-seed crash hunter (`HUNTERS` registry) |
 | `explain.py` | CWE IDs, computed CVSS 3.1 vectors, root-cause explanations, and fix hints |
-| `audit.py` | Orchestrates the 5-stage audit, git commit metadata, and `--fail-on` thresholds |
+| `audit.py` | Orchestrates the 6-stage audit, git commit metadata, and `--fail-on` thresholds |
 | `export.py` | Markdown, JSON, GHSA/CVE advisory draft, and SARIF 2.1.0 exporters |
-| `display.py` | CVSS RGB color gradient (grey to blood red) and severity labels |
+| `display.py` | WCAG-contrast `dark`/`light`/`mono` themes, `NO_COLOR`, Gothic Crimson/Steel palette, and `[CRIT]` tags |
 | `report.py` | All terminal progress and report formatting |
-| `tests/test_engine.py` | Unit test suite (`unittest`) |
+| `tests/test_engine.py` | Unit test suite (`unittest`, 29 tests) |
 
 ## Running Tests
 
@@ -141,7 +152,7 @@ python3 -m unittest discover -s tests -v
 
 ## Heads up !!!!
 
-- Dependency lookups (`cvng`, `cvng <pkg> <ver>`, and stage 5 of `audit`) need internet for OSV.dev. Use `--no-deps` on `audit` to run 100% offline.
+- Dependency lookups (`cvng`, `cvng <pkg> <ver>`, and stage 6 of `audit`) need internet for OSV.dev. Use `--no-deps` on `audit` to run 100% offline.
 - A crash or static hit isn't automatically a CVE !! Always verify the trust boundary manually before filing any advisory. Don't be a Skiddie that makes someone like Linus rage quit.
 - It's a long term project, expect rough edges while it grows. komt goed ^^
 
