@@ -14,6 +14,7 @@ from project import read_project
 from scoring import top_score
 from secrets_scan import scan_secrets
 from static_audit import SKIP_DIRS as STATIC_SKIP_DIRS, audit_python_static
+from stealth import scan_stealth
 from taint import audit_python_taint
 from versions import fix_version
 
@@ -22,7 +23,7 @@ FAIL_THRESHOLDS = {"low": 0.1, "medium": 4.0, "high": 7.0, "critical": 9.0}
 
 def max_finding_score(result):
     scores = []
-    for key in ("secrets", "taint", "static", "hunt"):
+    for key in ("secrets", "stealth", "taint", "static", "hunt"):
         section = result.get(key) or {}
         for item in section.get("findings", []):
             scores.append(item.score)
@@ -119,18 +120,20 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
     notify("CVEngine ][ resolving target ...")
     repo_path, is_temp = resolve_target(source)
     try:
-        notify("CVEngine ][ scanning secrets, taint, static, and deps ...")
+        notify("CVEngine ][ scanning secrets, stealth, taint, static, and deps ...")
         py_ast_cache = _parse_python_files(repo_path)
 
-        with ThreadPoolExecutor(max_workers=5) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:
             meta_fut = pool.submit(_repo_meta, repo_path)
             secrets_fut = pool.submit(scan_secrets, repo_path)
+            stealth_fut = pool.submit(scan_stealth, repo_path)
             taint_fut = pool.submit(audit_python_taint, repo_path, py_ast_cache)
             static_fut = pool.submit(audit_python_static, repo_path, True, py_ast_cache)
             deps_fut = pool.submit(_audit_deps, repo_path) if check_deps else None
 
             meta = meta_fut.result()
             secret_files, secrets = secrets_fut.result()
+            stealth_files, stealth_findings = stealth_fut.result()
             taint_files, taint_findings = taint_fut.result()
             static_files, raw_static = static_fut.result()
             deps = deps_fut.result() if deps_fut else {"scanned": 0, "findings": [], "note": "skipped"}
@@ -163,6 +166,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
             "remote": meta["remote"],
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             "secrets": {"scanned": secret_files, "findings": secrets},
+            "stealth": {"scanned": stealth_files, "findings": stealth_findings},
             "taint": {"scanned": taint_files, "findings": taint_findings},
             "static": {"scanned": static_files, "findings": static_findings},
             "hunt": {

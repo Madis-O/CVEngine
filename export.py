@@ -9,6 +9,7 @@ SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 
 
 def _serialize(result):
+    stealth = result.get("stealth") or {"scanned": 0, "findings": []}
     taint = result.get("taint") or {"scanned": 0, "findings": []}
     return {
         "target": result["target"],
@@ -18,6 +19,10 @@ def _serialize(result):
         "secrets": {
             "scanned": result["secrets"]["scanned"],
             "findings": [f._asdict() for f in result["secrets"]["findings"]],
+        },
+        "stealth": {
+            "scanned": stealth["scanned"],
+            "findings": [f._asdict() for f in stealth["findings"]],
         },
         "taint": {
             "scanned": taint["scanned"],
@@ -56,11 +61,12 @@ def _sarif_level(score):
 
 def _to_markdown(result):
     secrets = result["secrets"]["findings"]
+    stealth = (result.get("stealth") or {}).get("findings", [])
     taint = (result.get("taint") or {}).get("findings", [])
     static = result["static"]["findings"]
     crashes = result["hunt"]["findings"]
     deps = result["deps"]["findings"]
-    total = len(secrets) + len(taint) + len(static) + len(crashes) + len(deps)
+    total = len(secrets) + len(stealth) + len(taint) + len(static) + len(crashes) + len(deps)
 
     lines = [
         f"# CVEngine Security Audit — `{result['target']}`",
@@ -71,8 +77,8 @@ def _to_markdown(result):
         lines.append(f"**Commit:** `{result['commit']}`  ")
     lines.append(
         f"**Total findings:** {total} "
-        f"({len(secrets)} secrets, {len(taint)} taint/dataflow, {len(static)} static, "
-        f"{len(crashes)} dynamic crashes, {len(deps)} vulnerable deps)"
+        f"({len(secrets)} secrets, {len(stealth)} stealth/supply-chain, {len(taint)} taint/dataflow, "
+        f"{len(static)} static, {len(crashes)} dynamic crashes, {len(deps)} vulnerable deps)"
     )
     lines.append("")
 
@@ -82,6 +88,18 @@ def _to_markdown(result):
         for f in secrets:
             lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}` (`{f.match}`)")
             lines.append(f"  - **CVSS 3.1:** `{f.vector}`")
+            lines.append(f"  - **Cause:** {f.cause}")
+            lines.append(f"  - **Fix:** {f.fix}")
+        lines.append("")
+
+    if stealth:
+        lines.append("## Stealth / Supply-Chain Threats")
+        lines.append("")
+        for f in stealth:
+            lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}`")
+            lines.append(f"  - **CVSS 3.1:** `{f.vector}`")
+            if f.code:
+                lines.append(f"  - **Code:** `{f.code}`")
             lines.append(f"  - **Cause:** {f.cause}")
             lines.append(f"  - **Fix:** {f.fix}")
         lines.append("")
@@ -144,6 +162,22 @@ def _to_markdown(result):
 
 def _advisory_candidates(result):
     items = []
+    for f in (result.get("stealth") or {}).get("findings", []):
+        items.append({
+            "rule": f.rule,
+            "title": f"{f.rule} in {f.file}:{f.line}",
+            "cwe": f.cwe,
+            "score": f.score,
+            "vector": f.vector,
+            "file": f.file,
+            "line": f.line,
+            "location": f"{f.file}:{f.line}",
+            "code": f.code,
+            "trace": "",
+            "repro": "",
+            "cause": f.cause,
+            "fix": f.fix,
+        })
     for f in (result.get("taint") or {}).get("findings", []):
         items.append({
             "rule": f.rule,

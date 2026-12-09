@@ -36,16 +36,18 @@ def hunt_failed(error):
 
 def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None):
     secrets = result["secrets"]["findings"]
+    stealth = (result.get("stealth") or {}).get("findings", [])
     taint = (result.get("taint") or {}).get("findings", [])
     static = result["static"]["findings"]
     crashes = result["hunt"]["findings"]
     deps = result["deps"]["findings"]
-    total = len(secrets) + len(taint) + len(static) + len(crashes) + len(deps)
+    total = len(secrets) + len(stealth) + len(taint) + len(static) + len(crashes) + len(deps)
 
     commit = f" @ {result['commit']}" if result.get("commit") else ""
     print(f"Audit complete for {result['target']}{commit}")
     print(
-        f"  {len(secrets)} secrets | {len(taint)} taint/dataflow | {len(static)} static | "
+        f"  {len(secrets)} secrets | {len(stealth)} stealth/supply-chain | "
+        f"{len(taint)} taint/dataflow | {len(static)} static | "
         f"{len(crashes)} dynamic crashes | {len(deps)} vulnerable deps"
     )
 
@@ -59,6 +61,17 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
             for f in secrets:
                 tag = paint(f"{severity_tag(f.score)} [{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
                 print(f"{tag}  {f.file}:{f.line} ({f.match})")
+                print(f"  cause : {f.cause}")
+                print(f"  fix   : {f.fix}")
+
+        if stealth:
+            print()
+            print(f"=== Stealth / Supply-Chain ({len(stealth)}) ===")
+            for f in stealth:
+                tag = paint(f"{severity_tag(f.score)} [{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
+                print(f"{tag}  {f.file}:{f.line}")
+                if f.code:
+                    print(f"  code  : {f.code}")
                 print(f"  cause : {f.cause}")
                 print(f"  fix   : {f.fix}")
 
