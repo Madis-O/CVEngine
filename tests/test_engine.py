@@ -5,6 +5,7 @@ import unittest
 
 from audit import exceeds_threshold
 from export import build_sarif, export_sarif
+from hunt import HuntError, _build_worker_cmd, _scrubbed_env, hunt_python
 from project import read_project
 from redos import verify_redos
 from secrets_scan import scan_secrets
@@ -248,6 +249,67 @@ class TestStaticSecretsProjectAndSarif(unittest.TestCase):
             with open(out, encoding="utf-8") as h:
                 parsed = json.load(h)
             self.assertEqual(parsed["version"], "2.1.0")
+
+
+class TestHuntEngine(unittest.TestCase):
+    def test_hunt_finds_shrinks_and_dedupes_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = os.path.join(tmp, "fixture_mod.py")
+            with open(fixture, "w", encoding="utf-8") as h:
+                h.write(
+                    "def _boom(n: int):\n"
+                    "    if n >= 5:\n"
+                    "        return 1 / 0\n"
+                    "    return n\n\n"
+                    "def parse_a(n: int):\n"
+                    "    return _boom(n)\n\n"
+                    "def parse_b(n: int):\n"
+                    "    return _boom(n)\n"
+                )
+            tested, findings, skipped = hunt_python(
+                tmp, max_examples=50, sandbox=None, allow_unsafe=True
+            )
+            self.assertEqual(tested, 2)
+            self.assertEqual(skipped, [])
+            self.assertEqual(len(findings), 1)
+            f = findings[0]
+            self.assertEqual(f.exc_type, "ZeroDivisionError")
+            self.assertEqual(f.file, "fixture_mod.py")
+            self.assertEqual(f.line, 3)
+            self.assertTrue(f.repro.endswith("(5)"), f"expected shrunk repro (5), got {f.repro}")
+
+    def test_hunt_fails_loud_without_sandbox(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "m.py"), "w", encoding="utf-8") as h:
+                h.write("def parse_x(s: str):\n    return s\n")
+            old = os.environ.pop("CVENGINE_UNSAFE_HUNT", None)
+            try:
+                with self.assertRaises(HuntError) as ctx:
+                    hunt_python(tmp, sandbox=None, allow_unsafe=False)
+                self.assertEqual(ctx.exception.target, "sandbox")
+                self.assertIn("WARNING", ctx.exception.reason)
+            finally:
+                if old is not None:
+                    os.environ["CVENGINE_UNSAFE_HUNT"] = old
+
+    def test_hunt_scrubbed_env_and_sandbox_cmds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["CVENGINE_TEST_SECRET_TOKEN"] = "super-secret"
+            try:
+                env = _scrubbed_env(tmp)
+            finally:
+                os.environ.pop("CVENGINE_TEST_SECRET_TOKEN", None)
+            self.assertNotIn("CVENGINE_TEST_SECRET_TOKEN", env)
+            self.assertEqual(env["HOME"], tmp)
+
+            fj = _build_worker_cmd("firejail", tmp, tmp, "mod", "fn", 10)
+            self.assertIn("--net=none", fj)
+            self.assertTrue(any(arg.startswith("--read-only=") for arg in fj))
+
+            dk = _build_worker_cmd("docker", tmp, tmp, "mod", "fn", 10)
+            self.assertIn("--network=none", dk)
+            self.assertIn("--read-only", dk)
+            self.assertTrue(any(arg.endswith(":/repo:ro") for arg in dk))
 
 
 if __name__ == "__main__":
