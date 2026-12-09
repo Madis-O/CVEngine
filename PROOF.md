@@ -6,10 +6,10 @@ Dead-honest record of what CVEngine actually catches, what it misses, and what h
 
 | Platform | Status | Notes |
 |---|---|---|
-| **macOS (Apple Silicon M1 Air, Python 3.9.6)** | **Tested live** | All 29 unit tests, 7 real-PTY interactive menu tests, live OSV lookups, live GitHub shallow clones, isolated `install.py`, and all 4 benchmarks below |
-| **Linux (Ubuntu / WSL)** | **Partially tested** | `pip`, `npm`, `apt` discovery tested in WSL Ubuntu; `firejail` / Linux `RLIMIT_AS` paths covered by unit tests |
-| **Windows (10/11)** | **Unit-tested only** | Cross-platform paths, NTSTATUS crash codes, read-only `.git` cleanup, and `install.py` written for Windows; not yet live-tested on bare Windows metal |
-| **Rocky / AlmaLinux (`rpm`)** | **Untested on live VM** | Implemented, needs a real RPM box to confirm |
+| **macOS (Apple Silicon M1 Air, Python 3.9.6 + CI)** | **Tested live + CI** | All 39 unit tests, 7 real-PTY interactive menu tests, live OSV lookups, live GitHub shallow clones, isolated `install.py`, and all benchmarks below |
+| **Linux (Ubuntu CI + WSL)** | **Tested in CI** | Automated GitHub Actions CI (`ubuntu-latest`, Python 3.9 & 3.12) runs full test suite, CLI smoke tests, and self-audit on every push; `apt`/`pip`/`npm` tested in WSL |
+| **Windows (Windows CI)** | **Tested in CI** | Automated GitHub Actions CI (`windows-latest`, Python 3.9 & 3.12) runs full test suite, CLI smoke tests, and self-audit on every push |
+| **Rocky / AlmaLinux (`rpm`)** | **Experimental** | Implemented, needs a live RPM host to verify end-to-end |
 
 ---
 
@@ -201,7 +201,7 @@ Found 41 problems in django 3.0.0
 
 ```text
 $ cvng audit . --no-deps --theme mono
-Audit complete for /Users/madis/Project cunt/CVEngine @ 149a24c
+Audit complete for <repo> @ 149a24c
   0 secrets | 0 stealth/supply-chain | 1 taint/dataflow | 0 static | 0 dynamic crashes | 0 vulnerable deps
 
 === Taint / Dataflow (1) ===
