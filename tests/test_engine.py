@@ -6,7 +6,7 @@ import unittest
 from audit import exceeds_threshold
 from config import DEFAULTS, load_config, reset_config, save_config
 from export import build_sarif, export_sarif
-from hunt import HuntError, _build_worker_cmd, _scrubbed_env, hunt_python
+from hunt import HuntError, _build_worker_cmd, _normalize_git_url, _scrubbed_env, hunt_python, is_git_url
 from project import read_project
 from redos import verify_redos
 from secrets_scan import scan_secrets
@@ -311,6 +311,12 @@ class TestHuntEngine(unittest.TestCase):
             self.assertIn("--network=none", dk)
             self.assertIn("--read-only", dk)
             self.assertTrue(any(arg.endswith(":/repo:ro") for arg in dk))
+
+            self.assertTrue(is_git_url("Https://github.com/Madis-O/CVEngine"))
+            self.assertEqual(
+                _normalize_git_url("Https://github.com/Madis-O/CVEngine"),
+                "https://github.com/Madis-O/CVEngine",
+            )
 
     def test_config_roundtrip_and_reset(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -55,7 +55,15 @@ class HuntError(Exception):
 
 
 def is_git_url(source):
-    return source.startswith(("http://", "https://", "git@", "ssh://")) or source.endswith(".git")
+    lower = source.strip().lower()
+    return lower.startswith(("http://", "https://", "git@", "ssh://")) or lower.endswith(".git")
+
+
+def _normalize_git_url(source):
+    if "://" in source:
+        scheme, rest = source.split("://", 1)
+        return f"{scheme.lower()}://{rest}"
+    return source
 
 
 def _rmtree_force(path):
@@ -83,6 +91,7 @@ def _safe_relpath(path, base):
 def resolve_target(source):
     source = source.strip()
     if is_git_url(source):
+        source = _normalize_git_url(source)
         git = shutil.which("git")
         if git is None:
             raise HuntError(source, "git isn't installed")
