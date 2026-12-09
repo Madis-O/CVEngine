@@ -566,6 +566,136 @@ class TestStealthAndSupplyChain(unittest.TestCase):
             self.assertIn("exfil-webhook", rules)
             self.assertGreaterEqual(len(findings), 5)
 
+    def test_gha_pwn_request_and_env_injection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wf_dir = os.path.join(tmp, ".github", "workflows")
+            os.makedirs(wf_dir)
+            with open(os.path.join(wf_dir, "pr.yml"), "w", encoding="utf-8") as h:
+                h.write(
+                    "on:\n  pull_request_target:\njobs:\n  build:\n    steps:\n"
+                    "      - uses: actions/checkout@v4\n"
+                    "        with:\n"
+                    "          ref: ${{ github.event.pull_request.head.sha }}\n"
+                    "      - run: echo \"TITLE=${{ github.event.pull_request.title }}\" >> $GITHUB_ENV\n"
+                )
+            _, findings = scan_stealth(tmp)
+            rules = {f.rule for f in findings}
+            self.assertIn("gha-pwn-request", rules)
+            self.assertIn("gha-script-injection", rules)
+
+
+class TestModernSecurityAndPrecision(unittest.TestCase):
+    def test_gradle_and_version_catalog_readers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "build.gradle"), "w", encoding="utf-8") as h:
+                h.write(
+                    "dependencies {\n"
+                    "    implementation 'com.google.guava:guava:32.1.3-jre'\n"
+                    "    api(\"org.apache.logging.log4j:log4j-core:2.14.1\")\n"
+                    "    implementation \"com.example:dyn:${myVer}\"\n"
+                    "}\n"
+                )
+            os.makedirs(os.path.join(tmp, "gradle"))
+            with open(os.path.join(tmp, "gradle", "libs.versions.toml"), "w", encoding="utf-8") as h:
+                h.write(
+                    "[versions]\njackson = \"2.15.2\"\n\n"
+                    "[libraries]\n"
+                    "jackson-databind = { group = \"com.fasterxml.jackson.core\", name = \"jackson-databind\", version.ref = \"jackson\" }\n"
+                    "netty = { module = \"io.netty:netty-all\", version = \"4.1.100.Final\" }\n"
+                )
+            pkgs, skipped = read_project(tmp)
+            self.assertIn(("com.google.guava:guava", "32.1.3-jre", "Maven"), pkgs)
+            self.assertIn(("org.apache.logging.log4j:log4j-core", "2.14.1", "Maven"), pkgs)
+            self.assertIn(("com.fasterxml.jackson.core:jackson-databind", "2.15.2", "Maven"), pkgs)
+            self.assertIn(("io.netty:netty-all", "4.1.100.Final", "Maven"), pkgs)
+            self.assertTrue(any(s.name == "com.example:dyn" for s in skipped))
+
+    def test_pem_header_false_positive_and_modern_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "writer.java"), "w", encoding="utf-8") as h:
+                h.write('writer.print("-----BEGIN PRIVATE KEY-----");\nwriter.println();\n')
+            with open(os.path.join(tmp, "real.key"), "w", encoding="utf-8") as h:
+                h.write(
+                    "-----BEGIN " + "PRIVATE KEY-----\n"
+                    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ==\n"
+                    "-----END " + "PRIVATE KEY-----\n"
+                )
+            with open(os.path.join(tmp, "tokens.env"), "w", encoding="utf-8") as h:
+                h.write(
+                    "ANTHROPIC_API_KEY=" + "sk-ant-" + "api03-ABCDEF1234567890abcdef1234567890\n"
+                    "NPM_TOKEN=npm_" + ("a" * 36) + "\n"
+                )
+            _, findings = scan_secrets(tmp)
+            pairs = {(f.file, f.rule) for f in findings}
+            self.assertNotIn(("writer.java", "private-key"), pairs)
+            self.assertIn(("real.key", "private-key"), pairs)
+            self.assertIn(("tokens.env", "anthropic-api-key"), pairs)
+            self.assertIn(("tokens.env", "npm-token"), pairs)
+
+    def test_non_sql_execute_not_flagged_and_ml_deser_flagged(self):
+        code = (
+            "import torch, joblib, numpy as np\n"
+            "def debug_cmd(gdb, cmd):\n"
+            "    return gdb.execute(cmd)\n"
+            "def load_models(path):\n"
+            "    a = torch.load(path)\n"
+            "    b = torch.load(path, weights_only=True)\n"
+            "    c = joblib.load(path)\n"
+            "    d = np.load(path, allow_pickle=True)\n"
+            "    return a, b, c, d\n"
+        )
+        taint_hits = analyze_python_taint_source(code, "ml.py")
+        self.assertFalse(any(h.rule == "sql-injection" for h in taint_hits))
+        deser_lines = {h.line for h in taint_hits if h.rule == "unsafe-deserialize"}
+        self.assertIn(5, deser_lines)
+        self.assertNotIn(6, deser_lines)
+        self.assertIn(7, deser_lines)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "ml.py"), "w", encoding="utf-8") as h:
+                h.write(code)
+            _, static_hits = audit_python_static(tmp, use_external=False)
+            static_lines = {h.line for h in static_hits if h.rule == "unsafe-deserialize"}
+            self.assertEqual(static_lines, {5, 7, 8})
+
+    def test_java_go_zipslip_xxe_sql_and_js_proto_pollution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Java: multiline literal SQL (clean), real var SQL (flagged), guarded XXE (clean), ZipSlip (flagged)
+            with open(os.path.join(tmp, "SafeDb.java"), "w", encoding="utf-8") as h:
+                h.write(
+                    'st.executeQuery("SELECT datname FROM pg_database " +\n'
+                    '    "WHERE datistemplate = false");\n'
+                    'DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();\n'
+                    'dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);\n'
+                )
+            with open(os.path.join(tmp, "VulnZip.java"), "w", encoding="utf-8") as h:
+                h.write(
+                    'import java.util.zip.ZipEntry;\n'
+                    'st.executeQuery("SELECT * FROM users WHERE name = " + user);\n'
+                    'File out = new File(destDir, entry.getName());\n'
+                )
+            # Go: ZipSlip without prefix guard
+            with open(os.path.join(tmp, "unzip.go"), "w", encoding="utf-8") as h:
+                h.write(
+                    'package main\nimport "archive/zip"\n'
+                    'func ex(f *zip.File) string { return filepath.Join(dst, f.Name) }\n'
+                )
+            # JS: Prototype pollution without guard vs guarded
+            with open(os.path.join(tmp, "merge.js"), "w", encoding="utf-8") as h:
+                h.write("const out = _.merge(cfg, req.body);\n")
+            with open(os.path.join(tmp, "safe_merge.js"), "w", encoding="utf-8") as h:
+                h.write("if (key === '__proto__') return;\nconst out = _.merge(cfg, req.body);\n")
+
+            _, findings = audit_python_static(tmp, use_external=False)
+            pairs = {(f.file, f.rule) for f in findings}
+            self.assertNotIn(("SafeDb.java", "sql-injection"), pairs)
+            self.assertNotIn(("SafeDb.java", "xxe-xml"), pairs)
+            self.assertIn(("VulnZip.java", "sql-injection"), pairs)
+            self.assertIn(("VulnZip.java", "archive-extractall"), pairs)
+            self.assertIn(("unzip.go", "archive-extractall"), pairs)
+            self.assertIn(("merge.js", "prototype-pollution"), pairs)
+            self.assertNotIn(("safe_merge.js", "prototype-pollution"), pairs)
+
 
 if __name__ == "__main__":
     unittest.main()

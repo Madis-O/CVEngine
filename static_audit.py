@@ -49,6 +49,9 @@ JS_LINE_RULES = [
     ("open-redirect", re.compile(r"\bres\.redirect\s*\([^)]*\breq\.(?:query|body|params)\b"),
      "Express res.redirect() uses untrusted request input directly (Open Redirect)",
      "Validate redirect targets against an allowlist of relative paths or trusted hosts"),
+    ("prototype-pollution", re.compile(r"(?:\b(?:_|lodash|deepmerge|merge)\.(?:merge|defaultsDeep|set)\s*\([^)]*\breq\.(?:body|query|params)\b|\bextend\s*\(\s*true\s*,[^)]*\breq\.(?:body|query|params)\b|\[\s*(?:key|prop|k)\s*\]\s*\[\s*(?:subkey|key2|k2|p)\s*\]\s*=)"),
+     "Potential JavaScript Prototype Pollution via unsafe deep merge or nested dynamic property write",
+     "Block __proto__, constructor, and prototype keys (or use Object.create(null) / Map) before merging untrusted objects"),
     ("ssrf-request", re.compile(r"\b(?:needle|axios|got|superagent|request|http|https)\.(?:get|post|put|delete|head|request)\s*\(\s*(?!['\"`])|\bfetch\s*\(\s*(?!['\"`])"),
      "Outbound Node.js HTTP request takes a dynamic URL (verify SSRF protection if user-controlled)",
      "Allowlist target hosts/schemes and block resolved private, loopback, and metadata IPs"),
@@ -112,10 +115,21 @@ JAVA_LINE_RULES = [
     ("sql-injection", re.compile(r'(?i)\.(?:executeQuery|executeUpdate|execute)\s*\(\s*"[^"]*(?:SELECT|INSERT|UPDATE|DELETE)[^"]*"\s*\+'),
      "Java SQL query built via string concatenation",
      "Use PreparedStatement with ? parameter placeholders"),
-    ("xxe-xml", re.compile(r"DocumentBuilderFactory\.newInstance\s*\(\s*\)"),
-     "Java XML parser instantiated (verify XXE / disallow-doctype-decl is set)",
-     "Set feature http://apache.org/xml/features/disallow-doctype-decl to true"),
+    ("xxe-xml", re.compile(r"(?:DocumentBuilderFactory|SAXParserFactory|XMLInputFactory)\.newInstance\s*\(\s*\)"),
+     "Java XML parser instantiated without XXE / DTD protections in file",
+     "Set http://apache.org/xml/features/disallow-doctype-decl to true (or disable external entities/DTDs)"),
+    ("archive-extractall", re.compile(r"(?:new\s+File\s*\([^;\n]*\.getName\s*\(\s*\)|Paths\.get\s*\([^;\n]*\.getName\s*\(\s*\)|\.resolve\s*\([^;\n]*\.getName\s*\(\s*\))"),
+     "Java archive entry name joined directly into file path without canonical containment check (Zip Slip)",
+     "Verify target.getCanonicalPath().startsWith(destDir.getCanonicalPath() + File.separator) before writing"),
 ]
+
+JAVA_XXE_GUARD = re.compile(r"disallow-doctype-decl|ACCESS_EXTERNAL_DTD|IS_SUPPORTING_EXTERNAL_ENTITIES|SUPPORT_DTD")
+JAVA_ZIP_ENTRY = re.compile(r"\b(?:ZipEntry|JarEntry|TarArchiveEntry|ZipInputStream)\b")
+JAVA_ZIP_GUARD = re.compile(r"getCanonicalPath|getCanonicalFile|\.normalize\s*\(\s*\)")
+GO_ARCHIVE_IMPORT = re.compile(r'"archive/(?:zip|tar)"')
+GO_ZIP_SINK = re.compile(r"filepath\.Join\s*\([^)]*\.(?:Name)\b")
+GO_ZIP_GUARD = re.compile(r"strings\.HasPrefix|filepath\.Rel")
+JS_PROTO_GUARD = re.compile(r"__proto__|Object\.hasOwn|hasOwnProperty")
 
 RUST_LINE_RULES = [
     ("tls-no-verify", re.compile(r"danger_accept_invalid_certs\s*\(\s*true\s*\)"),
@@ -268,12 +282,30 @@ def _audit_ast(tree, rel_path, lines):
                     "Dynamic template string passed to render_template_string() (Server-Side Template Injection)",
                     "Use render_template() with a static template file and pass user data as template variables",
                 )
-            elif name in ("pickle.loads", "pickle.load", "cPickle.loads", "cPickle.load", "marshal.loads", "shelve.open"):
+            elif name in (
+                "pickle.loads", "pickle.load", "cPickle.loads", "cPickle.load",
+                "marshal.loads", "shelve.open", "joblib.load",
+                "dill.loads", "dill.load", "cloudpickle.loads", "cloudpickle.load",
+            ):
                 add(
                     "unsafe-deserialize",
                     node.lineno,
                     f"Unsafe deserialization via {name}() allows arbitrary code execution",
-                    "Use JSON or a safe schema-validated format instead of pickle/marshal",
+                    "Use safetensors, JSON, or a safe schema-validated format instead of pickle-based loaders",
+                )
+            elif name == "torch.load" and not _is_const_bool(_kwarg(node, "weights_only"), True):
+                add(
+                    "unsafe-deserialize",
+                    node.lineno,
+                    "torch.load() without weights_only=True uses pickle and allows RCE on untrusted model weights",
+                    "Pass weights_only=True to torch.load() or migrate model checkpoints to safetensors",
+                )
+            elif name in ("numpy.load", "np.load") and _is_const_bool(_kwarg(node, "allow_pickle"), True):
+                add(
+                    "unsafe-deserialize",
+                    node.lineno,
+                    f"{name}(allow_pickle=True) executes arbitrary pickle payloads when loading untrusted .npy/.npz files",
+                    "Keep allow_pickle=False (default) when loading untrusted array files",
                 )
             elif name in ("yaml.load", "yaml.unsafe_load"):
                 loader = _kwarg(node, "Loader")
@@ -333,13 +365,14 @@ def _audit_ast(tree, rel_path, lines):
                     "tempfile.mktemp() is vulnerable to race conditions (TOCTOU)",
                     "Use tempfile.NamedTemporaryFile() or tempfile.mkstemp()",
                 )
-            elif name.endswith(".extractall") and _kwarg(node, "filter") is None:
-                add(
-                    "archive-extractall",
-                    node.lineno,
-                    f"{name}() without path validation/filter (potential ZipSlip / TarSlip path traversal)",
-                    "Validate archive member paths stay inside destination dir (or pass filter='data' in Python 3.12+)",
-                )
+            elif (name.endswith(".extractall") or name.endswith(".extract")) and _kwarg(node, "filter") is None:
+                if name.endswith(".extractall") or any(tok in name.lower() for tok in ("tar", "zip", "archive")):
+                    add(
+                        "archive-extractall",
+                        node.lineno,
+                        f"{name}() without path validation/filter (potential ZipSlip / TarSlip path traversal)",
+                        "Validate archive member paths stay inside destination dir (or pass filter='data' in Python 3.12+)",
+                    )
             elif name == "shutil.unpack_archive":
                 add(
                     "archive-extractall",
@@ -437,6 +470,8 @@ def _audit_ast(tree, rel_path, lines):
 
 def _audit_js_file(rel_path, lines):
     findings = []
+    full_text = "".join(lines)
+    has_proto_guard = bool(JS_PROTO_GUARD.search(full_text))
     in_block = False
     for lineno, line in enumerate(lines, 1):
         stripped = line.strip()
@@ -451,6 +486,8 @@ def _audit_js_file(rel_path, lines):
         if stripped.startswith(("//", "*")):
             continue
         for rule, regex, cause, fix in JS_LINE_RULES:
+            if rule == "prototype-pollution" and has_proto_guard:
+                continue
             if regex.search(line):
                 findings.append(_make_finding(rule, rel_path, lineno, stripped, cause, fix))
         for regex in (JS_REGEX_LIT, JS_NEW_REGEXP):
@@ -487,7 +524,58 @@ def _audit_line_rules(rel_path, lines, rules, comment_prefixes=("//",)):
 
 
 def _audit_go_file(rel_path, lines):
-    return _audit_line_rules(rel_path, lines, GO_LINE_RULES, ("//",))
+    findings = _audit_line_rules(rel_path, lines, GO_LINE_RULES, ("//",))
+    full_text = "".join(lines)
+    if GO_ARCHIVE_IMPORT.search(full_text) and not GO_ZIP_GUARD.search(full_text):
+        for lineno, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if stripped.startswith("//"):
+                continue
+            if GO_ZIP_SINK.search(line):
+                findings.append(_make_finding(
+                    "archive-extractall",
+                    rel_path,
+                    lineno,
+                    stripped,
+                    "Go archive member name joined via filepath.Join() without prefix/Rel traversal check (Zip/Tar Slip)",
+                    "Clean the joined path and verify strings.HasPrefix(dest, filepath.Clean(base)+string(os.PathSeparator))",
+                ))
+    return findings
+
+
+def _is_java_literal_concat(lines, idx, line):
+    after_plus = line.split("+", 1)[1].strip() if "+" in line else ""
+    if after_plus.startswith('"'):
+        return "+" not in after_plus[1:]
+    if not after_plus:
+        for nxt in lines[idx:idx + 3]:
+            s = nxt.strip()
+            if not s or s.startswith("//"):
+                continue
+            return s.startswith('"') and not re.search(r'"\s*\+\s*[A-Za-z_]', s)
+    return False
+
+
+def _audit_java_file(rel_path, lines):
+    findings = []
+    full_text = "".join(lines)
+    has_xxe_guard = bool(JAVA_XXE_GUARD.search(full_text))
+    is_zip_file = bool(JAVA_ZIP_ENTRY.search(full_text))
+    has_zip_guard = bool(JAVA_ZIP_GUARD.search(full_text))
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if any(stripped.startswith(p) for p in ("//", "/*", "*")):
+            continue
+        for rule, regex, cause, fix in JAVA_LINE_RULES:
+            if rule == "xxe-xml" and has_xxe_guard:
+                continue
+            if rule == "archive-extractall" and (not is_zip_file or has_zip_guard):
+                continue
+            if regex.search(line):
+                if rule == "sql-injection" and _is_java_literal_concat(lines, lineno, line):
+                    continue
+                findings.append(_make_finding(rule, rel_path, lineno, stripped, cause, fix))
+    return findings
 
 
 def _safe_rel(raw_file, repo_path):
@@ -649,7 +737,7 @@ def audit_python_static(repo_path, use_external=True, py_ast_cache=None):
                 except OSError:
                     continue
                 scanned += 1
-                findings.extend(_audit_line_rules(rel_path, lines, JAVA_LINE_RULES, ("//", "/*", "*")))
+                findings.extend(_audit_java_file(rel_path, lines))
             elif filename.endswith(".rs"):
                 try:
                     with open(full_path, encoding="utf-8", errors="replace") as handle:

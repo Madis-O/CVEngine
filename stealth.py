@@ -46,12 +46,19 @@ PY_SUSPICIOUS_IMPORT = re.compile(r"""__import__\(\s*['"](?:os|subprocess|socket
 NPM_HOOKS = ("preinstall", "install", "postinstall", "prepare", "preuninstall")
 NPM_RISKY_CMD = re.compile(r"(?:\bcurl\b|\bwget\b|\bbase64\b|\bpowershell\b|\bpwsh\b|\bnc\b|\bncat\b|node\s+-e\b|python[3]?\s+-c\b|/dev/tcp/)", re.IGNORECASE)
 
-# GitHub Actions untrusted expression injection inside run: blocks
+# GitHub Actions untrusted expression injection & Pwn Request patterns
 GHA_UNTRUSTED_EXPR = re.compile(
     r"\$\{\{\s*github\.event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label))|"
     r"comment\.body|review\.body|review_comment\.body|discussion\.(?:title|body)|"
     r"commits\[\d+\]\.(?:message|author\.(?:name|email))|head_commit\.message)|"
     r"\$\{\{\s*github\.head_ref\s*\}\}"
+)
+GHA_PR_TARGET = re.compile(r"\bpull_request_target\b")
+GHA_UNTRUSTED_CHECKOUT = re.compile(
+    r"ref\s*:\s*['\"]?\$\{\{\s*(?:github\.event\.pull_request\.head\.(?:sha|ref)|github\.head_ref)\s*\}\}"
+)
+GHA_ENV_INJECT = re.compile(
+    r"\$\{\{\s*(?:github\.event\.|github\.head_ref|inputs\.)[^}]+\}\}[^\n]*>>\s*\"?\$\{?GITHUB_(?:ENV|PATH)\}?"
 )
 
 SETUP_DANGEROUS_CALLS = {
@@ -130,6 +137,8 @@ def _scan_package_json_hooks(rel_path, text):
 
 def _scan_github_workflow(rel_path, lines):
     findings = []
+    full_text = "\n".join(lines)
+    has_pr_target = bool(GHA_PR_TARGET.search(full_text))
     in_run_block = False
     run_indent = 0
     for lineno, raw in enumerate(lines, 1):
@@ -140,11 +149,30 @@ def _scan_github_workflow(rel_path, lines):
         if in_run_block and indent <= run_indent:
             in_run_block = False
 
+        if has_pr_target and GHA_UNTRUSTED_CHECKOUT.search(stripped):
+            findings.append(_make(
+                "gha-pwn-request",
+                rel_path,
+                lineno,
+                stripped,
+                "GitHub Actions Pwn Request: pull_request_target workflow checks out untrusted PR head code with write/secrets context",
+                "Never checkout PR head code inside pull_request_target; use pull_request trigger or isolate untrusted code in an unprivileged workflow",
+            ))
+
         if re.match(r"^(?:-\s+)?run\s*:", stripped):
             after = stripped.split(":", 1)[1].strip()
             if after in ("|", ">", "|-", ">-"):
                 in_run_block = True
                 run_indent = indent
+            elif GHA_ENV_INJECT.search(after):
+                findings.append(_make(
+                    "gha-script-injection",
+                    rel_path,
+                    lineno,
+                    stripped,
+                    "Untrusted GitHub workflow value appended directly to GITHUB_ENV/GITHUB_PATH (env injection -> RCE)",
+                    "Validate/sanitize values and use multiline EOF delimiters with an env: variable instead of direct ${{ ... }}",
+                ))
             elif GHA_UNTRUSTED_EXPR.search(after):
                 findings.append(_make(
                     "gha-script-injection",
@@ -156,7 +184,16 @@ def _scan_github_workflow(rel_path, lines):
                 ))
             continue
 
-        if in_run_block and GHA_UNTRUSTED_EXPR.search(stripped):
+        if in_run_block and GHA_ENV_INJECT.search(stripped):
+            findings.append(_make(
+                "gha-script-injection",
+                rel_path,
+                lineno,
+                stripped,
+                "Untrusted GitHub workflow value appended directly to GITHUB_ENV/GITHUB_PATH (env injection -> RCE)",
+                "Pass via env: and sanitize newlines before writing to GITHUB_ENV or GITHUB_PATH",
+            ))
+        elif in_run_block and GHA_UNTRUSTED_EXPR.search(stripped):
             findings.append(_make(
                 "gha-script-injection",
                 rel_path,
