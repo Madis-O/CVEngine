@@ -111,16 +111,21 @@ def _walk_stmts(
                 sink_summaries, return_summaries, safe_xml_aliases,
                 lambdas, current_func, building_summaries, aliases,
             )
+            still_lit = head = False
             if isinstance(stmt.target, ast.Name):
                 still_lit = env.get(f"__lit__:{stmt.target.id}") and _is_lit_expr(stmt.value, env)
+                head = env.get(f"__head__:{stmt.target.id}") and isinstance(stmt.op, ast.Add)
                 _forget_facts(env, stmt.target.id)
-                if still_lit:
-                    env[f"__lit__:{stmt.target.id}"] = True
             t1 = _expr_taint(stmt.target, env, return_summaries, lambdas, aliases)
             t2 = _expr_taint(stmt.value, env, return_summaries, lambdas, aliases)
             trace, kinds = _merge_taint([t1, t2])
             if trace:
                 _assign_target(stmt.target, None, trace, kinds, env, lambdas, stmt.lineno, return_summaries, aliases)
+            # restore after the assign, it wipes facts. Appending keeps the head, appending literals keeps it literal.
+            if still_lit:
+                env[f"__lit__:{stmt.target.id}"] = True
+            if head:
+                env[f"__head__:{stmt.target.id}"] = True
         elif isinstance(stmt, ast.Return):
             if stmt.value is not None:
                 _scan_expr_calls(
@@ -353,6 +358,7 @@ def _walk_stmts(
                 exit_envs.append(try_env)
 
             handler_base = _join_envs([pre_env, try_env] + snaps)
+            handler_ends = []
             for handler in stmt.handlers:
                 h_env = dict(handler_base)
                 _walk_stmts(
@@ -360,6 +366,7 @@ def _walk_stmts(
                     sink_summaries, return_summaries, return_collector, safe_xml_aliases,
                     dict(try_lams), current_func, building_summaries, aliases, is_web_route,
                 )
+                handler_ends.append(h_env)
                 if not _block_exits(handler.body):
                     exit_envs.append(h_env)
             if exit_envs:
@@ -368,9 +375,18 @@ def _walk_stmts(
                 env.update(merged)
                 lambdas.update(try_lams)
             if stmt.finalbody:
+                # finally runs on EVERY way out (normal exit, return/raise mid-try, raise in a handler),
+                # so check its sinks against all of them, not just the normal path
+                fin_env = _join_envs(exit_envs + handler_ends + [handler_base])
                 _walk_stmts(
-                    stmt.finalbody, env, rel_path, lines, findings,
+                    stmt.finalbody, fin_env, rel_path, lines, findings,
                     sink_summaries, return_summaries, return_collector, safe_xml_aliases,
+                    dict(lambdas), current_func, building_summaries, aliases, is_web_route,
+                )
+                # then its effects carry on along the normal path
+                _walk_stmts(
+                    stmt.finalbody, env, rel_path, lines, [],
+                    sink_summaries, return_summaries, None, safe_xml_aliases,
                     lambdas, current_func, building_summaries, aliases, is_web_route,
                 )
         elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
@@ -419,6 +435,9 @@ def _walk_stmts(
                 nested_env[arg.arg] = ([f"param '{arg.arg}' (L{stmt.lineno})"], ALL_KINDS)
             nested_env.update(_escape_sets(stmt))
             nested_env["__meta__:static_route"] = _static_route(stmt)
+            # a nested def has its own loops and trys, it must not feed the outer ones
+            for k in ("__meta__:trysnaps", "__meta__:breaks", "__meta__:conts"):
+                nested_env.pop(k, None)
             _walk_stmts(
                 stmt.body, nested_env, rel_path, lines, findings,
                 sink_summaries, return_summaries, None, safe_xml_aliases,

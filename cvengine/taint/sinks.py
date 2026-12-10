@@ -22,7 +22,8 @@ from cvengine.taint.common import (
     _shell_flag_cmd_arg,
     resolve_call_name,
 )
-from cvengine.taint.consts import _is_lit_expr
+from cvengine.taint.consts import _has_lit_head, _is_lit_expr
+from cvengine.taint.guards import FULL_SANITIZERS, KIND_SANITIZERS
 from cvengine.taint.flow import _bind_lambda_env, _expr_taint
 
 
@@ -135,13 +136,48 @@ def _note_sink_proof(findings, rel_path, node, rule, arg, trace, kinds, kind, en
     names = {n.id for n in ast.walk(arg) if isinstance(n, ast.Name)}
     scope_esc = env.get("__meta__:scope_escaped", ALL_NAMES)
     trusted = not any(n in scope_esc for n in names)
-    ok = _is_lit_expr(arg, env)
-    sanitized = bool(trace) and kind not in kinds
-    guarded = isinstance(arg, ast.Name) and kind in env.get(f"__valid__:{arg.id}", ())
-    proven = trusted and (ok or sanitized or guarded)
+    if _is_lit_expr(arg, env):
+        proven = trusted
+    else:
+        # Every piece has to be safe on its own. One unknown piece (db row, socket) kills the proof.
+        pieces = _proof_pieces(arg)
+        proven = trusted and all(_piece_proven(p, kind, env, p is arg) for p in pieces)
+        if kind == "shell" and not _has_lit_head(arg, env):
+            proven = False  # clean chars or quoted, user input still picks the program
     findings.append(TaintFinding(
         SINK_PROVEN if proven else SINK_UNPROVEN, "", "", rel_path, node.lineno, "", 0, "", rule, "",
     ))
+
+
+def _proof_pieces(arg):
+    """Split a string build into its parts: a + b, f'..{x}..', '%s %s' % (a, b)."""
+    if isinstance(arg, ast.BinOp) and isinstance(arg.op, (ast.Add, ast.Mod)):
+        return _proof_pieces(arg.left) + _proof_pieces(arg.right)
+    if isinstance(arg, ast.JoinedStr):
+        out = []
+        for v in arg.values:
+            out += _proof_pieces(v.value) if isinstance(v, ast.FormattedValue) else [v]
+        return out
+    if isinstance(arg, ast.Tuple):
+        return [p for e in arg.elts for p in _proof_pieces(e)]
+    return [arg]
+
+
+def _piece_proven(piece, kind, env, whole):
+    if _is_lit_expr(piece, env):
+        return True
+    if isinstance(piece, ast.Name):
+        valid = env.get(f"__valid__:{piece.id}", ())
+        if kind == "code" and "qlit" in valid and not whole:
+            return False  # a quoted literal is only harmless as the entire eval arg
+        if kind in valid:
+            return True
+        trace, kinds = env.get(piece.id, (None, frozenset()))
+        return bool(trace) and kind not in kinds  # user input a sanitizer stripped this kind from
+    if isinstance(piece, ast.Call):
+        name = _call_name(piece) or ""
+        return name in FULL_SANITIZERS or KIND_SANITIZERS.get(name) == kind
+    return False
 
 
 def _split_proven(findings):
@@ -592,7 +628,8 @@ def _check_sink_call(
         xpath_arg = _arg_or_kw(node, 1, "path")
     if xpath_arg is not None:
         trace, kinds = _expr_taint(xpath_arg, env, return_summaries, lambdas, aliases)
-        if trace and "xpath" in kinds:
+        # a quote-neutered value used bare (no quote pair around it) is still injectable
+        if trace and ("xpath" in kinds or any(k.startswith("xq") for k in kinds)):
             record(
                 "xpath-injection",
                 trace,

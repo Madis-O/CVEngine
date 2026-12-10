@@ -170,6 +170,35 @@ def _const_pattern_hits(pat, subject):
     return None
 
 
+def _has_lit_head(expr, env):
+    """Does the string this builds start with fixed text? Then user input can't pick the program a shell runs."""
+    while isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+        if isinstance(expr.op, ast.Mod):
+            expr = expr.left
+            if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+                return bool(expr.value.split("%", 1)[0].strip())
+            return False
+        expr = expr.left
+    if isinstance(expr, ast.JoinedStr):
+        if not expr.values:
+            return False
+        first = expr.values[0]
+        return _has_lit_head(first.value if isinstance(first, ast.FormattedValue) else first, env)
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return bool(expr.value.strip())
+    if isinstance(expr, ast.Name):
+        return bool(env.get(f"__head__:{expr.id}") or env.get(f"__lit__:{expr.id}"))
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "format"
+        and isinstance(expr.func.value, ast.Constant)
+        and isinstance(expr.func.value.value, str)
+    ):
+        return bool(expr.func.value.value.split("{", 1)[0].strip())
+    return False
+
+
 def _is_lit_expr(expr, env, depth=0):
     """True when every possible value is built only from literals/constants (dev-written, not user-supplied).
     Weaker than a constant: 'cmd /c ' on Windows vs 'sh -c ' elsewhere is still all literals."""

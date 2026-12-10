@@ -4,6 +4,7 @@ import ast
 import os
 
 from cvengine.taint.common import (
+    XPATH_QUOTE_MARK,
     EXPLICIT_CLEAN,
     SHELL_BINARIES,
     SHELL_EXEC_FLAGS,
@@ -20,7 +21,7 @@ from cvengine.taint.common import (
     xxe_feature_toggle,
 )
 from cvengine.taint.sources import _is_request_source
-from cvengine.taint.consts import _argv_slot, _eval_const_expr, _is_lit_expr, _join_argv
+from cvengine.taint.consts import _argv_slot, _eval_const_expr, _has_lit_head, _is_lit_expr, _join_argv
 from cvengine.taint.guards import FULL_SANITIZERS, KIND_SANITIZERS, _forget_facts
 
 
@@ -45,7 +46,7 @@ def _join_envs(envs):
             if all(k in e for e in envs):
                 merged[k] = frozenset.intersection(*[e[k] for e in envs])
             continue
-        if k.startswith("__lit__:"):
+        if k.startswith(("__lit__:", "__head__:")):
             if all(e.get(k) for e in envs):
                 merged[k] = True
             continue
@@ -166,10 +167,19 @@ def _expr_taint(expr, env, return_summaries=None, lambdas=None, aliases=None):
         return env.get(expr.id, (None, frozenset()))
 
     if isinstance(expr, ast.JoinedStr):
-        parts = [_expr_taint(v.value, env, return_summaries, lambdas, aliases) for v in expr.values if isinstance(v, ast.FormattedValue)]
-        return _merge_taint(parts)
+        vals = expr.values
+        return _merge_taint([
+            _seat_xpath_quote(_expr_taint(v.value, env, return_summaries, lambdas, aliases), vals, i)
+            for i, v in enumerate(vals) if isinstance(v, ast.FormattedValue)
+        ])
 
     if isinstance(expr, ast.BinOp):
+        if isinstance(expr.op, ast.Add):
+            pieces = _add_pieces(expr)
+            return _merge_taint([
+                _seat_xpath_quote(_expr_taint(p, env, return_summaries, lambdas, aliases), pieces, i)
+                for i, p in enumerate(pieces) if not (isinstance(p, ast.Constant) and isinstance(p.value, str))
+            ])
         return _merge_taint([
             _expr_taint(expr.left, env, return_summaries, lambdas, aliases),
             _expr_taint(expr.right, env, return_summaries, lambdas, aliases),
@@ -343,8 +353,9 @@ def _expr_taint(expr, env, return_summaries=None, lambdas=None, aliases=None):
             and expr.args[0].value in ("'", '"')
             and expr.args[0].value not in expr.args[1].value
         ):
-            # every quote swapped for something quote-free (&apos;) -> can't break an XPath literal
+            # every quote swapped for something quote-free (&apos;) -> can't break an XPath literal in THAT quote
             cleared = "xpath"
+            kinds = kinds | {XPATH_QUOTE_MARK[expr.args[0].value]}
         if not cleared and isinstance(expr.func, ast.Attribute):
             if expr.func.attr in ("glob", "rglob", "iterdir"):
                 cleared = "path"
@@ -361,6 +372,28 @@ def _expr_taint(expr, env, return_summaries=None, lambdas=None, aliases=None):
         return trace, kinds
 
     return None, frozenset()
+
+
+def _add_pieces(expr):
+    """a + 'b' + c -> [a, 'b', c]"""
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return _add_pieces(expr.left) + _add_pieces(expr.right)
+    return [expr]
+
+
+def _seat_xpath_quote(taint, pieces, i):
+    """A quote-neutered value only stays XPath-clean sitting right inside that same quote pair."""
+    trace, kinds = taint
+    marks = {m for m in kinds if m.startswith("xq")}
+    if not trace or not marks:
+        return taint
+    before = pieces[i - 1] if i > 0 else None
+    after = pieces[i + 1] if i + 1 < len(pieces) else None
+    before = before.value if isinstance(before, ast.Constant) and isinstance(before.value, str) else ""
+    after = after.value if isinstance(after, ast.Constant) and isinstance(after.value, str) else ""
+    seated = any(m in marks and before.endswith(q) and after.startswith(q) for q, m in XPATH_QUOTE_MARK.items())
+    kinds = kinds - marks
+    return trace, (kinds if seated else kinds | {"xpath"})
 
 
 def _is_direct_path_passthrough(stmt_value):
@@ -575,6 +608,8 @@ def _record_value_metadata(var_key, value_node, env, aliases=None):
         return
     if _is_lit_expr(value_node, env):
         env[f"__lit__:{var_key}"] = True
+    if _has_lit_head(value_node, env):
+        env[f"__head__:{var_key}"] = True
     if isinstance(value_node, (ast.List, ast.Tuple)) and not any(isinstance(e, ast.Starred) for e in value_node.elts):
         env[f"__argv__:{var_key}"] = tuple(_argv_entry(e, env, aliases=aliases) for e in value_node.elts)
     ok, cval = _eval_const_expr(value_node, env)

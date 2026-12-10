@@ -260,7 +260,10 @@ def _lookup_summaries(cname, summaries):
 
 
 def _file_meta(tree):
-    """Per-file facts sinks need: does this file talk LDAP at all."""
+    """Per-file facts sinks need: does this file talk LDAP at all. Cached on the tree, it's asked once per function."""
+    cached = getattr(tree, "_cvengine_meta", None)
+    if cached is not None:
+        return cached
     uses_ldap = False
     for node in ast.walk(tree):
         mods = []
@@ -271,7 +274,13 @@ def _file_meta(tree):
         if any(m.split(".")[0] in ("ldap", "ldap3") for m in mods):
             uses_ldap = True
             break
-    return {"__meta__:ldap": uses_ldap}
+    tree._cvengine_meta = {"__meta__:ldap": uses_ldap}
+    return tree._cvengine_meta
+
+
+# A value with every ' (or ") swapped out can't break out of '...' (or "..."), and nowhere else.
+# Flow marks it with one of these and only clears "xpath" once it's seen sitting inside that quote pair.
+XPATH_QUOTE_MARK = {"'": "xq'", '"': 'xq"'}
 
 
 SHELL_BINARIES = {"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}

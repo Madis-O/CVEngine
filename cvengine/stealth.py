@@ -101,6 +101,8 @@ HOOK_SCRIPT_RISKY = re.compile(
 
 # GuardDog-style two-punch behavioral exfiltration correlation
 EXFIL_SOURCE_RE = re.compile(r"(?:os\.environ|process\.env\.GITHUB_|process\.env\.AWS_|/\.ssh/|/\.aws/credentials|/etc/passwd)")
+# Credential files only ever show up as string paths, so these get matched on the raw text
+EXFIL_CRED_PATH_RE = re.compile(r"(?:/\.ssh/|/\.aws/credentials|/etc/passwd)")
 EXFIL_ENCODE_RE = re.compile(r"(?:base64\.b64encode|Buffer\.from\([^)]*\)\.toString\(\s*['\"](?:base64|hex)['\"]|btoa\s*\()")
 EXFIL_NETWORK_RE = re.compile(r"(?:requests\.post|urllib\.request\.urlopen|https?\.request|fetch\s*\(|socket\.create_connection|\.connect\s*\()")
 
@@ -1039,7 +1041,7 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings, py_tree=None):
     if not is_test and ext in (".py", ".js", ".ts", ".mjs", ".cjs") and any(h in text for h in EXFIL_SOURCE_HINTS):
         # Python: only real code counts, not names sitting in strings/comments (sink tables, docs, linters)
         code = _py_code_only(text) if ext == ".py" else text
-        src_m = EXFIL_SOURCE_RE.search(code)
+        src_m = EXFIL_SOURCE_RE.search(code) or EXFIL_CRED_PATH_RE.search(text)
         if src_m and EXFIL_ENCODE_RE.search(code):
             net_m = EXFIL_NETWORK_RE.search(code)
             if net_m:
@@ -1185,6 +1187,8 @@ def _py_code_only(text):
     for tok in toks:
         if tok.type not in (tokenize.STRING, tokenize.COMMENT) and tok.type != getattr(tokenize, "FSTRING_MIDDLE", -1):
             continue
+        if tok.type == tokenize.STRING and "f" in tok.string.split(tok.string[-1], 1)[0].lower():
+            continue  # pre-3.12 an f-string is one STRING token, keep it or {os.environ} inside goes blind
         (sr, sc), (er, ec) = tok.start, tok.end
         a = starts[sr - 1] + sc
         b = starts[er - 1] + ec

@@ -2,7 +2,7 @@
 # What makes tainted input safe: escapers, casts, allowlist checks, early-return guards.
 import ast
 
-from cvengine.taint.common import _attr_key, _call_name
+from cvengine.taint.common import XPATH_QUOTE_MARK, _attr_key, _call_name
 
 
 FULL_SANITIZERS = {"int", "float", "bool", "len", "uuid.UUID", "UUID"}
@@ -141,11 +141,11 @@ def _validated_kinds(test, truth):
         if fact == "charset":
             out[var] = out.get(var, frozenset()) | CHARSET_CLEARED
         elif fact == "noquote":
-            # XPath 1.0 literals have no escapes, no quote = can't leave the '...' it's dropped into
-            out[var] = out.get(var, frozenset()) | {"xpath"}
+            # XPath 1.0 literals have no escapes, so no ' means it can't leave a '...'. Only a '...' though.
+            out[var] = out.get(var, frozenset()) | {"xpath", XPATH_QUOTE_MARK[q]}
         elif fact == "startswith" and ("endswith", var, q) in facts and ("noinner", var, q) in facts:
-            # 'abc' with no quote inside can only ever eval to a plain string
-            out[var] = out.get(var, frozenset()) | {"code"}
+            # 'abc' with no quote inside evals to a plain string. Only as the WHOLE eval arg: f'f{q}' is an f-string.
+            out[var] = out.get(var, frozenset()) | {"code", "qlit"}
     return out
 
 
@@ -156,7 +156,8 @@ def _apply_validated(env, cleared):
         if var in env:
             t, k = env[var]
             if t is not None:
-                env[var] = (t, k - kinds)
+                marks = {m for m in kinds if m.startswith("xq")}
+                env[var] = (t, (k - kinds) | marks)
 
 
 def _guarded_url_vars(test_node, env):
@@ -174,5 +175,5 @@ def _guarded_url_vars(test_node, env):
 
 
 def _forget_facts(env, var_key):
-    for pfx in ("__const__:", "__valid__:", "__lit__:", "__argv__:", "__xxe_on__:"):
+    for pfx in ("__const__:", "__valid__:", "__lit__:", "__head__:", "__argv__:", "__xxe_on__:"):
         env.pop(pfx + var_key, None)
