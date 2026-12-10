@@ -2,17 +2,18 @@
 
 [![CI](https://github.com/Madis-O/CVEngine/actions/workflows/ci.yml/badge.svg)](https://github.com/Madis-O/CVEngine/actions/workflows/ci.yml)
 
-Started as a small CLI tool for sysadmins and homelabbers to check installed packages against known CVEs. It grew into a full repository security auditor: secrets and entropy scanning, supply-chain and obfuscation checks, cross-file Python and JS/TS taint tracing, multi-language static analysis, verified ReDoS, sandboxed crash hunting, git history archaeology, and lockfile CVE lookups. Exports clean Markdown, JSON, SARIF 2.1.0, and GHSA/CVE drafts ready for tickets or CI.
+Started as a small CLI tool for sysadmins and homelabbers to check installed packages against known CVEs. It grew into a full repository security auditor: secrets and entropy scanning, stealth/supply-chain and GitHub Actions checks, AI agent and MCP security auditing, cross-file Python and JS/TS taint tracing, web/API auth outlier detection, multi-language static analysis, Kubernetes and Terraform IaC checks, verified ReDoS, sandboxed crash hunting, git history archaeology, and reachability-tagged lockfile CVE lookups. Exports clean Markdown, JSON, SARIF 2.1.0, CycloneDX 1.5 SBOMs, and GHSA/CVE drafts ready for tickets or CI.
 
 Want raw terminal output instead of claims? Check **[PROOF.md](PROOF.md)** for unedited runs (OWASP crAPI, VAmPI, OWASP NodeGoat, Cambridge Trojan Source) and full OS test status.
 
 ## What it does
 
 - **Installed package scanning:** Finds what is installed on your machine (`pip`, `npm`, `apt`, `rpm`), checks it against [OSV.dev](https://osv.dev), scores it with CVSS, and shows the fix version (`• fix:`) when one exists.
-- **Project & monorepo dependency scanning:** Recursively reads lockfiles and manifests across 7 ecosystems (`PyPI`, `npm`, `Packagist/PHP`, `Go`, `crates.io/Rust`, `RubyGems`, `Maven/Gradle`).
+- **Project & monorepo dependency scanning + reachability:** Recursively reads lockfiles and manifests across 8 ecosystems (`PyPI`, `npm`, `Packagist/PHP`, `Go`, `crates.io/Rust`, `RubyGems`, `Maven/Gradle`, `NuGet/.NET`), and cross-references your actual imports so vulnerable packages are tagged `[DIRECT: file:line]` vs `[TRANSITIVE]`.
+- **AI Agent & MCP auditing:** Catches MCP tool poisoning (Unicode tag smuggling, hidden override + secret-read directives, markdown image exfil), unpinned `npx`/`uvx` MCP server rug-pull configs, unauthenticated `0.0.0.0` MCP servers, MCP tool-handler RCE, and raw LLM outputs flowing into `eval`/`exec`/shell/HTML sinks.
 - **Dynamic crash hunting (`hunt`):** Throws deterministic edge-case seeds and Hypothesis fuzzing at Python functions and class methods inside isolated sandboxed subprocesses. Shrinks crashes down to minimal repros, dedupes duplicates, and explains root cause + fix.
-- **Full 6-stage repo audit (`audit`):** Runs secrets + entropy, stealth/supply-chain/CI-CD checks, cross-file Python & JS/TS taint analysis, multi-language static rules, empirical ReDoS verification, dynamic hunting, git `--diff`/`--history` scanning, and dependency CVE checks in one pass.
-- **Exports & CI gating:** Writes Markdown/JSON reports (`--out`), GHSA/CVE disclosure drafts (`--advisory`), SARIF 2.1.0 for GitHub Code Scanning/SIEM (`--sarif`), and fails CI pipelines on a severity threshold (`--fail-on`).
+- **Full repo audit (`audit`):** Runs secrets + entropy, stealth/supply-chain/GHA checks, AI/MCP security, cross-file Python & JS/TS taint analysis, web/API auth & JWT/CORS/SSRF-token-leak checks, multi-language static rules, Kubernetes & Terraform IaC checks, empirical ReDoS verification, dynamic hunting, git `--diff`/`--history` scanning, and dependency CVE checks in one parallel pass.
+- **Exports, baselines & CI gating:** Writes Markdown/JSON reports (`--out`), GHSA/CVE disclosure drafts (`--advisory`), SARIF 2.1.0 (`--sarif`), CycloneDX 1.5 SBOMs with VEX reachability (`--sbom`), supports `--baseline <json>` diffing and inline `cvengine: ignore` comments, and fails CI on a severity threshold (`--fail-on`).
 - **Readable on bad monitors:** `--theme dark|light|mono` (and respects `NO_COLOR`) built for glare-heavy SOC screens with >=4.5:1 contrast, bold Critical hits, and `[CRIT]`/`[HIGH]` text tags so color never carries meaning alone.
 
 ## Platform & Ecosystem Support
@@ -22,8 +23,8 @@ Want raw terminal output instead of claims? Check **[PROOF.md](PROOF.md)** for u
 | `pip` / `npm` (global) | macOS, Linux, Windows | Working (tested in CI on all 3 OSes) |
 | `apt` | Ubuntu, Debian | Working |
 | `rpm` | Rocky, AlmaLinux | Experimental (written, untested on a live RPM box) |
-| Project Folder / Lockfiles | macOS, Linux, Windows | Working. Python (`requirements.txt`, `poetry.lock`, `Pipfile.lock`, `uv.lock`), Node (`package-lock.json`, `package.json`), PHP (`composer.lock`, `composer.json`), Go (`go.mod`), Rust (`Cargo.lock`), Ruby (`Gemfile.lock`), Java/Kotlin (`pom.xml`, `build.gradle`, `build.gradle.kts`, `libs.versions.toml`) |
-| Static, Taint & Stealth Audit | macOS, Linux, Windows | Working. Python (cross-file AST taint + sinks), JS/TS (dataflow taint + destructuring), PHP (variable-tracking taint + sanitizers), Go (SQLi, SSRF, Zip/Path traversal), C/C++ (buffer overflow, format strings, shell, temp), Java, Rust, Docker/Compose, GitHub Actions, Trojan Source / homoglyphs / supply-chain hooks (+ auto-wraps `opengrep`, `semgrep`, `bandit` if installed) |
+| Project Folder / Lockfiles | macOS, Linux, Windows | Working. Python (`requirements.txt`, `poetry.lock`, `Pipfile.lock`, `uv.lock`), Node (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `package.json`), .NET (`packages.lock.json`, `*.csproj`), PHP (`composer.lock`, `composer.json`), Go (`go.mod`), Rust (`Cargo.lock`), Ruby (`Gemfile.lock`), Java/Kotlin (`pom.xml`, `build.gradle`, `build.gradle.kts`, `libs.versions.toml`) |
+| Static, Taint, Web, AI & IaC Audit | macOS, Linux, Windows | Working. Python & JS/TS (cross-file taint + sinks), Web/API (Express/Fastify/Next.js/FastAPI/Flask/Go/Laravel/Symfony auth outliers, Bearer SSRF token leaks, JWT/CORS/uploads/GraphQL), AI/MCP (tool poisoning, unpinned MCP servers, unauth network MCP, LLM-to-sink RCE), PHP, Go, C/C++, Java, Rust, Docker/Compose, Kubernetes YAML, Terraform `.tf`, GitHub Actions (Zizmor rules), Trojan Source / homoglyphs / supply-chain hooks (+ auto-wraps `opengrep`, `semgrep`, `bandit` if installed) |
 | Dynamic Crash Hunt | macOS, Linux, Windows | Working. Python (Hypothesis + stress seeds; POSIX `rlimit` + `firejail`/`docker`/`podman` sandbox) |
 | Fedora, Arch / AUR | Linux | Not supported yet (OSV does not cover them) |
 
@@ -66,7 +67,7 @@ Optional: if `opengrep`, `semgrep`, or `bandit` are on your `PATH`, `cvng audit`
 ```bash
 cvng
 ```
-(`cvengine` and `python -m cvengine` do the same thing.) Pick **Scan Installed**, **Scan Project Folder**, **Lookup Package**, **Hunt a Repo**, **Full Repo Audit**, or **Settings** (saved to `~/.cvengine.json`) with arrow keys. Hit `Esc` anytime to go back or quit.
+(`cvengine` and `python -m cvengine` do the same thing.) Pick **Scan Installed**, **Scan Project Folder**, **Lookup Package**, **Hunt a Repo**, **Full Repo Audit**, **Update CVEngine**, or **Settings** (saved to `~/.cvengine.json`) with arrow keys. Hit `Esc` anytime to go back or quit.
 
 ### 2. Check a Single PyPI Package
 ```bash
@@ -93,11 +94,11 @@ cvng audit <local-path-or-git-url>
 ```
 Runs 6 stages in one go:
 1. **Secrets & Entropy Scan:** Catches private keys (verifies actual PEM body so bare header strings in code don't spam you), AWS/GitHub/Slack/Stripe/Google/Anthropic/OpenAI/npm/PyPI tokens, JWTs, hardcoded creds, and unknown high-entropy secrets via Shannon entropy. Masks values and skips placeholders.
-2. **Stealth, Obfuscation & Supply-Chain Scan:** Catches hidden stuff normal linters miss: Trojan Source BiDi chars, zero-width & mixed-script homoglyph identifiers, malicious `setup.py`/`package.json` install hooks (follows referenced local scripts like `node compile.js`), two-punch behavioral exfiltration (sensitive env/cred read + encoding + outbound network), GitHub Actions Pwn Requests, unpinned third-party actions, `permissions: write-all`, `GITHUB_ENV`/`GITHUB_PATH` & `${{ github.event.* }}` shell injection, obfuscated payloads, and exfil webhooks.
-3. **Cross-File Python & JS/TS Taint / Dataflow Analysis:** Traces untrusted inputs across helper functions and files (2-hop call-graph summaries in Python, plus Express/Fastify/Next.js sources and ES6 destructuring in JS/TS) into dangerous sinks (`open`/`fs.readFile`, `subprocess`/`exec`, `eval`, `pickle`/`yaml`/`torch.load`/`joblib.load`, SQL `.execute`/`.query`, `requests`/`fetch`, `render_template_string`/`ejs.render`, `redirect`, `Markup`, XML, `re.*`). Respects sanitizers (`os.path.basename`/`path.basename`, `commonpath`, `shlex.quote`, `int()`/`parseInt()`, `html.escape`, `re.escape`) and prints the full `source -> var -> callee -> sink` trace.
-4. **Multi-Language Static Security & Verified ReDoS:** Audits Python (including ML/AI pickle RCE: `torch.load` without `weights_only=True`, `np.load(allow_pickle=True)`, `joblib`/`dill`/`cloudpickle`), JS/TS (Prototype Pollution, NoSQL `$where`, SSRF, Open Redirect), PHP (variable-tracking taint + sanitizers across SQLi, LFI, SSRF, Open Redirect, XSS, XXE, `unserialize`), Go (SQLi, SSRF, HTTP path traversal, Zip/Tar Slip, TLS, shell), C/C++ (buffer overflows, format strings, dynamic `system()`/`popen()`, insecure temp files), Java (Zip Slip, XXE with mitigation checks, SSRF, SQLi, deserialization), Rust, and Docker/Compose. Flagged ReDoS regexes are timed in an isolated subprocess across growing input lengths to prove real backtracking instead of guessing.
+2. **Stealth, Obfuscation, AI/MCP & Supply-Chain Scan:** Catches hidden stuff normal linters miss: Trojan Source BiDi chars, Unicode tag-character smuggling, zero-width & mixed-script homoglyphs, MCP tool poisoning (`mcp.json`, `.cursor/mcp.json`, `SKILL.md`, `CLAUDE.md`, `.cursorrules`, tool docstrings), unpinned `npx`/`uvx` MCP configs, malicious `setup.py`/`package.json` install hooks (follows referenced local scripts like `node compile.js`), two-punch behavioral exfiltration, GitHub Actions Pwn Requests, `artipacked` credential persistence, cache poisoning, known compromised actions (`tj-actions`/`reviewdog`), unpinned actions, `permissions: write-all`, `GITHUB_ENV`/`GITHUB_PATH` & `${{ github.event.* }}` shell injection, obfuscated payloads, and exfil webhooks.
+3. **Cross-File Python & JS/TS Taint / Dataflow Analysis:** Traces untrusted inputs across helper functions and files (2-hop call-graph summaries in Python and JS/TS, including Express/Fastify/Next.js App Router `await params` and ES6 destructured object params) into dangerous sinks (`open`/`fs.readFile`, `subprocess`/`exec`, `eval`, `pickle`/`yaml`/`torch.load`/`joblib.load`, SQL `.execute`/`.query`, `requests`/`fetch`, `render_template_string`/`ejs.render`, `redirect`, `Markup`, XML, `re.*`). Respects sanitizers (`os.path.basename`/`path.basename`, `commonpath`, `shlex.quote`, `int()`/`parseInt()`, `encodeURIComponent`, `html.escape`, `re.escape`) and prints the full `source -> var -> callee -> sink` trace.
+4. **Multi-Language Static, Web/API, IaC & Verified ReDoS:** Audits Python (including ML/AI pickle RCE: `torch.load` without `weights_only=True`, `np.load(allow_pickle=True)`, `joblib`/`dill`/`cloudpickle`), JS/TS (Bearer-token SSRF leaks, client secret env leaks, Prototype Pollution, NoSQL `$where`, SSRF, Open Redirect, GraphQL misconfigs), route auth-consistency outliers across Express/Fastify/Next.js/FastAPI/Flask/Go/Laravel/Symfony, unauthenticated MCP servers & LLM-to-sink RCE, PHP, Go, C/C++, Java, Rust, Docker/Compose, Kubernetes YAML, and Terraform `.tf`. Flagged ReDoS regexes are timed in an isolated subprocess across growing input lengths to prove real backtracking instead of guessing.
 5. **Dynamic Crash Hunt:** Runs Hypothesis + stress seeds against Python targets inside the sandbox.
-6. **Dependency CVE Check:** Recursively scans all supported lockfiles/manifests in the repo and queries OSV.dev.
+6. **Dependency CVE & Reachability Check:** Recursively scans all supported lockfiles/manifests in the repo, queries OSV.dev, and tags hits `[DIRECT: file:line]` when imported in your app code vs `[TRANSITIVE]` when buried in transitive deps.
 
 ### 5. Diff, History, Exports & CI Gating Flags
 ```bash
@@ -116,6 +117,15 @@ cvng audit <path-or-url> --advisory draft.md
 
 # Export SARIF 2.1.0 for GitHub Code Scanning / SIEM pipelines
 cvng audit <path-or-url> --sarif results.sarif
+
+# Export CycloneDX 1.5 JSON SBOM (with purls & VEX reachability states)
+cvng audit <path-or-url> --sbom bom.cdx.json
+
+# Baseline diffing: only alert on NEW findings not in a previous JSON report
+cvng audit . --baseline prev-report.json --fail-on high
+
+# Inline suppressions (transparently noted in output):
+#   # cvengine: ignore[rule-id]   or   // cvengine: ignore
 
 # CI gate: exit with code 2 if any finding meets or exceeds threshold
 cvng audit <path-or-url> --fail-on high
@@ -138,25 +148,30 @@ One file per job inside `cvengine/`:
 | `cvengine/config.py` | Persistent user preferences (`~/.cvengine.json`) |
 | `cvengine/menu.py` | Cross-platform arrow-key menus (`questionary`), Settings screen, instant `Esc` back/exit |
 | `cvengine/discover.py` | Plugin registry (`DISCOVERERS`) for installed `pip`, `npm`, `apt`, `rpm` packages |
-| `cvengine/project.py` | Recursive lockfile/manifest readers (`READERS`) across 7 ecosystems including Gradle |
+| `cvengine/project.py` | Recursive lockfile/manifest readers (`READERS`) across 8 ecosystems (`pnpm`, `yarn`, `bun`, `uv`, `NuGet`, `Gradle`, etc.) |
+| `cvengine/reachability.py` | Static direct-import reachability analyzer tagging vulnerable deps `[DIRECT]` vs `[TRANSITIVE]` |
 | `cvengine/osv.py` | Concurrent OSV.dev API client with retries and reachability check |
 | `cvengine/scoring.py` | CVSS score extraction from OSV advisories |
 | `cvengine/versions.py` | Fixed-version lookup per ecosystem |
 | `cvengine/secrets_scan.py` | Hardcoded secret, verified PEM key, AI/registry token, and Shannon entropy scanner |
-| `cvengine/stealth.py` | Trojan Source, homoglyph, supply-chain hook, behavioral exfil, and GitHub Actions scanner |
+| `cvengine/stealth.py` | Trojan Source, homoglyph, supply-chain hook, behavioral exfil, and GitHub Actions (Zizmor) scanner |
+| `cvengine/ai_audit.py` | AI Agent & MCP auditor (tool poisoning, unpinned MCP servers, unauth network MCP, tool RCE, LLM-to-sink) |
 | `cvengine/taint.py` | Cross-function & cross-file Python AST taint/dataflow engine |
-| `cvengine/js_taint.py` | JavaScript/TypeScript dataflow taint engine with ES6 destructuring & sanitizer awareness |
+| `cvengine/js_taint.py` | Cross-file JS/TS dataflow taint engine with ES6 destructuring & sanitizer awareness |
+| `cvengine/web_audit.py` | Route auth-outlier detection (Express/Next.js/FastAPI/Go/PHP), Bearer SSRF token leaks, JWT, CORS, uploads, GraphQL |
+| `cvengine/iac_audit.py` | Kubernetes YAML & Terraform `.tf` security misconfiguration auditor |
 | `cvengine/git_audit.py` | Git PR `--diff` scoping and `--history` deleted-secret/backdoor archaeology |
 | `cvengine/static_audit.py` | Multi-language static rules (Python, JS/TS, PHP taint, Go, C/C++, Java, Rust, Docker) + `opengrep`/`semgrep`/`bandit` wrappers |
 | `cvengine/redos.py` | Isolated subprocess timing verifier for CWE-1333 ReDoS regexes |
 | `cvengine/hunt.py` | Sandboxed Hypothesis + stress-seed crash hunter (`HUNTERS` registry) |
+| `cvengine/updater.py` | Cross-platform self-updater (`cvng update`) with retry fallback and detached Windows handoff |
 | `cvengine/explain.py` | CWE IDs, computed CVSS 3.1 vectors, root-cause explanations, and fix hints |
-| `cvengine/audit.py` | Orchestrates the 6-stage audit, git metadata, and `--fail-on` thresholds |
-| `cvengine/export.py` | Markdown, JSON, GHSA/CVE advisory draft, and SARIF 2.1.0 exporters |
+| `cvengine/audit.py` | Orchestrates the parallel audit pipeline, inline suppressions, `--baseline`, and `--fail-on` thresholds |
+| `cvengine/export.py` | Markdown, JSON, GHSA/CVE advisory draft, SARIF 2.1.0, and CycloneDX 1.5 SBOM exporters |
 | `cvengine/display.py` | WCAG-contrast `dark`/`light`/`mono` themes, `NO_COLOR`, Gothic Crimson/Steel palette, and `[CRIT]` tags |
 | `cvengine/report.py` | All terminal progress and report formatting |
-| `install.py` | Zero-dependency isolated installer (`~/.cvengine`) for macOS, Linux, and Windows |
-| `tests/test_engine.py` | Automated test suite (`unittest`, 41 tests across Linux, macOS, and Windows in CI) |
+| `install.py` | Zero-dependency isolated installer (`~/.cvengine`) with automatic User `PATH` setup for macOS, Linux, and Windows |
+| `tests/test_engine.py` | Automated test suite (`unittest`, 55 tests across Linux, macOS, and Windows in CI) |
 
 ## Running Tests
 
