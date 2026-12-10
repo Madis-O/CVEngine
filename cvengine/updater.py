@@ -28,6 +28,10 @@ class UpdateError(Exception):
         self.reason = reason
 
 
+def _is_windows():
+    return os.name == "nt"
+
+
 def _package_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
@@ -71,29 +75,143 @@ def fetch_latest_remote(timeout=8):
 
 
 def _cleanup_old_windows_shims(scripts_dir):
-    for name in ("cvng.exe.old", "cvengine.exe.old"):
-        old_path = os.path.join(scripts_dir, name)
-        if os.path.exists(old_path):
+    try:
+        names = os.listdir(scripts_dir)
+    except OSError:
+        return
+    for name in names:
+        low = name.lower()
+        if (low.startswith("cvng.exe.") or low.startswith("cvengine.exe.")) and low.endswith(".old"):
             try:
-                os.remove(old_path)
+                os.remove(os.path.join(scripts_dir, name))
             except OSError:
                 pass
+
+
+def _windows_scripts_dirs(scripts_dir):
+    dirs = [scripts_dir]
+    prefix_scripts = os.path.join(sys.prefix, "Scripts")
+    seen = set()
+    unique = []
+    for d in dirs + [prefix_scripts]:
+        norm = os.path.normcase(os.path.normpath(os.path.abspath(d)))
+        if norm not in seen and os.path.isdir(d):
+            seen.add(norm)
+            unique.append(d)
+    return unique
 
 
 def _stage_windows_shims(scripts_dir):
-    # Windows locks a running .exe against overwrite, but NTFS allows renaming it aside first
+    # Windows locks a running .exe against overwrite; try renaming aside with a unique PID suffix first
     moved = []
-    _cleanup_old_windows_shims(scripts_dir)
-    for name in ("cvng.exe", "cvengine.exe"):
-        src = os.path.join(scripts_dir, name)
-        dst = src + ".old"
-        if os.path.exists(src):
-            try:
-                os.rename(src, dst)
-                moved.append((src, dst))
-            except OSError:
-                pass
-    return moved
+    locked = []
+    pid = os.getpid()
+    for folder in _windows_scripts_dirs(scripts_dir):
+        _cleanup_old_windows_shims(folder)
+        for name in ("cvng.exe", "cvengine.exe"):
+            src = os.path.join(folder, name)
+            dst = f"{src}.{pid}.old"
+            if os.path.exists(src):
+                try:
+                    os.rename(src, dst)
+                    moved.append((src, dst))
+                except OSError:
+                    locked.append(src)
+    return moved, locked
+
+
+def _format_pip_error(stderr, stdout):
+    raw = (stderr or stdout or "pip upgrade failed").strip()
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if not lines:
+        return "pip upgrade failed"
+    err_lines = [line for line in lines if line.startswith("ERROR:")]
+    if err_lines:
+        return " | ".join(err_lines[-2:])
+    return " | ".join(lines[-2:])
+
+
+def _is_windows_lock_error(text):
+    low = (text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "winerror 5",
+            "winerror 32",
+            "access is denied",
+            "being used by another process",
+            "check the permissions",
+        )
+    )
+
+
+def _launch_windows_deferred_update(py_exe, src_zip_path, missing_deps, sha):
+    # Hand off pip reinstall to a detached python.exe that runs right after cvng.exe exits and releases its lock
+    work_dir = tempfile.mkdtemp(prefix="cvengine-winupd-")
+    dst_zip = os.path.join(work_dir, "cvengine-main.zip")
+    shutil.copy2(src_zip_path, dst_zip)
+    sha_marker = _sha_marker_path(py_exe)
+    err_log = os.path.join(os.path.dirname(sha_marker), "last_update_error.log")
+    helper_path = os.path.join(work_dir, "_finish_update.py")
+    helper_code = (
+        "import compileall, os, shutil, subprocess, sys, time\n"
+        f"zip_path = {dst_zip!r}\n"
+        f"work_dir = {work_dir!r}\n"
+        f"missing_deps = {list(missing_deps)!r}\n"
+        f"sha = {sha!r}\n"
+        f"sha_marker = {sha_marker!r}\n"
+        f"err_log = {err_log!r}\n"
+        "time.sleep(0.6)\n"
+        "last_err = ''\n"
+        "ok = False\n"
+        "for _ in range(6):\n"
+        "    proc = subprocess.run(\n"
+        "        [sys.executable, '-m', 'pip', 'install', '--force-reinstall', '--no-deps', '--no-cache-dir', '--quiet', zip_path],\n"
+        "        capture_output=True, text=True, timeout=180,\n"
+        "    )\n"
+        "    if proc.returncode == 0:\n"
+        "        ok = True\n"
+        "        break\n"
+        "    last_err = (proc.stderr or proc.stdout or '').strip()\n"
+        "    time.sleep(1.0)\n"
+        "if ok and missing_deps:\n"
+        "    dep = subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', '--no-cache-dir', *missing_deps], capture_output=True, text=True, timeout=180)\n"
+        "    if dep.returncode != 0:\n"
+        "        ok = False\n"
+        "        last_err = (dep.stderr or dep.stdout or '').strip()\n"
+        "if ok:\n"
+        "    if sha:\n"
+        "        try:\n"
+        "            with open(sha_marker, 'w', encoding='utf-8') as h: h.write(sha[:7] + '\\n')\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "    try:\n"
+        "        if os.path.exists(err_log): os.remove(err_log)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    try:\n"
+        "        import cvengine\n"
+        "        compileall.compile_dir(os.path.dirname(cvengine.__file__), quiet=1)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "elif last_err:\n"
+        "    try:\n"
+        "        with open(err_log, 'w', encoding='utf-8') as h: h.write(last_err + '\\n')\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "shutil.rmtree(work_dir, ignore_errors=True)\n"
+    )
+    with open(helper_path, "w", encoding="utf-8") as handle:
+        handle.write(helper_code)
+    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.Popen(
+        [py_exe, helper_path],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=flags,
+    )
 
 
 def _rollback_windows_shims(moved):
@@ -224,23 +342,45 @@ def _update_pip_archive(on_status=None):
         if on_status:
             on_status(f"CVEngine ][ installing CVEngine ({remote['sha']}) ...")
 
-        moved = _stage_windows_shims(scripts_dir) if os.name == "nt" else []
+        is_win = _is_windows()
+        moved, locked = _stage_windows_shims(scripts_dir) if is_win else ([], [])
+        if is_win and locked:
+            _rollback_windows_shims(moved)
+            _launch_windows_deferred_update(py_exe, zip_path, missing_deps, remote["sha"])
+            return {
+                "mode": "pip",
+                "before": local_sha or VERSION,
+                "after": remote["sha"] or VERSION,
+                "changed": True,
+                "deferred": True,
+                "detail": remote["message"] or f"finishing update to {remote['sha']}",
+            }
+
         # Always --force-reinstall --no-deps so pip replaces cvengine even when __version__ has not bumped
         cmd = [py_exe, "-m", "pip", "install", "--force-reinstall", "--no-deps", "--no-cache-dir", "--quiet", zip_path]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
             if proc.returncode != 0:
                 _rollback_windows_shims(moved)
-                err = (proc.stderr or proc.stdout or "pip upgrade failed").strip().splitlines()[-1]
-                raise UpdateError(f"pip upgrade failed: {err}")
+                combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+                if is_win and _is_windows_lock_error(combined):
+                    _launch_windows_deferred_update(py_exe, zip_path, missing_deps, remote["sha"])
+                    return {
+                        "mode": "pip",
+                        "before": local_sha or VERSION,
+                        "after": remote["sha"] or VERSION,
+                        "changed": True,
+                        "deferred": True,
+                        "detail": remote["message"] or f"finishing update to {remote['sha']}",
+                    }
+                raise UpdateError(f"pip upgrade failed: {_format_pip_error(proc.stderr, proc.stdout)}")
             if missing_deps:
                 dep_proc = subprocess.run(
                     [py_exe, "-m", "pip", "install", "--quiet", "--no-cache-dir", *missing_deps],
                     capture_output=True, text=True, timeout=180,
                 )
                 if dep_proc.returncode != 0:
-                    err = (dep_proc.stderr or dep_proc.stdout or "dependency install failed").strip().splitlines()[-1]
-                    raise UpdateError(f"dependency install failed: {err}")
+                    raise UpdateError(f"dependency install failed: {_format_pip_error(dep_proc.stderr, dep_proc.stdout)}")
         except subprocess.TimeoutExpired:
             _rollback_windows_shims(moved)
             raise UpdateError("update timed out while installing update")

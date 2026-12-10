@@ -67,6 +67,12 @@ def run_update(check_only=False):
             print(f"  latest commit: {info['remote_message']}")
         return
 
+    if info.get("deferred"):
+        print(f"Finishing Windows update to {info['after']} as CVEngine closes (ready in ~3 seconds)...")
+        if info["detail"]:
+            print(f"  {info['detail']}")
+        return
+
     if info["changed"]:
         print(f"Updated CVEngine ({info['mode']}): {info['before']} -> {info['after']}")
         if info["detail"]:

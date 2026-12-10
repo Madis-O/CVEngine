@@ -1558,13 +1558,22 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             exe = os.path.join(tmp, "cvng.exe")
             with open(exe, "wb") as h:
                 h.write(b"MZ-old")
-            moved = updater._stage_windows_shims(tmp)
+            moved, locked = updater._stage_windows_shims(tmp)
+            self.assertEqual(locked, [])
+            self.assertEqual(len(moved), 1)
             self.assertFalse(os.path.exists(exe))
-            self.assertTrue(os.path.exists(exe + ".old"))
+            self.assertTrue(os.path.exists(moved[0][1]))
             # Rollback restores locked shim if pip install fails
             updater._rollback_windows_shims(moved)
             self.assertTrue(os.path.exists(exe))
-            self.assertFalse(os.path.exists(exe + ".old"))
+            self.assertFalse(os.path.exists(moved[0][1]))
+
+        pip_err = (
+            "ERROR: Could not install packages due to an OSError: [WinError 5] Access is denied: 'cvng.exe'\n"
+            "Check the permissions.\n"
+        )
+        self.assertIn("WinError 5", updater._format_pip_error(pip_err, ""))
+        self.assertTrue(updater._is_windows_lock_error(pip_err))
 
         with patch.object(updater, "fetch_latest_remote", return_value={"sha": "abc1234", "message": "New rules"}), \
              patch.object(updater, "_git_checkout_root", return_value="/fake/repo"), \
@@ -1611,6 +1620,24 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
                 # Second run on same SHA short-circuits as already up to date
                 res2 = updater._update_pip_archive()
                 self.assertFalse(res2["changed"])
+
+            # Verify Windows lock error hands off to detached post-exit updater cleanly
+            deferred_calls = []
+
+            def _fake_fail(cmd, **kwargs):
+                return type("Proc", (), {"returncode": 1, "stdout": "", "stderr": pip_err})()
+
+            with patch.object(updater.sys, "executable", fake_py), \
+                 patch.object(updater, "_is_windows", return_value=True), \
+                 patch.object(updater, "fetch_latest_remote", return_value={"sha": "cafe123", "message": "WinFix"}), \
+                 patch.object(updater, "_download_archive", side_effect=_fake_download), \
+                 patch.object(updater, "_stage_windows_shims", return_value=([], [])), \
+                 patch.object(updater.subprocess, "run", side_effect=_fake_fail), \
+                 patch.object(updater, "_launch_windows_deferred_update", side_effect=lambda *a: deferred_calls.append(a)):
+                res3 = updater._update_pip_archive()
+                self.assertTrue(res3["deferred"])
+                self.assertEqual(res3["after"], "cafe123")
+                self.assertEqual(len(deferred_calls), 1)
 
 
 if __name__ == "__main__":
