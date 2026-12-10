@@ -249,7 +249,8 @@ def run():
                 if not vulns:
                     report.clean()
                 else:
-                    report.package_report(pkg, ver, vulns)
+                    from cvengine.epss import enrich_package_vulns
+                    report.package_report(pkg, ver, vulns, epss_info=enrich_package_vulns([vulns])[0])
                 raise SystemExit
             if source == "hunt":
                 target = choose_repo()
@@ -322,14 +323,20 @@ def run():
                 answers = query_many(packages, report.checking)
             finally:
                 report.clear_status()
+            from cvengine.epss import enrich_package_vulns
+            raw_vulns = []
             results = []
             failures = []
             for (name, version, ecosystem), (vulns, error) in zip(packages, answers):
                 if error:
                     failures.append(error)
                 elif vulns:
+                    raw_vulns.append(vulns)
                     results.append((top_score(vulns), name, version, fix_version(vulns, version, name, ecosystem)))
-            results.sort(key=lambda row: row[0] if row[0] is not None else -1, reverse=True)
+            if results:
+                enriched = enrich_package_vulns(raw_vulns)
+                results = [(*row, info) for row, info in zip(results, enriched)]
+            results.sort(key=lambda row: (0 if row[4].get("kev") else 1, -(row[0] if row[0] is not None else -1), -(row[4].get("epss") or 0.0)))
             if len(failures) == len(packages):
                 report.all_failed(failures)
                 raise SystemExit(1)
@@ -356,7 +363,9 @@ def run():
     if not vulns:
         report.clean()
     else:
-        report.package_report(args.package, args.version, vulns)
+        from cvengine.epss import enrich_package_vulns
+        epss_info = enrich_package_vulns([vulns])[0]
+        report.package_report(args.package, args.version, vulns, epss_info=epss_info)
 
 
 def main():

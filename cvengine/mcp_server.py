@@ -182,6 +182,7 @@ def _run_scan_code_tool(args):
 
 
 def _run_lookup_package_tool(args):
+    from cvengine.epss import enrich_package_vulns
     from cvengine.osv import OSVError, query_package
     from cvengine.scoring import top_score, vuln_score
     from cvengine.versions import fix_version
@@ -197,6 +198,7 @@ def _run_lookup_package_tool(args):
     except OSVError as err:
         raise RuntimeError(f"OSV lookup failed: {err.reason}")
 
+    epss_info = enrich_package_vulns([vulns])[0] if vulns else {"cves": [], "epss": None, "epss_percentile": None, "kev": False, "by_cve": {}}
     advisories = []
     for v in vulns[:30]:
         advisories.append({
@@ -211,6 +213,10 @@ def _run_lookup_package_tool(args):
         "vulnerable": bool(vulns),
         "count": len(vulns),
         "top_score": top_score(vulns) if vulns else None,
+        "cves": epss_info["cves"],
+        "epss": epss_info["epss"],
+        "epss_percentile": epss_info["epss_percentile"],
+        "cisa_kev": epss_info["kev"],
         "fix_version": fix_version(vulns, version, name, ecosystem) if vulns else None,
         "advisories": advisories,
     }

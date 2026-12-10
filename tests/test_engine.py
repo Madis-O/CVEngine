@@ -2184,6 +2184,57 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             # 6. bad path returns clean isError=True
             self.assertTrue(responses[5]["result"]["isError"])
 
+    def test_epss_and_cisa_kev_enrichment_sorting_and_sbom(self):
+        import io
+        from contextlib import redirect_stdout
+        from cvengine import epss, export, reachability, report
+
+        vulns_a = [{"id": "GHSA-jfh8-c2jp-5v3q", "aliases": ["CVE-2021-44228"], "summary": "Log4Shell"}]
+        vulns_b = [{"id": "GHSA-xxxx-yyyy-zzzz", "aliases": ["CVE-2024-0001"], "summary": "Low exploitability"}]
+        self.assertEqual(epss.extract_cves(vulns_a), ["CVE-2021-44228"])
+
+        fake_epss_payload = json.dumps({
+            "data": [
+                {"cve": "CVE-2021-44228", "epss": "0.97565", "percentile": "0.99998"},
+                {"cve": "CVE-2024-0001", "epss": "0.00210", "percentile": "0.12000"},
+            ]
+        }).encode("utf-8")
+
+        with patch.object(epss.urllib.request, "urlopen", return_value=io.BytesIO(fake_epss_payload)), \
+             patch.object(epss, "load_kev_set", return_value=frozenset({"CVE-2021-44228"})):
+            enriched = epss.enrich_package_vulns([vulns_a, vulns_b])
+
+        self.assertAlmostEqual(enriched[0]["epss"], 0.97565)
+        self.assertTrue(enriched[0]["kev"])
+        self.assertAlmostEqual(enriched[1]["epss"], 0.00210)
+        self.assertFalse(enriched[1]["kev"])
+
+        badge = epss.format_epss_badge(enriched[0]["epss"], enriched[0]["epss_percentile"], enriched[0]["kev"])
+        self.assertIn("EPSS 97.6%", badge)
+        self.assertIn("[CISA KEV]", badge)
+
+        # CISA KEV must sort ahead of non-KEV even when non-KEV has equal CVSS and is direct
+        deps = [
+            {"name": "plain", "version": "1.0", "ecosystem": "PyPI", "score": 9.8, "fix": "1.1", "count": 1, "cves": ["CVE-2024-0001"], "epss": 0.002, "epss_percentile": 0.12, "kev": False},
+            {"name": "log4j", "version": "2.14.1", "ecosystem": "Maven", "score": 9.8, "fix": "2.17.1", "count": 1, "cves": ["CVE-2021-44228"], "epss": 0.97565, "epss_percentile": 0.99998, "kev": True},
+        ]
+        reachability.annotate_dep_reachability(deps, file_cache=[], py_ast_cache=[])
+        self.assertEqual(deps[0]["name"], "log4j")
+
+        # package_report prints EPSS + CISA KEV cleanly
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            report.package_report("log4j", "2.14.1", vulns_a, epss_info=enriched[0])
+        self.assertIn("EPSS 97.6%", buf.getvalue())
+        self.assertIn("[CISA KEV]", buf.getvalue())
+
+        # CycloneDX SBOM carries EPSS rating & CISA KEV property
+        bom = export.build_cyclonedx_sbom({"target": "app", "commit": "abc", "timestamp": "2026-12-10", "deps": {"components": [], "findings": deps}})
+        log4j_vuln = bom["vulnerabilities"][0]
+        self.assertEqual(log4j_vuln["id"], "CVE-2021-44228")
+        self.assertTrue(any((r.get("source") or {}).get("name") == "FIRST.org EPSS" for r in log4j_vuln["ratings"]))
+        self.assertTrue(any(p["name"] == "cvengine:cisa_kev" and p["value"] == "true" for p in log4j_vuln["properties"]))
+
 
 if __name__ == "__main__":
     unittest.main()

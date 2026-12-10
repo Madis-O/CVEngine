@@ -2,6 +2,7 @@
 # Everything that gets printed is here
 import sys
 from cvengine.display import fix_marker, message_for, paint, sanitize_path, severity_tag
+from cvengine.epss import extract_cves, format_epss_badge
 from cvengine.scoring import vuln_score
 
 
@@ -118,13 +119,15 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
             for d in deps:
                 tag = paint(f"{severity_tag(d['score'])} [{d['score']:.1f}]", d["score"])
                 upgrade = f" {fix_marker()} {d['fix']}" if d["fix"] else ""
+                epss_txt = format_epss_badge(d.get("epss"), d.get("epss_percentile"), d.get("kev", False))
+                epss_part = f" | {epss_txt}" if epss_txt else ""
                 reach = ""
                 if d.get("reachable") is True:
                     locs = d.get("imported_at") or []
                     reach = f"  [DIRECT: {sanitize_path(locs[0])}]" if locs else "  [DIRECT]"
                 elif d.get("reachable") is False:
                     reach = "  [TRANSITIVE]"
-                print(f"{tag}  {d['name']} {d['version']}{upgrade} ({d['count']} advisories){reach}")
+                print(f"{tag}  {d['name']} {d['version']}{upgrade} ({d['count']} advisories{epss_part}){reach}")
 
     notes = list(result.get("notes") or [])
     if result["hunt"]["note"]:
@@ -218,29 +221,54 @@ def no_packages():
 
 def scan_report(scanned, results):
     print(f"Scanned {scanned} packages, {len(results)} with problems")
-    for score, name, version, fix in results:
+    for row in results:
+        score, name, version, fix = row[:4]
+        epss_info = row[4] if len(row) > 4 else None
         badge = f" {fix_marker()} {fix}" if fix else ""
+        epss_txt = ""
+        if isinstance(epss_info, dict):
+            txt = format_epss_badge(epss_info.get("epss"), epss_info.get("epss_percentile"), epss_info.get("kev", False))
+            if txt:
+                epss_txt = f"  |  {txt}"
         print()
         if score is None:
-            print(f"CVSS n/a{badge}")
+            print(f"CVSS n/a{badge}{epss_txt}")
         else:
             print(paint(message_for(score), score))
             print()
-            print(f"{paint(f'CVSS {score}', score)}{badge}")
+            print(f"{paint(f'CVSS {score}', score)}{badge}{epss_txt}")
         print(f"{name} {version} → fix: {fix}" if fix else f"{name} {version}")
 
 
-def package_report(name, version, vulns):
+def package_report(name, version, vulns, epss_info=None):
     scored = [(vuln, vuln_score(vuln)) for vuln in vulns]
     known = [score for _, score in scored if score is not None]
     top = max(known) if known else None
     if top is not None:
         print(paint(message_for(top), top))
-        print(paint(f"CVSS {top}", top))
+        top_epss = ""
+        if isinstance(epss_info, dict):
+            txt = format_epss_badge(epss_info.get("epss"), epss_info.get("epss_percentile"), epss_info.get("kev", False))
+            if txt:
+                top_epss = f"  |  {txt}"
+        print(f"{paint(f'CVSS {top}', top)}{top_epss}")
     print(f"Found {len(vulns)} problems in {name} {version}")
+    by_cve = (epss_info or {}).get("by_cve", {}) if isinstance(epss_info, dict) else {}
     for vuln, score in scored:
         label = paint(f"{severity_tag(score):<6} {score:>4}", score) if score is not None else "[N/A]   n/a"
-        print(f"{label} - {vuln['id']} - {vuln.get('summary', 'no summary')}")
+        cves = extract_cves([vuln])
+        epss_tag = ""
+        if cves and by_cve:
+            best = max(
+                (by_cve[c] for c in cves if c in by_cve),
+                key=lambda item: (1 if item.get("kev") else 0, item.get("epss") or -1.0),
+                default=None,
+            )
+            if best:
+                txt = format_epss_badge(best.get("epss"), best.get("percentile"), best.get("kev", False))
+                if txt:
+                    epss_tag = f" [{txt}]"
+        print(f"{label} - {vuln['id']}{epss_tag} - {vuln.get('summary', 'no summary')}")
 
 
 # got a headache rn fuck me, or blood pressure from the redbull. idk could be both/

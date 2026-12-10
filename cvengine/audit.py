@@ -63,8 +63,11 @@ def _audit_deps(repo_path):
     except OSVError as err:
         return {"scanned": 0, "findings": [], "components": components, "note": f"OSV unreachable ({err.reason})"}
 
+    from cvengine.epss import enrich_package_vulns
+
     answers = query_many(packages)
     vulns_out = []
+    vulns_raw = []
     failed = 0
     for (name, version, ecosystem), (vulns, err) in zip(packages, answers):
         if err:
@@ -72,6 +75,7 @@ def _audit_deps(repo_path):
         elif vulns:
             score = top_score(vulns)
             fix = fix_version(vulns, version, name, ecosystem)
+            vulns_raw.append(vulns)
             vulns_out.append(
                 {
                     "name": name,
@@ -82,7 +86,14 @@ def _audit_deps(repo_path):
                     "count": len(vulns),
                 }
             )
-    vulns_out.sort(key=lambda row: row["score"], reverse=True)
+    if vulns_out:
+        enriched = enrich_package_vulns(vulns_raw)
+        for row, info in zip(vulns_out, enriched):
+            row["cves"] = info["cves"]
+            row["epss"] = info["epss"]
+            row["epss_percentile"] = info["epss_percentile"]
+            row["kev"] = info["kev"]
+    vulns_out.sort(key=lambda row: (0 if row.get("kev") else 1, -row["score"], -(row.get("epss") or 0.0)))
     note = f"{failed} lookups failed" if failed else ""
     return {"scanned": len(packages) - failed, "findings": vulns_out, "components": components, "note": note}
 

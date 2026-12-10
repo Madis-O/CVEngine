@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 from cvengine import __version__ as VERSION
 from cvengine.display import sanitize_path, severity_tag
+from cvengine.epss import format_epss_badge
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 
@@ -152,14 +153,16 @@ def _to_markdown(result):
         lines.append("")
         for d in deps:
             upgrade = f" → fix: `{d['fix']}`" if d["fix"] else ""
+            epss_txt = format_epss_badge(d.get("epss"), d.get("epss_percentile"), d.get("kev", False))
+            epss_part = f" | {epss_txt}" if epss_txt else ""
             reach = ""
             if d.get("reachable") is True:
                 locs = d.get("imported_at") or []
-                reach = f" — **DIRECT** (`{locs[0]}`)" if locs else " — **DIRECT**"
+                reach = f" — **DIRECT** (`{sanitize_path(locs[0])}`)" if locs else " — **DIRECT**"
             elif d.get("reachable") is False:
                 reach = " — *transitive*"
             lines.append(
-                f"- **{severity_tag(d['score'])} [{d['score']:.1f}]** `{d['name']} {d['version']}`{upgrade} ({d['count']} advisories){reach}"
+                f"- **{severity_tag(d['score'])} [{d['score']:.1f}]** `{d['name']} {d['version']}`{upgrade} ({d['count']} advisories{epss_part}){reach}"
             )
         lines.append("")
 
@@ -472,12 +475,24 @@ def build_cyclonedx_sbom(result, source_path=None):
     for idx, d in enumerate(deps_sec.get("findings", []), 1):
         purl = purl_by_key.get((d["name"], d["version"], d["ecosystem"])) or _make_purl(d["name"], d["version"], d["ecosystem"])
         sev = _severity_label(d["score"]).lower()
+        ratings = [{"score": d["score"], "severity": sev, "method": "CVSSv31"}]
+        if d.get("epss") is not None:
+            ratings.append({"score": round(float(d["epss"]), 5), "method": "other", "source": {"name": "FIRST.org EPSS"}})
         entry = {
-            "id": f"CVENGINE-OSV-{idx:03d}",
-            "ratings": [{"score": d["score"], "severity": sev, "method": "CVSSv31"}],
+            "id": (d.get("cves") or [f"CVENGINE-OSV-{idx:03d}"])[0],
+            "ratings": ratings,
             "description": f"{d['name']} {d['version']} has {d['count']} known OSV advisory(ies)",
             "affects": [{"ref": purl}],
         }
+        props = []
+        if d.get("epss") is not None:
+            props.append({"name": "cvengine:epss", "value": f"{d['epss']:.5f}"})
+        if d.get("epss_percentile") is not None:
+            props.append({"name": "cvengine:epss_percentile", "value": f"{d['epss_percentile']:.5f}"})
+        if d.get("kev"):
+            props.append({"name": "cvengine:cisa_kev", "value": "true"})
+        if props:
+            entry["properties"] = props
         if d.get("fix"):
             entry["recommendation"] = f"Upgrade {d['name']} to {d['fix']}"
         if d.get("reachable") is True:

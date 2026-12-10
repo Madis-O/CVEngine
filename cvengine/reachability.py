@@ -221,6 +221,13 @@ def annotate_dep_reachability(dep_findings, file_cache=None, py_ast_cache=None):
         reachable, locs = _lookup_dep_imports(dep, index)
         dep["reachable"] = reachable
         dep["imported_at"] = locs
-    # Prioritize directly imported vulnerable packages above unused transitive ones
-    dep_findings.sort(key=lambda row: (0 if row.get("reachable") is True else 1, -row.get("score", 0.0)))
+    # Prioritize actively exploited (CISA KEV) and directly imported vulnerable packages above unused transitive ones
+    dep_findings.sort(
+        key=lambda row: (
+            0 if row.get("kev") else 1,
+            0 if row.get("reachable") is True else 1,
+            -row.get("score", 0.0),
+            -(row.get("epss") or 0.0),
+        )
+    )
     return dep_findings
