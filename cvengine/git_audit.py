@@ -21,16 +21,17 @@ def _git_bin(repo_path):
     return git
 
 
-# A scanned repo's own .git/config can make git run commands (fsmonitor hook, textconv, external diff).
-# Command-line -c and these flags beat anything the repo sets, so every git call here gets them.
-NO_EXEC = ["-c", "core.fsmonitor=false"]
-DIFF_NO_EXEC = ["--no-ext-diff", "--no-textconv"]
-LFS_FILTER_CMDS = {"git-lfs clean -- %f", "git-lfs smudge -- %f", "git-lfs filter-process"}
+# A scanned repo's own .git/config can make git run commands (fsmonitor hook, textconv, external diff,
+# gpg via log.showSignature) or reshape output to blind us (noprefix, color). Command-line -c and these
+# flags beat anything the repo sets, so every git call here gets them.
+NO_EXEC = ["-c", "core.fsmonitor=false", "-c", "log.showSignature=false"]
+DIFF_NO_EXEC = ["--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"]
 
 
 def _repo_filter_cmds(git, repo_path):
     """Filter drivers the repo's own config defines. git runs them on worktree diffs and no flag turns
-    that off, so callers refuse instead. Stock git-lfs is fine."""
+    that off, so callers refuse instead. No allowlist, not even git-lfs: on old Git for Windows a
+    git-lfs.exe dropped in the repo root wins the PATH search. Global lfs config isn't touched by this."""
     try:
         proc = subprocess.run(
             [git, "-C", repo_path, *NO_EXEC, "config", "--show-scope", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
@@ -47,8 +48,6 @@ def _repo_filter_cmds(git, repo_path):
         parts = line.split(None, 2)  # scope, key, value
         if len(parts) < 2 or parts[0] not in ("local", "worktree"):
             continue
-        if len(parts) == 3 and parts[2].strip() in LFS_FILTER_CMDS:
-            continue
         bad.append(parts[1])
     return bad
 
@@ -63,13 +62,16 @@ def changed_files_for_diff(repo_path, diff_ref):
         # '--output=/some/file' would be a git option, not a ref
         return None, f"diff: refusing suspicious git ref {diff_ref!r}"
 
-    files = set()
-    # Try merge-base diff (PR style: ref...HEAD) first, fall back to direct diff against ref.
-    # The fallback compares against the worktree, which runs filter drivers, so skip it if the repo defines any.
-    specs = [f"{diff_ref}...HEAD"]
     bad_filters = _repo_filter_cmds(git, repo_path)
-    if not bad_filters:
-        specs.append(diff_ref)
+    if bad_filters:
+        return None, (
+            f"diff: repo git config defines filter commands ({', '.join(bad_filters)}) that git would run; "
+            "refusing --diff, inspect .git/config"
+        )
+
+    files = set()
+    # Try merge-base diff (PR style: ref...HEAD) first, fall back to direct diff against ref
+    specs = [f"{diff_ref}...HEAD", diff_ref]
     ran_ok = False
     for spec in specs:
         try:
@@ -88,11 +90,6 @@ def changed_files_for_diff(repo_path, diff_ref):
         except (OSError, subprocess.SubprocessError):
             continue
 
-    if bad_filters:
-        return None, (
-            f"diff: repo git config defines filter commands ({', '.join(bad_filters)}) that git would run; "
-            "refusing --diff, inspect .git/config"
-        )
     if not ran_ok:
         return None, f"diff: unknown git ref '{diff_ref}'"
 

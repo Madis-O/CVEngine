@@ -11,7 +11,7 @@ import subprocess
 
 from cvengine.ai_audit import AI_DOT_DIRS, audit_ai_security
 from cvengine.display import sanitize_path
-from cvengine.git_audit import changed_files_for_diff, scan_git_history
+from cvengine.git_audit import NO_EXEC, changed_files_for_diff, scan_git_history
 from cvengine.hunt import HuntError, _rmtree_force, hunt_python, resolve_target
 from cvengine.iac_audit import audit_iac_security
 from cvengine.js_taint import audit_js_taint
@@ -104,8 +104,8 @@ def _repo_meta(repo_path):
     if not git or not os.path.exists(os.path.join(repo_path, ".git")):
         return meta
     for key, args in (
-        ("commit", [git, "-C", repo_path, "rev-parse", "--short", "HEAD"]),
-        ("remote", [git, "-C", repo_path, "remote", "get-url", "origin"]),
+        ("commit", [git, "-C", repo_path, *NO_EXEC, "rev-parse", "--short", "HEAD"]),
+        ("remote", [git, "-C", repo_path, *NO_EXEC, "remote", "get-url", "origin"]),
     ):
         try:
             proc = subprocess.run(args, capture_output=True, text=True, timeout=5, check=True)

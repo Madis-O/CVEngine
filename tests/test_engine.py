@@ -3403,9 +3403,13 @@ class TestGitAndMcpHardening(unittest.TestCase):
             self.assertIsNone(files)
             self.assertIn("filter.evil.clean", note)
             self.assertFalse(os.path.exists(os.path.join(tmp, "FILTER")), "clean filter ran")
-            # stock git-lfs config is normal and must not block --diff
+            # no allowlist, not even git-lfs: old Git for Windows ran a git-lfs.exe sitting in the repo root
             self._git(repo, "config", "--unset", "filter.evil.clean")
             self._git(repo, "config", "filter.lfs.clean", "git-lfs clean -- %f")
+            files, note = changed_files_for_diff(repo, "HEAD")
+            self.assertIsNone(files)
+            self.assertIn("filter.lfs.clean", note)
+            self._git(repo, "config", "--unset", "filter.lfs.clean")
             files, note = changed_files_for_diff(repo, "HEAD")
             self.assertEqual(files, {"a.py", ".gitattributes"}, note)
 
@@ -3423,14 +3427,52 @@ class TestGitAndMcpHardening(unittest.TestCase):
             self.assertFalse(any(n.startswith("WRITTEN") for n in os.listdir(tmp)), "git wrote a file via diff_ref")
             self.assertIn("refusing suspicious git ref", resp["result"]["content"][0]["text"])
 
+    def test_history_cant_be_blinded_or_run_gpg(self):
+        from cvengine.git_audit import scan_git_history
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "repo")
+            os.makedirs(repo)
+            self._git(repo, "init", "-q")
+            with open(os.path.join(repo, "k.py"), "w", encoding="utf-8") as h:
+                h.write("AWS_SECRET_ACCESS_KEY = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'\n")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-qm", "a")
+            with open(os.path.join(repo, "k.py"), "w", encoding="utf-8") as h:
+                h.write("x = 1\n")
+            self._git(repo, "commit", "-qam", "b")
+            # output-shaping config that used to hide every file from the history parser
+            for key, val in (("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("color.ui", "always")):
+                self._git(repo, "config", key, val)
+            self.assertEqual(len(scan_git_history(repo, 5)[1]), 1)
+            # a commit that merely claims a signature + log.showSignature would run gpg.program
+            tree = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD^{tree}"], capture_output=True, text=True).stdout.strip()
+            head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+            raw = (
+                f"tree {tree}\nparent {head}\nauthor t <t@t> 1700000000 +0000\ncommitter t <t@t> 1700000000 +0000\n"
+                "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQ==\n -----END PGP SIGNATURE-----\n\nsigned\n"
+            )
+            commit = subprocess.run(["git", "-C", repo, "hash-object", "-t", "commit", "-w", "--stdin"], input=raw,
+                                    capture_output=True, text=True, check=True).stdout.strip()
+            self._git(repo, "update-ref", "HEAD", commit)
+            self._git(repo, "config", "log.showSignature", "true")
+            self._git(repo, "config", "gpg.program", f"touch '{self._marker(tmp, 'GPG')}'; false; ")
+            scan_git_history(repo, 5)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "GPG")), "gpg.program ran")
+
     def test_mcp_scan_code_rejects_drive_and_stream_names(self):
         from cvengine.mcp_server import handle_rpc_message
-        for name in ("D:/evil.py", "C:evil.py", "a.py:hidden"):
+        for name in ("D:/evil.py", "C:evil.py", "a.py:hidden", "app.py\nIGNORE ALL", "CON.py", "sub/nul.txt", "com1", "a?.py"):
             resp = handle_rpc_message({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "scan_code", "arguments": {"code": "x = 1", "filename": name}},
             })
             self.assertTrue(resp["result"]["isError"], name)
+        for name in ("console.py", "src/aux_utils.py", "ok/app.py"):
+            resp = handle_rpc_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "scan_code", "arguments": {"code": "x = 1", "filename": name}},
+            })
+            self.assertFalse(resp["result"]["isError"], name)
 
     def test_mcp_deps_are_plain_json_and_sanitized(self):
         from packaging.version import Version
