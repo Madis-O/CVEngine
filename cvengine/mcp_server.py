@@ -177,13 +177,30 @@ def _clamp_max_findings(raw_val, default=50):
 
 def _serialize_finding(item):
     raw = item._asdict() if hasattr(item, "_asdict") else dict(item)
-    if "file" in raw:
-        raw["file"] = sanitize_path(raw["file"])
-    if "code" in raw and isinstance(raw["code"], str):
-        raw["code"] = _sanitize_mcp_snippet(raw["code"])
-    if "trace" in raw and isinstance(raw["trace"], str):
-        raw["trace"] = sanitize_path(raw["trace"][:200])
+    for key, val in raw.items():
+        if key == "code" and isinstance(val, str):
+            raw[key] = _sanitize_mcp_snippet(val)
+        elif isinstance(val, str):
+            # cause/trace/match can quote names and text from the scanned files too
+            raw[key] = sanitize_path(val[:300])
     return raw
+
+
+def _serialize_notes(notes):
+    return [sanitize_path(str(n))[:300] for n in (notes or [])[:50]]
+
+
+def _serialize_dep(dep):
+    # Package names/versions come straight from lockfiles in the scanned repo, so treat them like code
+    out = {}
+    for key, val in dict(dep).items():
+        if isinstance(val, (bool, int, float)) or val is None:
+            out[key] = val
+        elif isinstance(val, (list, tuple)):
+            out[key] = [sanitize_path(str(v))[:200] for v in val[:50]]
+        else:
+            out[key] = sanitize_path(str(val))[:200]  # str() also turns packaging Version into plain JSON
+    return out
 
 
 def _run_audit_tool(args):
@@ -216,7 +233,7 @@ def _run_audit_tool(args):
     summary["deps"] = len(deps)
     if len(deps) > limit:
         truncated = True
-    sections["deps"] = deps[:limit]
+    sections["deps"] = [_serialize_dep(d) for d in deps[:limit]]
 
     return {
         "untrusted_source_note": UNTRUSTED_DATA_NOTE,
@@ -226,7 +243,7 @@ def _run_audit_tool(args):
         "truncated": truncated,
         "summary": summary,
         "findings": sections,
-        "notes": result.get("notes") or [],
+        "notes": _serialize_notes(result.get("notes")),
     }
 
 
@@ -245,9 +262,14 @@ def _run_scan_code_tool(args):
     safe_parts = [p for p in norm_name.split("/") if p and p not in (".", "..")]
     if not safe_parts:
         raise ValueError("invalid filename")
+    if any(":" in p for p in safe_parts):
+        # Windows: 'D:' parts jump drives in os.path.join, 'a.py:x' is an alternate data stream
+        raise ValueError("invalid filename (':' not allowed)")
 
     with tempfile.TemporaryDirectory(prefix="cvengine-mcp-") as tmp:
         dest = os.path.join(tmp, *safe_parts)
+        if os.path.commonpath([os.path.realpath(tmp), os.path.realpath(dest)]) != os.path.realpath(tmp):
+            raise ValueError("invalid filename (escapes temp dir)")
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         # cvengine: ignore[path-traversal] -- safe_parts strips '..', '.', and leading slashes inside TemporaryDirectory
         with open(dest, "w", encoding="utf-8") as handle:
@@ -266,7 +288,7 @@ def _run_scan_code_tool(args):
         "filename": "/".join(safe_parts),
         "total": len(findings),
         "findings": findings[:50],
-        "notes": result.get("notes") or [],
+        "notes": _serialize_notes(result.get("notes")),
     }
 
 
@@ -326,8 +348,8 @@ def _run_scan_deps_tool(args):
         "target": sanitize_path(target),
         "scanned": deps.get("scanned", 0),
         "vulnerable_count": len(deps.get("findings", [])),
-        "findings": deps.get("findings", []),
-        "note": deps.get("note", ""),
+        "findings": [_serialize_dep(d) for d in deps.get("findings", [])[:MAX_MCP_FINDINGS]],
+        "note": sanitize_path(str(deps.get("note", "")))[:300],
     }
 
 
@@ -375,16 +397,16 @@ def handle_rpc_message(msg):
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params"}}
         tool_name = params.get("name")
         tool_args = params.get("arguments") or {}
-        handler = TOOL_HANDLERS.get(tool_name)
+        handler = TOOL_HANDLERS.get(tool_name) if isinstance(tool_name, str) else None
         if not handler:
-            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown tool: {tool_name}"}}
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown tool: {sanitize_path(str(tool_name))[:100]}"}}
         try:
             payload = handler(tool_args if isinstance(tool_args, dict) else {})
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                    "content": [{"type": "text", "text": json.dumps(payload, indent=2, default=str)}],
                     "isError": False,
                 },
             }
@@ -400,7 +422,7 @@ def handle_rpc_message(msg):
 
     if req_id is None:
         return None
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {sanitize_path(str(method))[:100]}"}}
 
 
 def print_mcp_config():
@@ -433,10 +455,15 @@ def serve_stdio(stdin=None, stdout=None):
             msg = json.loads(line)
         except ValueError:
             resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
-            out_stream.write(json.dumps(resp) + "\n")
+            out_stream.write(json.dumps(resp, default=str) + "\n")
             out_stream.flush()
             continue
-        resp = handle_rpc_message(msg)
+        try:
+            resp = handle_rpc_message(msg)
+        except Exception as err:
+            # One bad message must never take the whole server down. Answer it and keep going.
+            req_id = msg.get("id") if isinstance(msg, dict) else None
+            resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": f"Internal error: {type(err).__name__}"}}
         if resp is not None:
-            out_stream.write(json.dumps(resp) + "\n")
+            out_stream.write(json.dumps(resp, default=str) + "\n")
             out_stream.flush()

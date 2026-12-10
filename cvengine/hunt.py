@@ -98,7 +98,7 @@ def resolve_target(source):
         temp_dir = tempfile.mkdtemp(prefix="cvengine-hunt-")
         try:
             subprocess.run(
-                [git, "clone", "--depth", "1", source, temp_dir],
+                [git, "clone", "--depth", "1", "--", source, temp_dir],
                 capture_output=True,
                 text=True,
                 check=True,

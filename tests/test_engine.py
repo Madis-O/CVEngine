@@ -3282,5 +3282,109 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
         self.assertNotIn("SAFE", tags)
 
 
+@unittest.skipUnless(__import__("shutil").which("git"), "needs git")
+class TestGitAndMcpHardening(unittest.TestCase):
+    # A scanned repo is hostile. Its .git/config must never get git to run commands, and MCP args never become git options.
+
+    def _git(self, repo, *args):
+        subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True, capture_output=True)
+
+    def _trap_repo(self, tmp):
+        repo = os.path.join(tmp, "repo")
+        os.makedirs(repo)
+        self._git(repo, "init", "-q")
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as h:
+            h.write("*.py diff=evil\n")
+        for n in ("1", "2"):
+            with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as h:
+                h.write(f"x = {n}\n")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-qm", n)
+        with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as h:
+            h.write("x = 3\n")
+        return repo
+
+    def _marker(self, tmp, name):
+        return os.path.join(tmp, name).replace("\\", "/")
+
+    def test_repo_config_cannot_run_commands(self):
+        from cvengine.git_audit import scan_git_history
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._trap_repo(tmp)
+            self._git(repo, "config", "core.fsmonitor", f"touch '{self._marker(tmp, 'FSMON')}'; false")
+            self._git(repo, "config", "diff.evil.textconv", f"sh -c 'touch \"{self._marker(tmp, 'TEXTCONV')}\"; cat \"$0\"'")
+            files, note = changed_files_for_diff(repo, "HEAD")
+            self.assertEqual(files, {"a.py"}, note)
+            scan_git_history(repo, 5)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "FSMON")), "fsmonitor hook ran")
+            self.assertFalse(os.path.exists(os.path.join(tmp, "TEXTCONV")), "textconv driver ran")
+
+    def test_repo_filter_driver_refuses_worktree_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._trap_repo(tmp)
+            with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as h:
+                h.write("*.py filter=evil\n")
+            self._git(repo, "config", "filter.evil.clean", f"sh -c 'touch \"{self._marker(tmp, 'FILTER')}\"; cat'")
+            files, note = changed_files_for_diff(repo, "HEAD")
+            self.assertIsNone(files)
+            self.assertIn("filter.evil.clean", note)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "FILTER")), "clean filter ran")
+            # stock git-lfs config is normal and must not block --diff
+            self._git(repo, "config", "--unset", "filter.evil.clean")
+            self._git(repo, "config", "filter.lfs.clean", "git-lfs clean -- %f")
+            files, note = changed_files_for_diff(repo, "HEAD")
+            self.assertEqual(files, {"a.py", ".gitattributes"}, note)
+
+    def test_diff_ref_cannot_be_a_git_option(self):
+        from cvengine.mcp_server import handle_rpc_message
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._trap_repo(tmp)
+            out = os.path.join(tmp, "WRITTEN")
+            with patch.dict(os.environ, {"CVENGINE_MCP_ROOT": tmp}):
+                resp = handle_rpc_message({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "audit_repo", "arguments": {"path": repo, "diff_ref": f"--output={out}"}},
+                })
+            self.assertFalse(resp["result"]["isError"])
+            self.assertFalse(any(n.startswith("WRITTEN") for n in os.listdir(tmp)), "git wrote a file via diff_ref")
+            self.assertIn("refusing suspicious git ref", resp["result"]["content"][0]["text"])
+
+    def test_mcp_scan_code_rejects_drive_and_stream_names(self):
+        from cvengine.mcp_server import handle_rpc_message
+        for name in ("D:/evil.py", "C:evil.py", "a.py:hidden"):
+            resp = handle_rpc_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "scan_code", "arguments": {"code": "x = 1", "filename": name}},
+            })
+            self.assertTrue(resp["result"]["isError"], name)
+
+    def test_mcp_deps_are_plain_json_and_sanitized(self):
+        from packaging.version import Version
+        from cvengine.mcp_server import _serialize_dep
+        dep = _serialize_dep({"name": "evil\npkg\x1b[2J", "version": "1.0", "fix": Version("1.2.3"), "cves": ["CVE-1\n"], "score": 7.5, "kev": False})
+        json.dumps(dep)
+        self.assertEqual(dep["fix"], "1.2.3")
+        self.assertNotIn("\n", dep["name"])
+        self.assertNotIn("\x1b", dep["name"])
+        self.assertNotIn("\n", dep["cves"][0])
+
+    def test_mcp_server_survives_hostile_messages(self):
+        import io
+        from cvengine.mcp_server import serve_stdio
+        hostile = [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": ["x"]}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": {"a": 1}}},
+            {"jsonrpc": "2.0", "id": 3, "method": ["initialize"]},
+            {"jsonrpc": "2.0", "id": 4, "method": "initialize", "params": ["x"]},
+            [1, 2], "str", None,
+        ]
+        lines = "\n".join(json.dumps(m) for m in hostile) + "\nnot json\n" + json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}) + "\n"
+        out = io.StringIO()
+        serve_stdio(io.StringIO(lines), out)
+        replies = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual(len(replies), len(hostile) + 2)
+        self.assertEqual(replies[-1], {"jsonrpc": "2.0", "id": 99, "result": {}})
+
+
 if __name__ == "__main__":
     unittest.main()

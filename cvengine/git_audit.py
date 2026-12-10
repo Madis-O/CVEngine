@@ -21,19 +21,60 @@ def _git_bin(repo_path):
     return git
 
 
+# A scanned repo's own .git/config can make git run commands (fsmonitor hook, textconv, external diff).
+# Command-line -c and these flags beat anything the repo sets, so every git call here gets them.
+NO_EXEC = ["-c", "core.fsmonitor=false"]
+DIFF_NO_EXEC = ["--no-ext-diff", "--no-textconv"]
+LFS_FILTER_CMDS = {"git-lfs clean -- %f", "git-lfs smudge -- %f", "git-lfs filter-process"}
+
+
+def _repo_filter_cmds(git, repo_path):
+    """Filter drivers the repo's own config defines. git runs them on worktree diffs and no flag turns
+    that off, so callers refuse instead. Stock git-lfs is fine."""
+    try:
+        proc = subprocess.run(
+            [git, "-C", repo_path, *NO_EXEC, "config", "--show-scope", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ["(couldn't read git config)"]
+    if proc.returncode not in (0, 1):  # 1 = nothing matched
+        return ["(couldn't read git config)"]
+    bad = []
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 2)  # scope, key, value
+        if len(parts) < 2 or parts[0] not in ("local", "worktree"):
+            continue
+        if len(parts) == 3 and parts[2].strip() in LFS_FILTER_CMDS:
+            continue
+        bad.append(parts[1])
+    return bad
+
+
 def changed_files_for_diff(repo_path, diff_ref):
     repo_path = os.path.abspath(repo_path)
     git = _git_bin(repo_path)
     if not git:
         return None, "diff: not a git repository"
+    diff_ref = str(diff_ref or "").strip()
+    if not diff_ref or diff_ref.startswith("-") or any(ord(c) < 32 for c in diff_ref):
+        # '--output=/some/file' would be a git option, not a ref
+        return None, f"diff: refusing suspicious git ref {diff_ref!r}"
 
     files = set()
-    # Try merge-base diff (PR style: ref...HEAD) first, fall back to direct diff against ref
+    # Try merge-base diff (PR style: ref...HEAD) first, fall back to direct diff against ref.
+    # The fallback compares against the worktree, which runs filter drivers, so skip it if the repo defines any.
+    specs = [f"{diff_ref}...HEAD"]
+    bad_filters = _repo_filter_cmds(git, repo_path)
+    if not bad_filters:
+        specs.append(diff_ref)
     ran_ok = False
-    for spec in (f"{diff_ref}...HEAD", diff_ref):
+    for spec in specs:
         try:
             proc = subprocess.run(
-                [git, "-C", repo_path, "diff", "--name-only", "--diff-filter=ACMR", spec],
+                [git, "-C", repo_path, *NO_EXEC, "diff", *DIFF_NO_EXEC, "--name-only", "--diff-filter=ACMR", spec],
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -47,6 +88,11 @@ def changed_files_for_diff(repo_path, diff_ref):
         except (OSError, subprocess.SubprocessError):
             continue
 
+    if bad_filters:
+        return None, (
+            f"diff: repo git config defines filter commands ({', '.join(bad_filters)}) that git would run; "
+            "refusing --diff, inspect .git/config"
+        )
     if not ran_ok:
         return None, f"diff: unknown git ref '{diff_ref}'"
 
@@ -54,7 +100,7 @@ def changed_files_for_diff(repo_path, diff_ref):
     if diff_ref == "HEAD":
         try:
             proc = subprocess.run(
-                [git, "-C", repo_path, "ls-files", "--others", "--exclude-standard"],
+                [git, "-C", repo_path, *NO_EXEC, "ls-files", "--others", "--exclude-standard"],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -80,7 +126,7 @@ def scan_git_history(repo_path, max_commits=50):
     try:
         proc = subprocess.run(
             [
-                git, "-C", repo_path, "log",
+                git, "-C", repo_path, *NO_EXEC, "log", *DIFF_NO_EXEC,
                 f"-n{limit}", "--no-merges",
                 "--pretty=format:===COMMIT:%h===",
                 "-p", "--unified=0",
