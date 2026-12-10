@@ -3492,11 +3492,17 @@ class TestGitAndMcpHardening(unittest.TestCase):
                 f"tree {tree}\nparent {head}\nauthor t <t@t> 1700000000 +0000\ncommitter t <t@t> 1700000000 +0000\n"
                 "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQ==\n -----END PGP SIGNATURE-----\n\nsigned\n"
             )
-            commit = subprocess.run(["git", "-C", repo, "hash-object", "-t", "commit", "-w", "--stdin"], input=raw,
-                                    capture_output=True, text=True, check=True).stdout.strip()
+            # bytes, not text: text mode on Windows turns \n into \r\n and git rejects the object
+            commit = subprocess.run(["git", "-C", repo, "hash-object", "-t", "commit", "-w", "--stdin"], input=raw.encode(),
+                                    capture_output=True, check=True).stdout.decode().strip()
             self._git(repo, "update-ref", "HEAD", commit)
+            # gpg.program is run directly (no shell), so it has to be a real script. Git for Windows runs shebangs too.
+            fake_gpg = os.path.join(tmp, "fakegpg.sh")
+            with open(fake_gpg, "w", encoding="utf-8", newline="\n") as h:
+                h.write(f"#!/bin/sh\ntouch '{self._marker(tmp, 'GPG')}'\nexit 1\n")
+            os.chmod(fake_gpg, 0o755)
             self._git(repo, "config", "log.showSignature", "true")
-            self._git(repo, "config", "gpg.program", f"touch '{self._marker(tmp, 'GPG')}'; false; ")
+            self._git(repo, "config", "gpg.program", fake_gpg.replace("\\", "/"))
             scan_git_history(repo, 5)
             self.assertFalse(os.path.exists(os.path.join(tmp, "GPG")), "gpg.program ran")
 
