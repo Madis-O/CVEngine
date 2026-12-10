@@ -413,7 +413,9 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
         hunt_findings = []
         hunt_skipped = []
         hunt_note = ""
-        if only_files is not None and not any(p.endswith(".py") for p in only_files):
+        if max_examples <= 0:
+            hunt_note = "skipped"
+        elif only_files is not None and not any(p.endswith(".py") for p in only_files):
             hunt_note = "no changed Python files in diff"
         else:
             try:

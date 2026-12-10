@@ -2135,6 +2135,55 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
         uri = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
         self.assertEqual(uri, "evil\\nfake.py")
 
+    def test_mcp_stdio_server_protocol_and_tools(self):
+        import io
+        from cvengine.mcp_server import serve_stdio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "app.py"), "w", encoding="utf-8") as h:
+                h.write("import os\ndef run(cmd):\n    os.system(cmd)\n")
+
+            reqs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "test"}}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "scan_code", "arguments": {"filename": "vuln.py", "code": "import os\ndef f(x):\n    os.system(x)\n"}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "audit_repo", "arguments": {"path": tmp, "check_deps": False}}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "audit_repo", "arguments": {"path": os.path.join(tmp, "does_not_exist")}}},
+            ]
+            in_buf = io.StringIO("\n".join(json.dumps(r) for r in reqs) + "\n")
+            out_buf = io.StringIO()
+            serve_stdio(stdin=in_buf, stdout=out_buf)
+
+            responses = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+            # Notification produces no response -> 6 responses for 7 messages
+            self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5, 6])
+
+            # 1. initialize
+            self.assertEqual(responses[0]["result"]["protocolVersion"], "2025-03-26")
+            self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "cvengine")
+
+            # 3. tools/list
+            tool_names = {t["name"] for t in responses[2]["result"]["tools"]}
+            self.assertEqual(tool_names, {"audit_repo", "scan_code", "lookup_package", "scan_dependencies"})
+            self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in responses[2]["result"]["tools"]))
+
+            # 4. scan_code catches os.system(x)
+            self.assertFalse(responses[3]["result"]["isError"])
+            scan_payload = json.loads(responses[3]["result"]["content"][0]["text"])
+            self.assertGreaterEqual(scan_payload["total"], 1)
+            self.assertTrue(any(f["rule"] == "os-shell-exec" for f in scan_payload["findings"]))
+
+            # 5. audit_repo returns findings + untrusted_source_note
+            self.assertFalse(responses[4]["result"]["isError"])
+            audit_payload = json.loads(responses[4]["result"]["content"][0]["text"])
+            self.assertIn("untrusted_source_note", audit_payload)
+            self.assertGreaterEqual(audit_payload["summary"]["taint"] + audit_payload["summary"]["static"], 1)
+
+            # 6. bad path returns clean isError=True
+            self.assertTrue(responses[5]["result"]["isError"])
+
 
 if __name__ == "__main__":
     unittest.main()

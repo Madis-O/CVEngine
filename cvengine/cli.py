@@ -141,9 +141,10 @@ def run():
         epilog=HELP_EXAMPLES,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("package", nargs="?", metavar="command|package", help="audit, hunt, update, or a PyPI package name")
+    parser.add_argument("package", nargs="?", metavar="command|package", help="audit, hunt, mcp, update, or a PyPI package name")
     parser.add_argument("version", nargs="?", metavar="target|version", help="repo path/URL or package version")
     parser.add_argument("--check", action="store_true", help="With 'update': check latest GitHub commit without installing")
+    parser.add_argument("--print-config", action="store_true", help="With 'mcp': print ready-to-paste Claude Code / Cursor MCP config")
     parser.add_argument("--examples", type=int, default=None, help="Hypothesis examples per target (default: 50)")
     parser.add_argument("--out", help="Write audit report to a .md or .json file")
     parser.add_argument("--advisory", help="Write GHSA/CVE disclosure draft to a .md file")
@@ -171,6 +172,14 @@ def run():
 
     if args.package == "update":
         run_update(check_only=args.check)
+        raise SystemExit
+
+    if args.package == "mcp":
+        from cvengine.mcp_server import print_mcp_config, serve_stdio
+        if args.print_config:
+            print_mcp_config()
+        else:
+            serve_stdio()
         raise SystemExit
 
     if args.package == "hunt":
