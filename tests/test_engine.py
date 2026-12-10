@@ -1985,6 +1985,68 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             )
             self.assertNotIn("safe.tf", by_file)
 
+    def test_updater_retry_fallback_and_cyclonedx_sbom(self):
+        import io
+        import urllib.error
+        from cvengine import updater
+        from cvengine.export import build_cyclonedx_sbom, export_sbom
+
+        # 1. Resilient updater recovers from 504 on primary archive URL by falling back to GitHub API zipball
+        seen_urls = []
+
+        def _fake_urlopen(req, timeout=60):
+            seen_urls.append(req.full_url)
+            if len(seen_urls) == 1:
+                raise urllib.error.HTTPError(req.full_url, 504, "Gateway Time-out", {}, None)
+            return io.BytesIO(b"PK\x03\x04fakezip")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "out.zip")
+            with patch.object(updater.urllib.request, "urlopen", side_effect=_fake_urlopen):
+                updater._download_archive(dest, retries=3, backoff=0)
+            self.assertEqual(seen_urls, [updater.ARCHIVE_URL, updater.ARCHIVE_FALLBACK_URL])
+            with open(dest, "rb") as h:
+                self.assertEqual(h.read(), b"PK\x03\x04fakezip")
+
+            # 2. CycloneDX 1.5 SBOM with purls & VEX reachability states
+            fake_result = {
+                "target": "demo-app",
+                "commit": "abc1234",
+                "timestamp": "2026-12-10T15:00:00Z",
+                "deps": {
+                    "components": [
+                        {"name": "PyYAML", "version": "5.3", "ecosystem": "PyPI"},
+                        {"name": "@scope/ui", "version": "2.0.0", "ecosystem": "npm"},
+                        {"name": "org.apache.logging.log4j:log4j-core", "version": "2.14.1", "ecosystem": "Maven"},
+                    ],
+                    "findings": [
+                        {
+                            "name": "PyYAML", "version": "5.3", "ecosystem": "PyPI",
+                            "score": 9.8, "fix": "5.4", "count": 1,
+                            "reachable": True, "imported_at": ["app.py:2"],
+                        },
+                        {
+                            "name": "@scope/ui", "version": "2.0.0", "ecosystem": "npm",
+                            "score": 7.5, "fix": "2.0.1", "count": 1,
+                            "reachable": False, "imported_at": [],
+                        },
+                    ],
+                },
+            }
+            sbom_path = os.path.join(tmp, "bom.cdx.json")
+            export_sbom(fake_result, sbom_path)
+            with open(sbom_path, encoding="utf-8") as h:
+                bom = json.load(h)
+            self.assertEqual(bom["bomFormat"], "CycloneDX")
+            self.assertEqual(bom["specVersion"], "1.5")
+            purls = {c["purl"] for c in bom["components"]}
+            self.assertIn("pkg:pypi/PyYAML@5.3", purls)
+            self.assertIn("pkg:npm/%40scope/ui@2.0.0", purls)
+            self.assertIn("pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1", purls)
+            states = {v["affects"][0]["ref"]: v["analysis"]["state"] for v in bom["vulnerabilities"]}
+            self.assertEqual(states["pkg:pypi/PyYAML@5.3"], "exploitable")
+            self.assertEqual(states["pkg:npm/%40scope/ui@2.0.0"], "not_affected")
+
 
 if __name__ == "__main__":
     unittest.main()

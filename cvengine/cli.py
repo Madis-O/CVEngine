@@ -101,10 +101,10 @@ def run_hunt(target, max_examples=50, allow_unsafe=False):
     report.hunt_report(tested, findings, skipped)
 
 
-def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_path=None, sarif_path=None, fail_on=None, allow_unsafe=False, diff_ref=None, history_commits=0, baseline_path=None):
+def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_path=None, sarif_path=None, sbom_path=None, fail_on=None, allow_unsafe=False, diff_ref=None, history_commits=0, baseline_path=None):
     from cvengine import report
     from cvengine.audit import audit_repo, exceeds_threshold
-    from cvengine.export import export_advisory, export_report, export_sarif
+    from cvengine.export import export_advisory, export_report, export_sarif, export_sbom
     from cvengine.hunt import HuntError
 
     try:
@@ -127,7 +127,8 @@ def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_
     exported = export_report(result, out_path) if out_path else None
     advisory = export_advisory(result, advisory_path) if advisory_path else None
     sarif = export_sarif(result, sarif_path) if sarif_path else None
-    report.audit_report(result, exported_path=exported, advisory_path=advisory, sarif_path=sarif)
+    sbom = export_sbom(result, sbom_path, source_path=target if os.path.isdir(os.path.expanduser(target)) else None) if sbom_path else None
+    report.audit_report(result, exported_path=exported, advisory_path=advisory, sarif_path=sarif, sbom_path=sbom)
     if exceeds_threshold(result, fail_on):
         raise SystemExit(2)
 
@@ -146,6 +147,7 @@ def run():
     parser.add_argument("--out", help="Write audit report to a .md or .json file")
     parser.add_argument("--advisory", help="Write GHSA/CVE disclosure draft to a .md file")
     parser.add_argument("--sarif", help="Write SARIF 2.1.0 output for GitHub Code Scanning / SIEM")
+    parser.add_argument("--sbom", help="Write CycloneDX 1.5 JSON SBOM (with purls & VEX reachability)")
     parser.add_argument("--fail-on", choices=["low", "medium", "high", "critical"], default=None, help="Exit 2 if any finding meets threshold")
     parser.add_argument("--no-deps", action="store_true", help="Skip OSV dependency check during audit")
     parser.add_argument("--diff", metavar="REF", default=None, help="Audit only files changed vs a git ref (e.g. main or HEAD~1)")
@@ -185,6 +187,7 @@ def run():
             out_path=args.out,
             advisory_path=args.advisory,
             sarif_path=args.sarif,
+            sbom_path=args.sbom,
             fail_on=fail_on,
             allow_unsafe=allow_unsafe,
             diff_ref=args.diff,

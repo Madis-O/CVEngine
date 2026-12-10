@@ -34,7 +34,7 @@ def hunt_failed(error):
     print(f"Hunt failed for {error.target}: {error.reason}")
 
 
-def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None):
+def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None, sbom_path=None):
     secrets = result["secrets"]["findings"]
     stealth = (result.get("stealth") or {}).get("findings", [])
     taint = (result.get("taint") or {}).get("findings", [])
@@ -134,7 +134,7 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
         print()
         print("Notes: " + " | ".join(notes))
 
-    if exported_path or advisory_path or sarif_path:
+    if exported_path or advisory_path or sarif_path or sbom_path:
         print()
     if exported_path:
         print(f"Report written to {exported_path}")
@@ -142,6 +142,8 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
         print(f"GHSA/CVE advisory draft written to {advisory_path}")
     if sarif_path:
         print(f"SARIF 2.1.0 written to {sarif_path}")
+    if sbom_path:
+        print(f"CycloneDX 1.5 SBOM written to {sbom_path}")
 
 
 def hunt_report(tested, findings, skipped=None, show_skipped=5):

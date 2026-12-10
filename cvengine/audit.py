@@ -56,10 +56,11 @@ def _audit_deps(repo_path):
     if not packages:
         return {"scanned": 0, "findings": [], "note": f"{len(skipped)} unpinned packages skipped"}
 
+    components = [{"name": n, "version": v, "ecosystem": e} for n, v, e in packages]
     try:
         check_reachable()
     except OSVError as err:
-        return {"scanned": 0, "findings": [], "note": f"OSV unreachable ({err.reason})"}
+        return {"scanned": 0, "findings": [], "components": components, "note": f"OSV unreachable ({err.reason})"}
 
     answers = query_many(packages)
     vulns_out = []
@@ -82,7 +83,7 @@ def _audit_deps(repo_path):
             )
     vulns_out.sort(key=lambda row: row["score"], reverse=True)
     note = f"{failed} lookups failed" if failed else ""
-    return {"scanned": len(packages) - failed, "findings": vulns_out, "note": note}
+    return {"scanned": len(packages) - failed, "findings": vulns_out, "components": components, "note": note}
 
 
 def _repo_meta(repo_path):

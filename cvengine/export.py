@@ -2,6 +2,8 @@
 # Turns findings into ticket reports, copy-pasteable GHSA drafts, or CI/SOC SARIF 2.1.0 feeds.
 import json
 import os
+import uuid
+from urllib.parse import quote
 
 from cvengine import __version__ as VERSION
 from cvengine.display import severity_tag
@@ -407,3 +409,103 @@ def export_advisory(result, out_path):
 
 def export_sarif(result, out_path):
     return _write_file(out_path, json.dumps(build_sarif(result), indent=2) + "\n")
+
+
+PURL_TYPES = {
+    "PyPI": "pypi",
+    "npm": "npm",
+    "Go": "golang",
+    "crates.io": "cargo",
+    "Packagist": "composer",
+    "RubyGems": "gem",
+    "Maven": "maven",
+    "NuGet": "nuget",
+}
+
+
+def _make_purl(name, version, ecosystem):
+    ptype = PURL_TYPES.get(ecosystem, ecosystem.lower() or "generic")
+    if ptype == "maven" and ":" in name:
+        group, artifact = name.split(":", 1)
+        return f"pkg:maven/{quote(group, safe='')}/{quote(artifact, safe='')}@{quote(str(version), safe='')}"
+    if ptype == "npm" and name.startswith("@") and "/" in name:
+        scope, pkg = name.split("/", 1)
+        return f"pkg:npm/{quote(scope, safe='')}/{quote(pkg, safe='')}@{quote(str(version), safe='')}"
+    return f"pkg:{ptype}/{quote(name, safe='/')}@{quote(str(version), safe='')}"
+
+
+def build_cyclonedx_sbom(result, source_path=None):
+    deps_sec = result.get("deps") or {}
+    components_raw = list(deps_sec.get("components") or [])
+    if not components_raw and source_path and os.path.isdir(source_path):
+        from cvengine.discover import DiscoverError
+        from cvengine.project import read_project
+        try:
+            pkgs, _ = read_project(source_path)
+            components_raw = [{"name": n, "version": v, "ecosystem": e} for n, v, e in pkgs]
+        except DiscoverError:
+            pass
+    if not components_raw:
+        components_raw = [
+            {"name": d["name"], "version": d["version"], "ecosystem": d["ecosystem"]}
+            for d in deps_sec.get("findings", [])
+        ]
+
+    components = []
+    purl_by_key = {}
+    for item in components_raw:
+        key = (item["name"], item["version"], item["ecosystem"])
+        if key in purl_by_key:
+            continue
+        purl = _make_purl(item["name"], item["version"], item["ecosystem"])
+        purl_by_key[key] = purl
+        components.append({
+            "type": "library",
+            "bom-ref": purl,
+            "name": item["name"],
+            "version": str(item["version"]),
+            "purl": purl,
+        })
+
+    vulns = []
+    for idx, d in enumerate(deps_sec.get("findings", []), 1):
+        purl = purl_by_key.get((d["name"], d["version"], d["ecosystem"])) or _make_purl(d["name"], d["version"], d["ecosystem"])
+        sev = _severity_label(d["score"]).lower()
+        entry = {
+            "id": f"CVENGINE-OSV-{idx:03d}",
+            "ratings": [{"score": d["score"], "severity": sev, "method": "CVSSv31"}],
+            "description": f"{d['name']} {d['version']} has {d['count']} known OSV advisory(ies)",
+            "affects": [{"ref": purl}],
+        }
+        if d.get("fix"):
+            entry["recommendation"] = f"Upgrade {d['name']} to {d['fix']}"
+        if d.get("reachable") is True:
+            locs = d.get("imported_at") or []
+            entry["analysis"] = {"state": "exploitable", "detail": f"Directly imported at {', '.join(locs)}" if locs else "Directly imported"}
+        elif d.get("reachable") is False:
+            entry["analysis"] = {"state": "not_affected", "detail": "Not directly imported in application source (transitive)"}
+        vulns.append(entry)
+
+    bom = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+        "version": 1,
+        "metadata": {
+            "timestamp": result.get("timestamp", ""),
+            "tools": [{"vendor": "CVEngine", "name": "CVEngine", "version": VERSION}],
+            "component": {
+                "type": "application",
+                "name": os.path.basename(str(result.get("target", "")).rstrip("/\\")) or str(result.get("target", "")),
+                "version": result.get("commit") or "HEAD",
+            },
+        },
+        "components": components,
+    }
+    if vulns:
+        bom["vulnerabilities"] = vulns
+    return bom
+
+
+def export_sbom(result, out_path, source_path=None):
+    return _write_file(out_path, json.dumps(build_cyclonedx_sbom(result, source_path=source_path), indent=2) + "\n")

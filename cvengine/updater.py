@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -19,7 +20,9 @@ from cvengine import __version__ as VERSION
 REPO_SLUG = "Madis-O/CVEngine"
 REPO_BRANCH = "main"
 ARCHIVE_URL = f"https://github.com/{REPO_SLUG}/archive/refs/heads/{REPO_BRANCH}.zip"
+ARCHIVE_FALLBACK_URL = f"https://api.github.com/repos/{REPO_SLUG}/zipball/{REPO_BRANCH}"
 COMMIT_API_URL = f"https://api.github.com/repos/{REPO_SLUG}/commits/{REPO_BRANCH}"
+TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
 
 
 class UpdateError(Exception):
@@ -305,14 +308,29 @@ def _missing_archive_deps(zip_path):
     return missing
 
 
-def _download_archive(dest_path, timeout=60):
-    req = urllib.request.Request(ARCHIVE_URL, headers={"User-Agent": f"CVEngine/{VERSION}"})
-    try:
-        # cvengine: ignore[ssrf-request] -- hardcoded ARCHIVE_URL constant
-        with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as out:
-            shutil.copyfileobj(resp, out)
-    except (urllib.error.URLError, OSError) as err:
-        raise UpdateError(f"could not download update archive ({err})")
+def _download_archive(dest_path, timeout=60, retries=3, backoff=1.0):
+    urls = (ARCHIVE_URL, ARCHIVE_FALLBACK_URL)
+    last_err = None
+    for attempt in range(max(1, retries)):
+        url = urls[attempt % len(urls)]
+        headers = {"User-Agent": f"CVEngine/{VERSION}"}
+        if url == ARCHIVE_FALLBACK_URL:
+            headers["Accept"] = "application/vnd.github+json"
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            # cvengine: ignore[ssrf-request] -- hardcoded GitHub archive/zipball URL constants
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            return
+        except urllib.error.HTTPError as err:
+            last_err = err
+            if err.code not in TRANSIENT_HTTP_CODES and attempt + 1 >= len(urls):
+                break
+        except (urllib.error.URLError, OSError) as err:
+            last_err = err
+        if attempt + 1 < retries and backoff > 0:
+            time.sleep(backoff * (attempt + 1))
+    raise UpdateError(f"could not download update archive ({last_err})")
 
 
 def _update_pip_archive(on_status=None):
