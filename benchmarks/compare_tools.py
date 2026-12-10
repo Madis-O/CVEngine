@@ -74,10 +74,13 @@ def _tool_version(binary):
     return m.group(0) if m else "?"
 
 
-def flags_cvengine(owasp_dir, strict):
+def run_cvengine(owasp_dir):
     # Whole repo in one go, same input the other tools get. run_benchmark.py scans each case alone instead;
     # the two agree today, if they ever drift that's cross-file bleed worth looking at.
-    res = audit_repo(owasp_dir, max_examples=0, check_deps=False)
+    return audit_repo(owasp_dir, max_examples=0, check_deps=False), f"CVEngine {CVENGINE_VERSION}"
+
+
+def flags_cvengine(res, strict):
     out = defaultdict(set)
     for sec in ("taint", "static", "stealth", "secrets"):
         for f in (res.get(sec) or {}).get("findings", []):
@@ -172,17 +175,16 @@ def main():
     results = {}
     for tool in wanted:
         if tool == "cvengine":
-            label = f"CVEngine {CVENGINE_VERSION}"
-            for view in ("strict", "all"):
-                results[f"{label} [{view}]"] = score(flags_cvengine(owasp_dir, view == "strict"), cases)
-            continue
-        if tool not in ("bandit", "semgrep"):
+            data, label = run_cvengine(owasp_dir)
+            flagger = flags_cvengine
+        elif tool in ("bandit", "semgrep"):
+            binary = getattr(args, tool)
+            if not binary or not os.path.exists(binary):
+                sys.exit(f"{tool} not found. Install it (see benchmarks/README.md) or pass --{tool} /path/to/{tool}")
+            data, label = (run_bandit if tool == "bandit" else run_semgrep)(owasp_dir, binary)
+            flagger = flags_bandit if tool == "bandit" else flags_semgrep
+        else:
             sys.exit(f"unknown tool '{tool}'")
-        binary = getattr(args, tool)
-        if not binary or not os.path.exists(binary):
-            sys.exit(f"{tool} not found. Install it (see benchmarks/README.md) or pass --{tool} /path/to/{tool}")
-        data, label = (run_bandit if tool == "bandit" else run_semgrep)(owasp_dir, binary)
-        flagger = flags_bandit if tool == "bandit" else flags_semgrep
         for view in ("strict", "all"):
             results[f"{label} [{view}]"] = score(flagger(data, view == "strict"), cases)
 
