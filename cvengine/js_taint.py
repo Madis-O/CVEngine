@@ -44,8 +44,8 @@ JS_SINK_HINTS = (
 )
 
 JS_EXPORT_FUNC_RE = re.compile(
-    r"(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]{0,300})\)\s*(?::[^{;]+)?\{"
-    r"|export\s+const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\(([^)]{0,300})\)\s*(?::[^=>{]+)?=>\s*\{"
+    r"(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]{0,400})\)"
+    r"|export\s+const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\(([^)]{0,400})\)"
 )
 JS_CALL_RE = re.compile(r"(?<![.\w])([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
 
@@ -544,6 +544,51 @@ def _walk_js_lines(raw_lines, lines, rel_path, initial_env=None, base_lineno=1, 
     return findings
 
 
+def _find_func_body_brace(text, pos, is_arrow):
+    # Skip optional TypeScript return type (including nested Promise<{ ... }>) to find the real body '{'
+    n = len(text)
+    end = min(n, pos + 500)
+    i = pos
+    while i < end and text[i].isspace():
+        i += 1
+    if i < end and text[i] == ":":
+        i += 1
+        angle = 0
+        brace = 0
+        paren = 0
+        while i < end:
+            ch = text[i]
+            if ch == "<":
+                angle += 1
+            elif ch == ">" and (i == 0 or text[i - 1] != "="):
+                angle = max(0, angle - 1)
+            elif ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "{":
+                if not is_arrow and angle == 0 and brace == 0 and paren == 0:
+                    return i
+                brace += 1
+            elif ch == "}":
+                brace = max(0, brace - 1)
+            elif ch == "=" and i + 1 < end and text[i + 1] == ">" and angle == 0 and brace == 0 and paren == 0:
+                if is_arrow:
+                    i += 2
+                    break
+            elif ch == ";" and angle == 0 and brace == 0 and paren == 0:
+                return -1
+            i += 1
+    while i < end and text[i].isspace():
+        i += 1
+    if is_arrow:
+        if text[i:i + 2] == "=>":
+            i += 2
+            while i < end and text[i].isspace():
+                i += 1
+    return i if (i < end and text[i] == "{") else -1
+
+
 def _extract_js_sink_summaries(source, rel_path):
     if ("export " not in source and "module.exports" not in source) or not any(h in source for h in JS_SINK_HINTS):
         return []
@@ -556,18 +601,21 @@ def _extract_js_sink_summaries(source, rel_path):
     summaries = []
 
     for m in JS_EXPORT_FUNC_RE.finditer(cleaned):
+        is_arrow = m.group(1) is None
         fn_name = m.group(1) or m.group(3)
-        param_str = m.group(2) if m.group(1) else m.group(4)
+        param_str = m.group(2) if not is_arrow else m.group(4)
         if not fn_name or fn_name in AMBIGUOUS_JS_FUNCS:
             continue
         # Only summarize non-exported `function foo()` if CommonJS module.exports is present
-        if m.group(1) and not m.group(0).lstrip().startswith("export") and not has_cjs:
+        if not is_arrow and not m.group(0).lstrip().startswith("export") and not has_cjs:
             continue
         slots = _parse_js_params(param_str)
         if not slots:
             continue
+        brace_pos = _find_func_body_brace(cleaned, m.end(), is_arrow)
+        if brace_pos < 0:
+            continue
         fn_line = cleaned.count("\n", 0, m.start()) + 1
-        brace_pos = m.end() - 1
         body = _extract_balanced_braces(cleaned, brace_pos)
         if not body or not any(h in body for h in JS_SINK_HINTS):
             continue

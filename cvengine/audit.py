@@ -271,6 +271,12 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
 
             if web_findings:
                 seen_static = {(f.rule, f.file, f.line) for f in raw_static}
+                token_leak_locs = {(f.file, f.line) for f in web_findings if f.rule == "ssrf-token-leak"}
+                if token_leak_locs:
+                    raw_static = [
+                        f for f in raw_static
+                        if not (f.rule == "ssrf-request" and (f.file, f.line) in token_leak_locs)
+                    ]
                 for wf in web_findings:
                     if (wf.rule, wf.file, wf.line) not in seen_static:
                         raw_static.append(wf)

@@ -388,7 +388,7 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
 
     if isinstance(node.func, ast.Attribute) and node.func.attr in ("open", "read_text", "read_bytes", "write_text", "write_bytes"):
         trace, kinds = _expr_taint(node.func.value, env, return_summaries)
-        if trace and "path" in kinds:
+        if trace and "path" in kinds and _is_path_composed_or_external(node.func.value, trace):
             record(
                 "path-traversal",
                 trace,

@@ -180,6 +180,8 @@ def _mask(value):
 def _looks_placeholder(text):
     if text.startswith(("$", "<", "{", "%", "/")):
         return True
+    if "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" in text:
+        return True
     lower = text.lower()
     if lower in EXACT_PLACEHOLDERS:
         return True
@@ -194,7 +196,7 @@ def _is_doc_or_test_path(rel_path):
     fname = parts[-1]
     return (
         fname.startswith("test_")
-        or fname.endswith(("_test.py", "_test.go", "test.java", ".test.js", ".test.ts", ".spec.js", ".spec.ts", ".rst", ".md"))
+        or fname.endswith(("_test.py", "_test.go", "test.java", ".test.js", ".test.ts", ".spec.js", ".spec.ts", ".min.js", ".min.css", ".rst", ".md"))
     )
 
 

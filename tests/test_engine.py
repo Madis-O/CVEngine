@@ -1454,6 +1454,55 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             self.assertEqual(static_rules_2, ["unsafe-deserialize"])
             self.assertTrue(any("baseline finding(s) filtered" in n for n in res2["notes"]))
 
+    def test_ts_multiline_promise_return_taint_dedupe_and_const_ternary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Multi-line TS function returning Promise<{ url: string }> must summarize for cross-file JS taint
+            with open(os.path.join(tmp, "meta.ts"), "w", encoding="utf-8") as h:
+                h.write(
+                    "export async function getMediaUrl(\n"
+                    "  args: GetMediaUrlArgs\n"
+                    "): Promise<{ url: string; mimeType: string }> {\n"
+                    "  const { mediaId, accessToken } = args;\n"
+                    "  const res = await fetch(`${META_API_BASE}/${mediaId}`, { headers: { Authorization: `Bearer ${accessToken}` } });\n"
+                    "  return res.json();\n"
+                    "}\n"
+                    "export async function downloadMedia(downloadUrl: string, accessToken: string) {\n"
+                    "  return fetch(downloadUrl, { headers: { Authorization: `Bearer ${accessToken}` } });\n"
+                    "}\n"
+                )
+            with open(os.path.join(tmp, "route.ts"), "w", encoding="utf-8") as h:
+                h.write(
+                    "export async function GET(request: Request, { params }: { params: Promise<{ mediaId: string }> }) {\n"
+                    "  const { mediaId } = await params;\n"
+                    "  const info = await getMediaUrl({ mediaId, accessToken });\n"
+                    "  return info;\n"
+                    "}\n"
+                )
+            # 2. os.system('cls' if os.name == 'nt' else 'clear'), direct Path.open(), and Base64 alphabet must not FP
+            with open(os.path.join(tmp, "cli_util.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import os\n"
+                    "def clear():\n"
+                    "    os.system('cls' if os.name == 'nt' else 'clear')\n"
+                    "def read_hash(path):\n"
+                    "    with path.open('rb') as f:\n"
+                    "        return f.read()\n"
+                )
+            with open(os.path.join(tmp, "worker.min.js"), "w", encoding="utf-8") as h:
+                h.write('var key = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";\n')
+
+            res = audit_repo(tmp, check_deps=False, allow_unsafe=False)
+            taint_pairs = {(f.file, f.rule) for f in res["taint"]["findings"]}
+            self.assertIn(("route.ts", "ssrf-request"), taint_pairs)
+            self.assertNotIn(("cli_util.py", "path-traversal"), taint_pairs)
+
+            static_pairs = [(f.file, f.rule, f.line) for f in res["static"]["findings"]]
+            self.assertNotIn(("cli_util.py", "os-shell-exec", 3), static_pairs)
+            # ssrf-token-leak must supersede generic ssrf-request on meta.ts:9
+            self.assertIn(("meta.ts", "ssrf-token-leak", 9), static_pairs)
+            self.assertNotIn(("meta.ts", "ssrf-request", 9), static_pairs)
+            self.assertEqual(res["secrets"]["findings"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

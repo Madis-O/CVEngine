@@ -422,7 +422,13 @@ def _audit_ast(tree, rel_path, lines):
                         "Use yaml.safe_load() or pass Loader=yaml.SafeLoader",
                     )
             elif name in ("os.system", "os.popen"):
-                if not (node.args and isinstance(node.args[0], ast.Constant)):
+                arg0 = node.args[0] if node.args else None
+                is_const_cmd = isinstance(arg0, ast.Constant) or (
+                    isinstance(arg0, ast.IfExp)
+                    and isinstance(arg0.body, ast.Constant)
+                    and isinstance(arg0.orelse, ast.Constant)
+                )
+                if not is_const_cmd:
                     add(
                         "os-shell-exec",
                         node.lineno,
