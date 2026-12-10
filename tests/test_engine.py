@@ -998,6 +998,49 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
                 },
             )
 
+    def test_bulk_false_flag_regressions_and_java_multiline_sqli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. JS regex.exec() & Mongoose .exec() must NOT trigger os-shell-exec; child_process exec MUST
+            with open(os.path.join(tmp, "regex.js"), "w", encoding="utf-8") as h:
+                h.write("const m = /foo/.exec(str);\nTodo.find({}).exec(cb);\n")
+            with open(os.path.join(tmp, "shell.js"), "w", encoding="utf-8") as h:
+                h.write("const { exec } = require('child_process');\napp.get('/', (req, res) => { exec(req.query.cmd); });\n")
+            # 2. Mongoose uncoerced req.body field in .find({ ... }) must trigger nosql-injection
+            with open(os.path.join(tmp, "login.js"), "w", encoding="utf-8") as h:
+                h.write("app.post('/login', (req, res) => { User.find({ username: req.body.username }); });\n")
+            # 3. Java multiline SQLi variable -> executeQuery(query) caught, literal query clean
+            with open(os.path.join(tmp, "Lesson.java"), "w", encoding="utf-8") as h:
+                h.write(
+                    'String query = "SELECT * FROM users WHERE name = " + account;\n'
+                    "statement.executeQuery(query);\n"
+                    'String safe = "SELECT * FROM access_log";\n'
+                    "statement.executeQuery(safe);\n"
+                )
+            # 4. Escaped \nПривет in string literal must NOT trigger homoglyph trojan-source
+            with open(os.path.join(tmp, "i18n.rs"), "w", encoding="utf-8") as h:
+                h.write('let s = "hello\\n\u041f\u0440\u0438\u0432\u0435\u0442";\n')
+            # 5. Dummy generic secrets in docs/examples skipped, real provider keys still caught
+            os.makedirs(os.path.join(tmp, "docs"))
+            with open(os.path.join(tmp, "docs", "guide.rst"), "w", encoding="utf-8") as h:
+                h.write('SECRET_KEY = "192b9bdd22ab9ed4d12e236c78afcb9a393ec15f71bbf5dc987d54727823bcbf"\n')
+
+            _, st_hits = audit_python_static(tmp, use_external=False)
+            st_pairs = {(f.file, f.rule, f.line) for f in st_hits}
+            self.assertFalse(any(f.file == "regex.js" for f in st_hits))
+            self.assertIn(("shell.js", "os-shell-exec", 2), st_pairs)
+            self.assertIn(("Lesson.java", "sql-injection", 2), st_pairs)
+            self.assertNotIn(("Lesson.java", "sql-injection", 4), st_pairs)
+
+            with open(os.path.join(tmp, "login.js"), encoding="utf-8") as h:
+                js_hits = analyze_js_taint_source(h.read(), "login.js")
+            self.assertTrue(any(h.rule == "nosql-injection" for h in js_hits))
+
+            _, stealth_hits = scan_stealth(tmp)
+            self.assertFalse(any(f.file == "i18n.rs" for f in stealth_hits))
+
+            _, sec_hits = scan_secrets(tmp)
+            self.assertFalse(any(f.file.endswith("guide.rst") for f in sec_hits))
+
 
 if __name__ == "__main__":
     unittest.main()

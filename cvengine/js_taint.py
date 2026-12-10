@@ -46,7 +46,7 @@ SINKS = [
     ),
     (
         "os-shell-exec", "shell",
-        re.compile(r"\b((?:child_process\.)?exec(?:Sync)?)\s*\((.+)\)"),
+        re.compile(r"((?:\b(?:child_process|cp)\.exec(?:Sync)?|(?<![.\w])exec(?:Sync)?))\s*\((.+)\)"),
         "Tainted input flows into Node.js shell command execution",
         "Use execFile/spawn with an explicit argument array and shell: false",
     ),
@@ -206,13 +206,13 @@ def _is_dynamic_sql_arg(arg_expr):
 
 
 def _is_raw_nosql_arg(arg_expr, env):
-    # Flag .findOne(req.body) or .findOne(userFilter) where the whole object is tainted, or $where interpolation
+    # Flag .findOne(req.body), $where interpolation, or uncoerced req.body/req.query fields in Mongo filter objects
     if "$where" in arg_expr:
         return True
     first = _first_call_arg(arg_expr).strip()
-    if SOURCE_RE.fullmatch(first):
+    if SOURCE_RE.fullmatch(first) or first in env:
         return True
-    if first in env:
+    if first.startswith("{") and SOURCE_RE.search(first) and "String(" not in first:
         return True
     return False
 
@@ -267,6 +267,7 @@ def analyze_js_taint_source(source, rel_path):
     lines = cleaned.splitlines()
     has_proto_guard = bool(PROTO_GUARD_RE.search(cleaned))
     has_path_canon = bool(PATH_CANON_RE.search(cleaned))
+    has_child_proc = "child_process" in cleaned
 
     findings = []
     # Scope stack of dicts {var: (trace, kinds)} following brace depth
@@ -298,6 +299,8 @@ def analyze_js_taint_source(source, rel_path):
             # 1. Check sinks on this statement
             for rule, kind, regex, cause, fix in SINKS:
                 if rule == "prototype-pollution" and has_proto_guard:
+                    continue
+                if rule == "os-shell-exec" and not has_child_proc:
                     continue
                 m = regex.search(stripped)
                 if not m:

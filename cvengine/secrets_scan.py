@@ -113,7 +113,15 @@ PATTERNS = [
     ),
 ]
 
-PLACEHOLDERS = ("example", "changeme", "your_", "your-", "dummy", "placeholder", "xxxx", "test_", "fake", "sample")
+PLACEHOLDERS = (
+    "example", "changeme", "your_", "your-", "dummy", "placeholder", "xxxx",
+    "test_", "fake", "sample", "foobar",
+)
+EXACT_PLACEHOLDERS = {
+    "test", "dev", "prod", "local", "foo", "bar", "baz", "root", "admin",
+    "none", "null", "true", "false", "secret", "password", "passwd", "config", "demo",
+}
+DOC_OR_TEST_DIRS = {"tests", "test", "docs", "doc", "examples", "example", "fixtures", "testdata"}
 
 PREFILTER = re.compile(
     r"(?i)PRIVATE KEY|AKIA|ASIA|gh[pousr]_|xox[baprs]-|sk_live_|sk-ant-api|sk-proj-|npm_|pypi-AgEI|AIza|eyJ|"
@@ -162,7 +170,21 @@ def _looks_placeholder(text):
     if text.startswith(("$", "<", "{", "%", "/")):
         return True
     lower = text.lower()
+    if lower in EXACT_PLACEHOLDERS:
+        return True
     return any(p in lower for p in PLACEHOLDERS)
+
+
+def _is_doc_or_test_path(rel_path):
+    norm = rel_path.replace("\\", "/")
+    parts = [p.lower() for p in norm.split("/")]
+    if any(p in DOC_OR_TEST_DIRS for p in parts[:-1]):
+        return True
+    fname = parts[-1]
+    return (
+        fname.startswith("test_")
+        or fname.endswith(("_test.py", "_test.go", "test.java", ".test.js", ".test.ts", ".spec.js", ".spec.ts", ".rst", ".md"))
+    )
 
 
 def scan_secrets(repo_path):
@@ -187,6 +209,7 @@ def scan_secrets(repo_path):
 
             scanned += 1
             rel_path = os.path.relpath(full_path, repo_path)
+            is_doc_or_test = _is_doc_or_test_path(rel_path)
             for line_no, line in enumerate(lines, 1):
                 if len(line) < 10 or not PREFILTER.search(line):
                     continue
@@ -198,7 +221,9 @@ def scan_secrets(repo_path):
                     raw = match.group(1) if match.lastindex else match.group(0)
                     if rule == "private-key" and not _has_pem_body(lines, line_no, line):
                         continue
-                    if rule in ("generic-secret-assign", "aws-access-key") and _looks_placeholder(raw):
+                    if rule == "generic-secret-assign" and (is_doc_or_test or _looks_placeholder(raw)):
+                        continue
+                    if rule == "aws-access-key" and _looks_placeholder(raw):
                         continue
                     cwe, vector, cvss = rule_metadata(rule)
                     findings.append(
@@ -216,7 +241,7 @@ def scan_secrets(repo_path):
                     )
                     matched = True
                     break
-                if not matched:
+                if not matched and not is_doc_or_test:
                     ent_m = ENTROPY_ASSIGN.search(line)
                     if ent_m:
                         val = ent_m.group(1)

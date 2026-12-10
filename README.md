@@ -149,7 +149,7 @@ One file per job inside `cvengine/`:
 | `cvengine/display.py` | WCAG-contrast `dark`/`light`/`mono` themes, `NO_COLOR`, Gothic Crimson/Steel palette, and `[CRIT]` tags |
 | `cvengine/report.py` | All terminal progress and report formatting |
 | `install.py` | Zero-dependency isolated installer (`~/.cvengine`) for macOS, Linux, and Windows |
-| `tests/test_engine.py` | Automated test suite (`unittest`, 40 tests across Linux, macOS, and Windows in CI) |
+| `tests/test_engine.py` | Automated test suite (`unittest`, 41 tests across Linux, macOS, and Windows in CI) |
 
 ## Running Tests
 

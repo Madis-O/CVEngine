@@ -33,7 +33,7 @@ BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f]")
 ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\u2060]")
 EMOJI_ZWJ_RE = re.compile(r"[\U00010000-\U0010ffff\u2600-\u27bf]\u200d|\u200d[\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]")
 HOMOGLYPH_IDENT_RE = re.compile(
-    r"(?<!\w)(?:[A-Za-z_]+[\u0370-\u03ff\u0400-\u04ff][\w\u0370-\u03ff\u0400-\u04ff]*|"
+    r"(?<!\\)(?<!\w)(?:[A-Za-z_]+[\u0370-\u03ff\u0400-\u04ff][\w\u0370-\u03ff\u0400-\u04ff]*|"
     r"[\u0370-\u03ff\u0400-\u04ff]+[A-Za-z_][\w\u0370-\u03ff\u0400-\u04ff]*)"
 )
 

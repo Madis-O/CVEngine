@@ -55,7 +55,7 @@ JS_LINE_RULES = [
     ("ssrf-request", re.compile(r"(?<!this\.)\b(?:needle|axios|got|superagent|request|http|https)\.(?:get|post|put|delete|head|request)\s*\(\s*(?!['\"`])|\bfetch\s*\(\s*(?!['\"`])"),
      "Outbound Node.js HTTP request takes a dynamic URL (verify SSRF protection if user-controlled)",
      "Allowlist target hosts/schemes and block resolved private, loopback, and metadata IPs"),
-    ("os-shell-exec", re.compile(r"\b(?:child_process\.exec|execSync|exec)\s*\("),
+    ("os-shell-exec", re.compile(r"(?:\b(?:child_process|cp)\.exec(?:Sync)?|(?<![.\w])exec(?:Sync)?)\s*\("),
      "Shell command execution in Node.js (command injection risk if input is untrusted)",
      "Use execFile/spawn with an argument array and shell: false"),
     ("xss-template", re.compile(r"(?:dangerouslySetInnerHTML|\.(?:innerHTML|outerHTML)\s*=(?!\s*['\"]\s*['\"]\s*(?:;|$))|document\.write\s*\()"),
@@ -189,6 +189,10 @@ JAVA_LINE_RULES = [
 JAVA_XXE_GUARD = re.compile(r"disallow-doctype-decl|ACCESS_EXTERNAL_DTD|IS_SUPPORTING_EXTERNAL_ENTITIES|SUPPORT_DTD")
 JAVA_ZIP_ENTRY = re.compile(r"\b(?:ZipEntry|JarEntry|TarArchiveEntry|ZipInputStream)\b")
 JAVA_ZIP_GUARD = re.compile(r"getCanonicalPath|getCanonicalFile|\.normalize\s*\(\s*\)|toRealPath")
+JAVA_SQL_ASSIGN = re.compile(r"^\s*(?:(?:final\s+)?(?:String|var)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(\+?=)\s*(.+)$")
+JAVA_SQL_DYNAMIC = re.compile(r'(?i)"[^"]*(?:SELECT|INSERT|UPDATE|DELETE)[^"]*"\s*\+\s*[A-Za-z_]|String\.format\s*\(\s*"[^"]*(?:SELECT|INSERT|UPDATE|DELETE)')
+JAVA_SQL_EXEC_VAR = re.compile(r"\.(?:executeQuery|executeUpdate|execute)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)")
+JS_CHILD_PROC_RE = re.compile(r"\bchild_process\b")
 GO_ARCHIVE_IMPORT = re.compile(r'"archive/(?:zip|tar)"')
 GO_ZIP_SINK = re.compile(r"filepath\.Join\s*\([^)]*\.(?:Name)\b")
 GO_ZIP_GUARD = re.compile(r"strings\.HasPrefix|filepath\.Rel")
@@ -535,6 +539,7 @@ def _audit_js_file(rel_path, lines):
     findings = []
     full_text = "".join(lines)
     has_proto_guard = bool(JS_PROTO_GUARD.search(full_text))
+    has_child_proc = bool(JS_CHILD_PROC_RE.search(full_text))
     in_block = False
     for lineno, line in enumerate(lines, 1):
         stripped = line.strip()
@@ -550,6 +555,8 @@ def _audit_js_file(rel_path, lines):
             continue
         for rule, regex, cause, fix in JS_LINE_RULES:
             if rule == "prototype-pollution" and has_proto_guard:
+                continue
+            if rule == "os-shell-exec" and not has_child_proc:
                 continue
             if regex.search(line):
                 findings.append(_make_finding(rule, rel_path, lineno, stripped, cause, fix))
@@ -782,14 +789,39 @@ def _is_java_literal_concat(lines, idx, line):
 
 def _audit_java_file(rel_path, lines):
     findings = []
+    seen = set()
     full_text = "".join(lines)
     has_xxe_guard = bool(JAVA_XXE_GUARD.search(full_text))
     is_zip_file = bool(JAVA_ZIP_ENTRY.search(full_text))
     has_zip_guard = bool(JAVA_ZIP_GUARD.search(full_text))
+    tainted_sql_vars = set()
+
     for lineno, line in enumerate(lines, 1):
         stripped = line.strip()
-        if any(stripped.startswith(p) for p in ("//", "/*", "*")):
+        if not stripped or any(stripped.startswith(p) for p in ("//", "/*", "*")):
             continue
+
+        # Track multi-line SQL variables built with + or String.format()
+        am = JAVA_SQL_ASSIGN.match(stripped)
+        if am:
+            var, op, rhs = am.group(1), am.group(2), am.group(3).strip()
+            if JAVA_SQL_DYNAMIC.search(rhs) or (op == "+=" and var in tainted_sql_vars and re.search(r"\+\s*[A-Za-z_]", rhs)):
+                tainted_sql_vars.add(var)
+            elif op == "=" and rhs.startswith('"') and not re.search(r'"\s*\+\s*[A-Za-z_]', rhs) and not rhs.rstrip().endswith("+"):
+                tainted_sql_vars.discard(var)
+
+        em = JAVA_SQL_EXEC_VAR.search(stripped)
+        if em and em.group(1) in tainted_sql_vars and ("sql-injection", lineno) not in seen:
+            seen.add(("sql-injection", lineno))
+            findings.append(_make_finding(
+                "sql-injection",
+                rel_path,
+                lineno,
+                stripped,
+                f"Java SQL query variable '{em.group(1)}' built via string concatenation passed to executeQuery/executeUpdate",
+                "Use PreparedStatement with ? parameter placeholders",
+            ))
+
         for rule, regex, cause, fix in JAVA_LINE_RULES:
             if rule == "xxe-xml" and has_xxe_guard:
                 continue
@@ -805,7 +837,9 @@ def _audit_java_file(rel_path, lines):
                         continue
                 if rule == "sql-injection" and _is_java_literal_concat(lines, lineno, line):
                     continue
-                findings.append(_make_finding(rule, rel_path, lineno, stripped, cause, fix))
+                if (rule, lineno) not in seen:
+                    seen.add((rule, lineno))
+                    findings.append(_make_finding(rule, rel_path, lineno, stripped, cause, fix))
     return findings
 
 
