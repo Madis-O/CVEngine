@@ -1563,10 +1563,42 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             self.assertEqual(info["mode"], "git")
 
         with patch.object(updater, "fetch_latest_remote", return_value={"sha": "fff9999", "message": "Fresh"}), \
-             patch.object(updater, "_git_checkout_root", return_value=None):
+             patch.object(updater, "_git_checkout_root", return_value=None), \
+             patch.object(updater, "_read_installed_sha", return_value=""):
             info2 = updater.run_self_update(check_only=True)
             self.assertFalse(info2["up_to_date"])
             self.assertEqual(info2["mode"], "pip")
+
+        # Verify pip archive updater uses --force-reinstall --no-deps and writes .cvengine_sha marker
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_scripts = os.path.join(tmp, "bin")
+            os.makedirs(fake_scripts)
+            fake_py = os.path.join(fake_scripts, "python")
+            ran_cmds = []
+
+            def _fake_download(dest_path, timeout=60):
+                import zipfile
+                with zipfile.ZipFile(dest_path, "w") as zf:
+                    zf.writestr("CVEngine-main/pyproject.toml", '[project]\ndependencies = ["requests"]\n')
+
+            def _fake_run(cmd, **kwargs):
+                ran_cmds.append(cmd)
+                return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+            with patch.object(updater.sys, "executable", fake_py), \
+                 patch.object(updater, "fetch_latest_remote", return_value={"sha": "deadbee", "message": "Fix"}), \
+                 patch.object(updater, "_download_archive", side_effect=_fake_download), \
+                 patch.object(updater.subprocess, "run", side_effect=_fake_run):
+                res = updater._update_pip_archive()
+                self.assertTrue(res["changed"])
+                self.assertEqual(res["after"], "deadbee")
+                pip_cmd = ran_cmds[0]
+                self.assertIn("--force-reinstall", pip_cmd)
+                self.assertIn("--no-deps", pip_cmd)
+                self.assertEqual(updater._read_installed_sha(fake_py), "deadbee")
+                # Second run on same SHA short-circuits as already up to date
+                res2 = updater._update_pip_archive()
+                self.assertFalse(res2["changed"])
 
 
 if __name__ == "__main__":

@@ -2,13 +2,17 @@
 # Supports `cvng update` and `cvng update --check`: uses `git pull --ff-only` for dev checkouts,
 # or pip-installs the latest GitHub archive cleanly into the active venv (with Windows .exe rename-dance).
 import compileall
+import importlib.metadata
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+import zipfile
 
 from cvengine import __version__ as VERSION
 
@@ -132,30 +136,119 @@ def _update_git_checkout(repo_root, on_status=None):
     }
 
 
+def _sha_marker_path(py_exe=None):
+    exe = os.path.abspath(py_exe or sys.executable)
+    venv_root = os.path.dirname(os.path.dirname(exe))
+    return os.path.join(venv_root, ".cvengine_sha")
+
+
+def _read_installed_sha(py_exe=None):
+    path = _sha_marker_path(py_exe)
+    try:
+        # cvengine: ignore[path-traversal] -- local venv SHA marker derived from sys.executable
+        with open(path, encoding="utf-8") as handle:
+            return handle.read().strip()[:7]
+    except OSError:
+        return ""
+
+
+def _write_installed_sha(sha, py_exe=None):
+    if not sha:
+        return
+    try:
+        with open(_sha_marker_path(py_exe), "w", encoding="utf-8") as handle:
+            handle.write(sha[:7] + "\n")
+    except OSError:
+        pass
+
+
+def _missing_archive_deps(zip_path):
+    # Check pyproject.toml inside the downloaded zip for any newly added dependencies
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            toml_name = next((n for n in zf.namelist() if n.endswith("/pyproject.toml") and n.count("/") == 1), None)
+            if not toml_name:
+                return []
+            body = zf.read(toml_name).decode("utf-8", errors="ignore")
+    except (OSError, zipfile.BadZipFile):
+        return []
+    match = re.search(r"dependencies\s*=\s*\[(.*?)\]", body, re.DOTALL)
+    if not match:
+        return []
+    missing = []
+    for raw in re.findall(r'["\']([^"\']+)["\']', match.group(1)):
+        pkg = re.split(r"[<>=!~;\s\[]", raw, maxsplit=1)[0].strip()
+        if not pkg:
+            continue
+        try:
+            importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            missing.append(raw)
+    return missing
+
+
+def _download_archive(dest_path, timeout=60):
+    req = urllib.request.Request(ARCHIVE_URL, headers={"User-Agent": f"CVEngine/{VERSION}"})
+    try:
+        # cvengine: ignore[ssrf-request] -- hardcoded ARCHIVE_URL constant
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as out:
+            shutil.copyfileobj(resp, out)
+    except (urllib.error.URLError, OSError) as err:
+        raise UpdateError(f"could not download update archive ({err})")
+
+
 def _update_pip_archive(on_status=None):
     py_exe = sys.executable
     scripts_dir = os.path.dirname(os.path.abspath(py_exe))
     if on_status:
         on_status("CVEngine ][ checking GitHub for latest version ...")
     remote = fetch_latest_remote()
+    local_sha = _read_installed_sha(py_exe)
+    if local_sha and remote["sha"] and local_sha == remote["sha"]:
+        return {
+            "mode": "pip",
+            "before": local_sha,
+            "after": remote["sha"],
+            "changed": False,
+            "detail": remote["message"] or "already on latest commit",
+        }
 
     if on_status:
-        on_status(f"CVEngine ][ installing latest CVEngine ({remote['sha']}) ...")
+        on_status(f"CVEngine ][ downloading CVEngine ({remote['sha']}) ...")
 
-    moved = _stage_windows_shims(scripts_dir) if os.name == "nt" else []
-    cmd = [py_exe, "-m", "pip", "install", "--upgrade", "--no-cache-dir", "--quiet", ARCHIVE_URL]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        if proc.returncode != 0:
+    with tempfile.TemporaryDirectory(prefix="cvengine-update-") as tmp_dir:
+        zip_path = os.path.join(tmp_dir, "cvengine-main.zip")
+        _download_archive(zip_path)
+        missing_deps = _missing_archive_deps(zip_path)
+
+        if on_status:
+            on_status(f"CVEngine ][ installing CVEngine ({remote['sha']}) ...")
+
+        moved = _stage_windows_shims(scripts_dir) if os.name == "nt" else []
+        # Always --force-reinstall --no-deps so pip replaces cvengine even when __version__ has not bumped
+        cmd = [py_exe, "-m", "pip", "install", "--force-reinstall", "--no-deps", "--no-cache-dir", "--quiet", zip_path]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            if proc.returncode != 0:
+                _rollback_windows_shims(moved)
+                err = (proc.stderr or proc.stdout or "pip upgrade failed").strip().splitlines()[-1]
+                raise UpdateError(f"pip upgrade failed: {err}")
+            if missing_deps:
+                dep_proc = subprocess.run(
+                    [py_exe, "-m", "pip", "install", "--quiet", "--no-cache-dir", *missing_deps],
+                    capture_output=True, text=True, timeout=180,
+                )
+                if dep_proc.returncode != 0:
+                    err = (dep_proc.stderr or dep_proc.stdout or "dependency install failed").strip().splitlines()[-1]
+                    raise UpdateError(f"dependency install failed: {err}")
+        except subprocess.TimeoutExpired:
             _rollback_windows_shims(moved)
-            err = (proc.stderr or proc.stdout or "pip upgrade failed").strip().splitlines()[-1]
-            raise UpdateError(f"pip upgrade failed: {err}")
-    except subprocess.TimeoutExpired:
-        _rollback_windows_shims(moved)
-        raise UpdateError("update timed out while downloading from GitHub")
-    except OSError as err:
-        _rollback_windows_shims(moved)
-        raise UpdateError(str(err))
+            raise UpdateError("update timed out while installing update")
+        except OSError as err:
+            _rollback_windows_shims(moved)
+            raise UpdateError(str(err))
+
+    _write_installed_sha(remote["sha"], py_exe)
 
     # Re-link POSIX ~/.local/bin symlinks if this is the standard ~/.cvengine install
     if os.name != "nt":
@@ -181,7 +274,7 @@ def _update_pip_archive(on_status=None):
 
     return {
         "mode": "pip",
-        "before": VERSION,
+        "before": local_sha or VERSION,
         "after": remote["sha"] or VERSION,
         "changed": True,
         "detail": remote["message"] or f"updated to {remote['sha']}",
@@ -191,7 +284,7 @@ def _update_pip_archive(on_status=None):
 def check_for_update():
     remote = fetch_latest_remote()
     repo_root = _git_checkout_root()
-    local_sha = _local_git_head(repo_root) if repo_root else ""
+    local_sha = _local_git_head(repo_root) if repo_root else _read_installed_sha()
     return {
         "version": VERSION,
         "local_sha": local_sha,

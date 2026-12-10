@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cvengine"
-version = "0.3.0"
+version = "0.3.1"
 description = "CLI security auditing and vulnerability hunting engine"
 requires-python = ">=3.9"
 dependencies = ["requests", "questionary", "packaging", "cvss", "hypothesis"]
