@@ -13,6 +13,7 @@ from cvengine.ai_audit import AI_DOT_DIRS, audit_ai_security
 from cvengine.git_audit import changed_files_for_diff, scan_git_history
 from cvengine.hunt import HuntError, _rmtree_force, hunt_python, resolve_target
 from cvengine.js_taint import audit_js_taint
+from cvengine.reachability import annotate_dep_reachability
 from cvengine.secrets_scan import MAX_FILE_BYTES, SKIP_DIRS as SECRET_SKIP_DIRS, SKIP_EXTS as SECRET_SKIP_EXTS, scan_secrets
 from cvengine.static_audit import SKIP_DIRS as STATIC_SKIP_DIRS, audit_python_static
 from cvengine.stealth import scan_stealth
@@ -272,6 +273,8 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
             _web_files, web_findings = web_fut.result()
             _ai_files, ai_static, ai_stealth = ai_fut.result()
             deps = deps_fut.result() if deps_fut else {"scanned": 0, "findings": [], "note": "skipped"}
+            if deps and deps.get("findings"):
+                annotate_dep_reachability(deps["findings"], file_cache=file_cache, py_ast_cache=py_ast_cache)
 
             if ai_stealth:
                 seen_st = {(f.rule, f.file, f.line) for f in stealth_findings}

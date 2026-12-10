@@ -117,7 +117,13 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
             for d in deps:
                 tag = paint(f"{severity_tag(d['score'])} [{d['score']:.1f}]", d["score"])
                 upgrade = f" {fix_marker()} {d['fix']}" if d["fix"] else ""
-                print(f"{tag}  {d['name']} {d['version']}{upgrade} ({d['count']} advisories)")
+                reach = ""
+                if d.get("reachable") is True:
+                    locs = d.get("imported_at") or []
+                    reach = f"  [DIRECT: {locs[0]}]" if locs else "  [DIRECT]"
+                elif d.get("reachable") is False:
+                    reach = "  [TRANSITIVE]"
+                print(f"{tag}  {d['name']} {d['version']}{upgrade} ({d['count']} advisories){reach}")
 
     notes = list(result.get("notes") or [])
     if result["hunt"]["note"]:

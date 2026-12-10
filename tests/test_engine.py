@@ -1733,6 +1733,45 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             self.assertTrue(any(f == "mcp_server.py" and r in ("llm-unsafe-output", "code-exec") for f, r in all_code_rules))
             self.assertFalse(any(f == "safe_ai.py" for f, _ in all_code_rules | stealth_pairs))
 
+    def test_dependency_reachability_annotation_and_priority_sort(self):
+        import ast
+        from cvengine.reachability import annotate_dep_reachability
+
+        py_src = "import yaml\nfrom PIL import Image\n"
+        py_ast_cache = [("app/loader.py", py_src.splitlines(), ast.parse(py_src))]
+        file_cache = [
+            ("src/util.ts", ".ts", "import merge from 'lodash/merge';\nimport { z } from '@scope/pkg/sub';\n"),
+            ("tests/dev.test.ts", ".ts", "import minimist from 'minimist';\n"),
+            ("main.go", ".go", 'package main\nimport "github.com/gin-gonic/gin/binding"\n'),
+        ]
+        deps = [
+            {"name": "minimist", "version": "1.2.5", "ecosystem": "npm", "score": 9.8, "fix": "1.2.6", "count": 1},
+            {"name": "PyYAML", "version": "5.3", "ecosystem": "PyPI", "score": 7.5, "fix": "5.4", "count": 1},
+            {"name": "Pillow", "version": "9.0.0", "ecosystem": "PyPI", "score": 8.1, "fix": "10.0.0", "count": 1},
+            {"name": "urllib3", "version": "1.26.0", "ecosystem": "PyPI", "score": 6.5, "fix": "2.0.0", "count": 1},
+            {"name": "lodash", "version": "4.17.20", "ecosystem": "npm", "score": 7.4, "fix": "4.17.21", "count": 2},
+            {"name": "@scope/pkg", "version": "1.0.0", "ecosystem": "npm", "score": 6.0, "fix": "1.0.1", "count": 1},
+            {"name": "github.com/gin-gonic/gin", "version": "v1.9.0", "ecosystem": "Go", "score": 7.0, "fix": "v1.9.1", "count": 1},
+        ]
+        annotate_dep_reachability(deps, file_cache=file_cache, py_ast_cache=py_ast_cache)
+        by_name = {d["name"]: d for d in deps}
+
+        # Direct imports (including PyPI aliases PyYAML->yaml, Pillow->PIL, scoped npm, Go subpackages)
+        self.assertTrue(by_name["PyYAML"]["reachable"])
+        self.assertEqual(by_name["PyYAML"]["imported_at"], ["app/loader.py:1"])
+        self.assertTrue(by_name["Pillow"]["reachable"])
+        self.assertEqual(by_name["Pillow"]["imported_at"], ["app/loader.py:2"])
+        self.assertTrue(by_name["lodash"]["reachable"])
+        self.assertEqual(by_name["lodash"]["imported_at"], ["src/util.ts:1"])
+        self.assertTrue(by_name["@scope/pkg"]["reachable"])
+        self.assertTrue(by_name["github.com/gin-gonic/gin"]["reachable"])
+        # minimist only imported in .test.ts and urllib3 never imported -> marked transitive
+        self.assertFalse(by_name["minimist"]["reachable"])
+        self.assertFalse(by_name["urllib3"]["reachable"])
+        # Direct findings must sort ahead of unused transitive ones even if transitive has higher raw CVSS
+        self.assertTrue(deps[0]["reachable"])
+        self.assertFalse(deps[-1]["reachable"])
+
 
 if __name__ == "__main__":
     unittest.main()

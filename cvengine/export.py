@@ -3,6 +3,7 @@
 import json
 import os
 
+from cvengine import __version__ as VERSION
 from cvengine.display import severity_tag
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -148,8 +149,14 @@ def _to_markdown(result):
         lines.append("")
         for d in deps:
             upgrade = f" → fix: `{d['fix']}`" if d["fix"] else ""
+            reach = ""
+            if d.get("reachable") is True:
+                locs = d.get("imported_at") or []
+                reach = f" — **DIRECT** (`{locs[0]}`)" if locs else " — **DIRECT**"
+            elif d.get("reachable") is False:
+                reach = " — *transitive*"
             lines.append(
-                f"- **{severity_tag(d['score'])} [{d['score']:.1f}]** `{d['name']} {d['version']}`{upgrade} ({d['count']} advisories)"
+                f"- **{severity_tag(d['score'])} [{d['score']:.1f}]** `{d['name']} {d['version']}`{upgrade} ({d['count']} advisories){reach}"
             )
         lines.append("")
 
@@ -368,7 +375,7 @@ def build_sarif(result):
             "tool": {
                 "driver": {
                     "name": "CVEngine",
-                    "version": "0.2.0",
+                    "version": VERSION,
                     "informationUri": "https://github.com/Madis-O/CVEngine",
                     "rules": list(rules_map.values()),
                 }
