@@ -101,7 +101,7 @@ def run_hunt(target, max_examples=50, allow_unsafe=False):
     report.hunt_report(tested, findings, skipped)
 
 
-def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_path=None, sarif_path=None, sbom_path=None, fail_on=None, allow_unsafe=False, diff_ref=None, history_commits=0, baseline_path=None):
+def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_path=None, sarif_path=None, sbom_path=None, fail_on=None, allow_unsafe=False, diff_ref=None, history_commits=0, baseline_path=None, include_vendored=False):
     from cvengine import report
     from cvengine.audit import audit_repo, exceeds_threshold
     from cvengine.export import export_advisory, export_report, export_sarif, export_sbom
@@ -117,6 +117,7 @@ def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_
             diff_ref=diff_ref,
             history_commits=history_commits,
             baseline_path=baseline_path,
+            include_vendored=include_vendored,
         )
     except HuntError as error:
         report.clear_status()
@@ -150,6 +151,7 @@ def run():
     parser.add_argument("--sbom", help="Write CycloneDX 1.5 JSON SBOM (with purls & VEX reachability)")
     parser.add_argument("--fail-on", choices=["low", "medium", "high", "critical"], default=None, help="Exit 2 if any finding meets threshold")
     parser.add_argument("--no-deps", action="store_true", help="Skip OSV dependency check during audit")
+    parser.add_argument("--include-vendored", "--no-skip", dest="include_vendored", action="store_true", help="Also scan vendor/, node_modules/, and test files")
     parser.add_argument("--diff", metavar="REF", default=None, help="Audit only files changed vs a git ref (e.g. main or HEAD~1)")
     parser.add_argument("--baseline", metavar="JSON", default=None, help="Filter out findings already present in a previous JSON report")
     parser.add_argument("--history", nargs="?", const=50, type=int, default=0, metavar="N", help="Scan last N git commits for deleted secrets/backdoors (default: 50)")
@@ -193,6 +195,7 @@ def run():
             diff_ref=args.diff,
             history_commits=args.history,
             baseline_path=args.baseline,
+            include_vendored=args.include_vendored,
         )
         raise SystemExit
 

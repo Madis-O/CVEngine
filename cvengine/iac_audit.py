@@ -289,10 +289,8 @@ def audit_iac_security(repo_path, file_cache=None):
                     continue
                 full_path = os.path.join(dirpath, filename)
                 try:
-                    if os.path.getsize(full_path) > MAX_FILE_BYTES:
-                        continue
-                    with open(full_path, encoding="utf-8", errors="replace") as handle:
-                        text = handle.read()
+                    with open(full_path, encoding="utf-8-sig", errors="replace") as handle:
+                        text = handle.read(MAX_FILE_BYTES)
                 except OSError:
                     continue
                 inspect_file(os.path.relpath(full_path, repo_path), ext, text)

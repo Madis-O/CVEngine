@@ -700,10 +700,8 @@ def audit_js_taint(repo_path, only_files=None, file_cache=None):
                 full_path = os.path.join(dirpath, filename)
                 rel_path = os.path.relpath(full_path, repo_path)
                 try:
-                    if os.path.getsize(full_path) > MAX_FILE_BYTES:
-                        continue
-                    with open(full_path, encoding="utf-8", errors="replace") as handle:
-                        text = handle.read()
+                    with open(full_path, encoding="utf-8-sig", errors="replace") as handle:
+                        text = handle.read(MAX_FILE_BYTES)
                 except OSError:
                     continue
                 js_files.append((rel_path, rel_path.replace("\\", "/"), text))

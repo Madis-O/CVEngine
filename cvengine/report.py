@@ -1,7 +1,7 @@
 #Report.py  Reporting for the CLI
 # Everything that gets printed is here
 import sys
-from cvengine.display import fix_marker, message_for, paint, severity_tag
+from cvengine.display import fix_marker, message_for, paint, sanitize_path, severity_tag
 from cvengine.scoring import vuln_score
 
 
@@ -60,7 +60,7 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
             print(f"=== Secrets ({len(secrets)}) ===")
             for f in secrets:
                 tag = paint(f"{severity_tag(f.score)} [{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
-                print(f"{tag}  {f.file}:{f.line} ({f.match})")
+                print(f"{tag}  {sanitize_path(f.file)}:{f.line} ({f.match})")
                 print(f"  cause : {f.cause}")
                 print(f"  fix   : {f.fix}")
 
@@ -69,7 +69,7 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
             print(f"=== Stealth / Supply-Chain ({len(stealth)}) ===")
             for f in stealth:
                 tag = paint(f"{severity_tag(f.score)} [{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
-                print(f"{tag}  {f.file}:{f.line}")
+                print(f"{tag}  {sanitize_path(f.file)}:{f.line}")
                 if f.code:
                     print(f"  code  : {f.code}")
                 print(f"  cause : {f.cause}")
@@ -80,8 +80,8 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
             print(f"=== Taint / Dataflow ({len(taint)}) ===")
             for f in taint:
                 tag = paint(f"{severity_tag(f.score)} [{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
-                print(f"{tag}  {f.file}:{f.line}")
-                print(f"  trace : {f.trace}")
+                print(f"{tag}  {sanitize_path(f.file)}:{f.line}")
+                print(f"  trace : {sanitize_path(f.trace)}")
                 if f.code:
                     print(f"  code  : {f.code}")
                 print(f"  cause : {f.cause}")
@@ -92,7 +92,7 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
             print(f"=== Static Security ({len(static)}) ===")
             for f in static:
                 tag = paint(f"{severity_tag(f.score)} [{f.score:.1f}] {f.rule} ({f.cwe})", f.score)
-                print(f"{tag}  {f.file}:{f.line}")
+                print(f"{tag}  {sanitize_path(f.file)}:{f.line}")
                 if f.code:
                     print(f"  code  : {f.code}")
                 print(f"  cause : {f.cause}")
@@ -103,7 +103,8 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
             print(f"=== Dynamic Crashes ({len(crashes)}) ===")
             for f in crashes:
                 tag = paint(f"{severity_tag(f.score)} [{f.score:.1f}] {f.exc_type} ({f.cwe})", f.score)
-                loc = f"{f.file}:{f.line}" if f.line else f.file
+                safe_f = sanitize_path(f.file)
+                loc = f"{safe_f}:{f.line}" if f.line else safe_f
                 print(f"{tag}  {f.func} ({loc})")
                 print(f"  repro : {f.repro}")
                 if f.code:
@@ -120,7 +121,7 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
                 reach = ""
                 if d.get("reachable") is True:
                     locs = d.get("imported_at") or []
-                    reach = f"  [DIRECT: {locs[0]}]" if locs else "  [DIRECT]"
+                    reach = f"  [DIRECT: {sanitize_path(locs[0])}]" if locs else "  [DIRECT]"
                 elif d.get("reachable") is False:
                     reach = "  [TRANSITIVE]"
                 print(f"{tag}  {d['name']} {d['version']}{upgrade} ({d['count']} advisories){reach}")
@@ -155,7 +156,8 @@ def hunt_report(tested, findings, skipped=None, show_skipped=5):
         for item in findings:
             print()
             tag = paint(f"{severity_tag(item.score)} [{item.score:.1f}] {item.exc_type} ({item.cwe})", item.score)
-            loc = f"{item.file}:{item.line}" if item.line else item.file
+            safe_f = sanitize_path(item.file)
+            loc = f"{safe_f}:{item.line}" if item.line else safe_f
             print(f"{tag}  {item.func} ({loc})")
             print(f"  repro : {item.repro}")
             if item.code:

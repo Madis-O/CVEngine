@@ -139,3 +139,23 @@ def message_for(score):
     for limit, text in MESSAGES:
         if score < limit:
             return text
+
+
+def sanitize_path(path):
+    # Escape newlines, carriage returns, tabs, and ASCII control chars so hostile filenames cannot break terminal/report lines
+    if not path:
+        return ""
+    out = []
+    for ch in str(path):
+        code = ord(ch)
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 32 or code == 127:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)

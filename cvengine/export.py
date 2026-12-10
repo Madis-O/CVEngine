@@ -6,7 +6,7 @@ import uuid
 from urllib.parse import quote
 
 from cvengine import __version__ as VERSION
-from cvengine.display import severity_tag
+from cvengine.display import sanitize_path, severity_tag
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 
@@ -89,7 +89,7 @@ def _to_markdown(result):
         lines.append("## Hardcoded Secrets")
         lines.append("")
         for f in secrets:
-            lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}` (`{f.match}`)")
+            lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{sanitize_path(f.file)}:{f.line}` (`{f.match}`)")
             lines.append(f"  - **CVSS 3.1:** `{f.vector}`")
             lines.append(f"  - **Cause:** {f.cause}")
             lines.append(f"  - **Fix:** {f.fix}")
@@ -99,7 +99,7 @@ def _to_markdown(result):
         lines.append("## Stealth / Supply-Chain Threats")
         lines.append("")
         for f in stealth:
-            lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}`")
+            lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{sanitize_path(f.file)}:{f.line}`")
             lines.append(f"  - **CVSS 3.1:** `{f.vector}`")
             if f.code:
                 lines.append(f"  - **Code:** `{f.code}`")
@@ -111,9 +111,9 @@ def _to_markdown(result):
         lines.append("## Taint / Dataflow Findings")
         lines.append("")
         for f in taint:
-            lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}`")
+            lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{sanitize_path(f.file)}:{f.line}`")
             lines.append(f"  - **CVSS 3.1:** `{f.vector}`")
-            lines.append(f"  - **Dataflow:** `{f.trace}`")
+            lines.append(f"  - **Dataflow:** `{sanitize_path(f.trace)}`")
             if f.code:
                 lines.append(f"  - **Code:** `{f.code}`")
             lines.append(f"  - **Cause:** {f.cause}")
@@ -124,7 +124,7 @@ def _to_markdown(result):
         lines.append("## Static Security Findings")
         lines.append("")
         for f in static:
-            lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{f.file}:{f.line}`")
+            lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.rule}` ({f.cwe})** — `{sanitize_path(f.file)}:{f.line}`")
             lines.append(f"  - **CVSS 3.1:** `{f.vector}`")
             if f.code:
                 lines.append(f"  - **Code:** `{f.code}`")
@@ -136,7 +136,8 @@ def _to_markdown(result):
         lines.append("## Dynamic Crash Candidates (Hypothesis)")
         lines.append("")
         for f in crashes:
-            loc = f"{f.file}:{f.line}" if f.line else f.file
+            safe_f = sanitize_path(f.file)
+            loc = f"{safe_f}:{f.line}" if f.line else safe_f
             lines.append(f"- **{severity_tag(f.score)} [{f.score:.1f}] `{f.exc_type}` ({f.cwe})** — `{f.func}` (`{loc}`)")
             lines.append(f"  - **CVSS 3.1:** `{f.vector}`")
             lines.append(f"  - **Repro:** `{f.repro}`")
@@ -352,7 +353,7 @@ def build_sarif(result):
         if item["repro"]:
             msg_parts.append(f"Repro: {item['repro']}")
 
-        uri = item["file"].replace("\\", "/")
+        uri = sanitize_path(item["file"].replace("\\", "/"))
         sarif_results.append({
             "ruleId": rule_id,
             "level": _sarif_level(item["score"]),

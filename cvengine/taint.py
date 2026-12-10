@@ -829,6 +829,7 @@ def analyze_python_taint_tree(tree, lines, rel_path):
 
 
 def analyze_python_taint_source(source, rel_path):
+    source = source.lstrip("\ufeff")
     try:
         tree = ast.parse(source, filename=rel_path)
     except SyntaxError:
@@ -836,22 +837,23 @@ def analyze_python_taint_source(source, rel_path):
     return analyze_python_taint_tree(tree, source.splitlines(), rel_path)
 
 
-def audit_python_taint(repo_path, py_ast_cache=None):
+def audit_python_taint(repo_path, py_ast_cache=None, include_vendored=False):
     repo_path = os.path.abspath(repo_path)
     parsed = []
+    skip_dirs = {".git", ".venv", "venv", "env", "__pycache__", ".tox", ".mypy_cache"} if include_vendored else SKIP_DIRS
 
     if py_ast_cache is not None:
         parsed = list(py_ast_cache)
     else:
         for dirpath, dirnames, filenames in os.walk(repo_path):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
             for filename in sorted(filenames):
-                if not filename.endswith(".py") or filename.startswith("test_") or filename.endswith("_test.py"):
+                if not filename.endswith(".py") or (not include_vendored and (filename.startswith("test_") or filename.endswith("_test.py"))):
                     continue
                 full_path = os.path.join(dirpath, filename)
                 try:
-                    with open(full_path, encoding="utf-8", errors="replace") as handle:
-                        source = handle.read()
+                    with open(full_path, encoding="utf-8-sig", errors="replace") as handle:
+                        source = handle.read(512 * 1024)
                     tree = ast.parse(source, filename=full_path)
                 except (OSError, SyntaxError):
                     continue

@@ -310,8 +310,44 @@ def _is_dynamic_sql(expr):
     return False
 
 
-def _make_finding(rule, rel_path, lineno, code, cause, fix):
+LOW_SHELL_VECTOR = "CVSS:3.1/AV:L/AC:H/PR:L/UI:R/S:U/C:L/I:N/A:N"
+LOW_SHELL_SCORE = 2.5
+
+
+def _is_safe_shell_cmd(expr):
+    if expr is None:
+        return False
+    if isinstance(expr, ast.Constant):
+        return True
+    if isinstance(expr, ast.IfExp):
+        return _is_safe_shell_cmd(expr.body) and _is_safe_shell_cmd(expr.orelse)
+    if isinstance(expr, ast.Call):
+        cname = _call_name(expr)
+        if cname in ("shlex.quote", "quote"):
+            return True
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "format" and isinstance(expr.func.value, ast.Constant):
+            return all(_is_safe_shell_cmd(a) for a in expr.args) and all(_is_safe_shell_cmd(k.value) for k in expr.keywords)
+        return False
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+        if isinstance(expr.op, ast.Mod) and isinstance(expr.right, ast.Tuple):
+            return _is_safe_shell_cmd(expr.left) and all(_is_safe_shell_cmd(el) for el in expr.right.elts)
+        return _is_safe_shell_cmd(expr.left) and _is_safe_shell_cmd(expr.right)
+    if isinstance(expr, ast.JoinedStr):
+        return all(
+            isinstance(v, ast.Constant) or (isinstance(v, ast.FormattedValue) and _is_safe_shell_cmd(v.value))
+            for v in expr.values
+        )
+    if isinstance(expr, (ast.List, ast.Tuple)):
+        return all(_is_safe_shell_cmd(el) for el in expr.elts)
+    return False
+
+
+def _make_finding(rule, rel_path, lineno, code, cause, fix, score_override=None, vector_override=None):
     cwe, vector, score = rule_metadata(rule)
+    if vector_override is not None:
+        vector = vector_override
+    if score_override is not None:
+        score = score_override
     return StaticFinding(rule, cwe, vector, rel_path, lineno, code, score, cause, fix)
 
 
@@ -329,9 +365,9 @@ def _audit_ast(tree, rel_path, lines):
     findings = []
     const_strings = _module_const_strings(tree)
 
-    def add(rule, lineno, cause, fix):
+    def add(rule, lineno, cause, fix, score_override=None, vector_override=None):
         code = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
-        findings.append(_make_finding(rule, rel_path, lineno, code, cause, fix))
+        findings.append(_make_finding(rule, rel_path, lineno, code, cause, fix, score_override=score_override, vector_override=vector_override))
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -436,12 +472,23 @@ def _audit_ast(tree, rel_path, lines):
                         "Use subprocess.run([...], shell=False) with an explicit argument list",
                     )
             elif name.startswith("subprocess.") and _is_const_bool(_kwarg(node, "shell"), True):
-                add(
-                    "subprocess-shell",
-                    node.lineno,
-                    f"{name}() invoked with shell=True",
-                    "Pass command arguments as a list with shell=False to prevent command injection",
-                )
+                cmd_arg = node.args[0] if node.args else _kwarg(node, "args")
+                if _is_safe_shell_cmd(cmd_arg):
+                    add(
+                        "subprocess-shell",
+                        node.lineno,
+                        f"{name}() invoked with shell=True on a constant or shlex.quote()-escaped command (low risk)",
+                        "Prefer passing command arguments as a list with shell=False for defense in depth",
+                        score_override=LOW_SHELL_SCORE,
+                        vector_override=LOW_SHELL_VECTOR,
+                    )
+                else:
+                    add(
+                        "subprocess-shell",
+                        node.lineno,
+                        f"{name}() invoked with shell=True",
+                        "Pass command arguments as a list with shell=False to prevent command injection",
+                    )
             elif name.endswith(".execute") and node.args and _is_dynamic_sql(node.args[0]):
                 add(
                     "sql-injection",
@@ -1046,10 +1093,81 @@ def _dispatch_static_text(rel_path, filename, text, findings):
     return False
 
 
-def audit_python_static(repo_path, use_external=True, py_ast_cache=None, file_cache=None):
+PY_FALLBACK_RULES = [
+    (
+        "os-shell-exec",
+        re.compile(r"\bos\.(?:system|popen)\s*\((?!\s*['\"][^'\"]*['\"]\s*\))"),
+        "Shell command execution via os.system/os.popen() (regex fallback on unparsed Python)",
+        "Use subprocess.run([...], shell=False) with an explicit argument list",
+    ),
+    (
+        "code-exec",
+        re.compile(r"(?<![.\w])(?:eval|exec)\s*\("),
+        "Dynamic code execution via eval/exec() (regex fallback on unparsed Python)",
+        "Avoid eval/exec on untrusted input; use ast.literal_eval() or explicit parsing",
+    ),
+    (
+        "unsafe-deserialize",
+        re.compile(r"\b(?:pickle|cPickle|marshal|dill|cloudpickle)\.loads?\s*\(|\bjoblib\.load\s*\(|\btorch\.load\s*\((?![^)]*weights_only\s*=\s*True)"),
+        "Unsafe pickle-based deserialization allows arbitrary code execution (regex fallback)",
+        "Use JSON, safetensors, or weights_only=True instead of untrusted pickle loaders",
+    ),
+    (
+        "unsafe-yaml",
+        re.compile(r"\byaml\.(?:unsafe_load|load)\s*\((?![^)]*(?:SafeLoader|CSafeLoader|BaseLoader))"),
+        "yaml.load() without SafeLoader can instantiate arbitrary Python objects (regex fallback)",
+        "Use yaml.safe_load() or pass Loader=yaml.SafeLoader",
+    ),
+    (
+        "ssti-template",
+        re.compile(r"\brender_template_string\s*\((?!\s*['\"][^'\"]*['\"]\s*\))"),
+        "Dynamic template string passed to render_template_string() (regex fallback)",
+        "Use render_template() with a static template file and pass data as variables",
+    ),
+]
+PY_FALLBACK_SUBPROC = re.compile(r"\bsubprocess\.\w+\s*\([^\n]*\bshell\s*=\s*True\b")
+PY_FALLBACK_SAFE_SUBPROC = re.compile(
+    r"\bsubprocess\.\w+\s*\(\s*(?:['\"][^'\"]*['\"]\s*,|[^\n]*\bshlex\.quote\s*\()"
+)
+
+
+def _scan_python_text_fallback(rel_path, text, findings):
+    # Regex fallback when ast.parse() fails (e.g. Python 3.10+ match/case on 3.9, Python 2, or truncated large files)
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if PY_FALLBACK_SUBPROC.search(stripped):
+            if PY_FALLBACK_SAFE_SUBPROC.search(stripped):
+                findings.append(_make_finding(
+                    "subprocess-shell",
+                    rel_path,
+                    lineno,
+                    stripped[:160],
+                    "subprocess invoked with shell=True on a constant/shlex.quote() command (regex fallback, low risk)",
+                    "Prefer passing command arguments as a list with shell=False",
+                    score_override=LOW_SHELL_SCORE,
+                    vector_override=LOW_SHELL_VECTOR,
+                ))
+            else:
+                findings.append(_make_finding(
+                    "subprocess-shell",
+                    rel_path,
+                    lineno,
+                    stripped[:160],
+                    "subprocess invoked with shell=True (regex fallback on unparsed Python)",
+                    "Pass command arguments as a list with shell=False to prevent command injection",
+                ))
+        for rule, pat, cause, fix in PY_FALLBACK_RULES:
+            if pat.search(stripped):
+                findings.append(_make_finding(rule, rel_path, lineno, stripped[:160], cause, fix))
+
+
+def audit_python_static(repo_path, use_external=True, py_ast_cache=None, file_cache=None, include_vendored=False):
     repo_path = os.path.abspath(repo_path)
     findings = []
     scanned = 0
+    skip_dirs = {".git", ".venv", "venv", "env", "__pycache__", ".tox", ".mypy_cache"} if include_vendored else SKIP_DIRS
 
     cached_py = set()
     if py_ast_cache is not None:
@@ -1063,26 +1181,29 @@ def audit_python_static(repo_path, use_external=True, py_ast_cache=None, file_ca
             norm = rel_path.replace("\\", "/")
             parts = norm.split("/")
             filename = parts[-1]
-            if any(p in SKIP_DIRS or p.startswith(".") for p in parts[:-1]):
+            if any(p in skip_dirs or p.startswith(".") for p in parts[:-1]):
                 continue
-            if filename.startswith("test_") or filename.endswith("_test.py"):
+            if not include_vendored and (filename.startswith("test_") or filename.endswith("_test.py")):
                 continue
             if filename.endswith(".py"):
                 if rel_path in cached_py:
                     continue
+                clean_text = text.lstrip("\ufeff")
                 try:
-                    tree = ast.parse(text, filename=os.path.join(repo_path, rel_path))
+                    tree = ast.parse(clean_text, filename=os.path.join(repo_path, rel_path))
                 except SyntaxError:
+                    scanned += 1
+                    _scan_python_text_fallback(rel_path, clean_text, findings)
                     continue
                 scanned += 1
-                findings.extend(_audit_ast(tree, rel_path, text.splitlines()))
+                findings.extend(_audit_ast(tree, rel_path, clean_text.splitlines()))
             elif _dispatch_static_text(rel_path, filename, text, findings):
                 scanned += 1
     else:
         for dirpath, dirnames, filenames in os.walk(repo_path):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
             for filename in sorted(filenames):
-                if filename.startswith("test_") or filename.endswith("_test.py"):
+                if not include_vendored and (filename.startswith("test_") or filename.endswith("_test.py")):
                     continue
                 full_path = os.path.join(dirpath, filename)
                 rel_path = os.path.relpath(full_path, repo_path)
@@ -1091,23 +1212,28 @@ def audit_python_static(repo_path, use_external=True, py_ast_cache=None, file_ca
                     if rel_path in cached_py:
                         continue
                     try:
-                        with open(full_path, encoding="utf-8", errors="replace") as handle:
-                            source = handle.read()
+                        with open(full_path, encoding="utf-8-sig", errors="replace") as handle:
+                            source = handle.read(512 * 1024)
+                    except OSError:
+                        continue
+                    try:
                         tree = ast.parse(source, filename=full_path)
-                    except (OSError, SyntaxError):
+                    except SyntaxError:
+                        scanned += 1
+                        _scan_python_text_fallback(rel_path, source, findings)
                         continue
                     scanned += 1
                     findings.extend(_audit_ast(tree, rel_path, source.splitlines()))
                 elif (
                     filename.endswith((".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".php", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".rs"))
-                    or (filename.endswith(".go") and not filename.endswith("_test.go"))
-                    or (filename.endswith(".java") and not filename.endswith("Test.java"))
+                    or (filename.endswith(".go") and (include_vendored or not filename.endswith("_test.go")))
+                    or (filename.endswith(".java") and (include_vendored or not filename.endswith("Test.java")))
                     or filename.startswith("Dockerfile")
                     or (filename.startswith("docker-compose") and filename.endswith((".yml", ".yaml")))
                 ):
                     try:
-                        with open(full_path, encoding="utf-8", errors="replace") as handle:
-                            text = handle.read()
+                        with open(full_path, encoding="utf-8-sig", errors="replace") as handle:
+                            text = handle.read(512 * 1024)
                     except OSError:
                         continue
                     if _dispatch_static_text(rel_path, filename, text, findings):

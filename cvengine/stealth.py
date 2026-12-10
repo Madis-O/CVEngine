@@ -188,7 +188,7 @@ def _scan_package_json_hooks(full_path, rel_path, text):
             script_path = os.path.normpath(os.path.join(pkg_dir, script_rel))
             if script_path.startswith(pkg_dir) and os.path.isfile(script_path):
                 try:
-                    with open(script_path, encoding="utf-8", errors="ignore") as sh:
+                    with open(script_path, encoding="utf-8-sig", errors="ignore") as sh:
                         script_body = sh.read(65536)
                 except OSError:
                     script_body = ""
@@ -527,10 +527,8 @@ def scan_stealth(repo_path, file_cache=None):
                     continue
                 full_path = os.path.join(dirpath, filename)
                 try:
-                    if os.path.getsize(full_path) > MAX_FILE_BYTES:
-                        continue
-                    with open(full_path, encoding="utf-8", errors="ignore") as handle:
-                        text = handle.read()
+                    with open(full_path, encoding="utf-8-sig", errors="ignore") as handle:
+                        text = handle.read(MAX_FILE_BYTES)
                 except OSError:
                     continue
                 scanned += 1

@@ -40,6 +40,15 @@ PATTERNS = [
         "Rotate the IAM key immediately and use IAM roles or environment variables",
     ),
     (
+        "aws-secret-key",
+        re.compile(
+            r"""(?i)\baws_?secret_?(?:access_?)?key\b\s*[:=]\s*['"]?([A-Za-z0-9/+=]{40})['"]?(?![A-Za-z0-9/+=])"""
+        ),
+        9.1,
+        "AWS secret access key found in source",
+        "Rotate the IAM secret key immediately and load AWS credentials via IAM roles or environment variables",
+    ),
+    (
         "github-token",
         re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b"),
         9.0,
@@ -265,33 +274,32 @@ def _scan_secret_text(rel_path, text, findings):
                     )
 
 
-def scan_secrets(repo_path, file_cache=None):
+def scan_secrets(repo_path, file_cache=None, include_vendored=False):
     repo_path = os.path.abspath(repo_path)
     findings = []
     scanned = 0
+    skip_dirs = {".git", ".venv", "venv", "env", "__pycache__", ".tox", ".mypy_cache"} if include_vendored else SKIP_DIRS
 
     if file_cache is not None:
         for rel_path, ext, text in file_cache:
             if ext in SKIP_EXTS:
                 continue
             parts = rel_path.replace("\\", "/").split("/")
-            if any(p.startswith(".") for p in parts[:-1]):
+            if any(p in skip_dirs or p.startswith(".") for p in parts[:-1]):
                 continue
             scanned += 1
             _scan_secret_text(rel_path, text, findings)
     else:
         for dirpath, dirnames, filenames in os.walk(repo_path):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
             for filename in sorted(filenames):
                 ext = os.path.splitext(filename)[1].lower()
                 if ext in SKIP_EXTS:
                     continue
                 full_path = os.path.join(dirpath, filename)
                 try:
-                    if os.path.getsize(full_path) > MAX_FILE_BYTES:
-                        continue
-                    with open(full_path, encoding="utf-8", errors="ignore") as handle:
-                        text = handle.read()
+                    with open(full_path, encoding="utf-8-sig", errors="ignore") as handle:
+                        text = handle.read(MAX_FILE_BYTES)
                 except OSError:
                     continue
                 scanned += 1

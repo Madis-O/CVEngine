@@ -10,6 +10,7 @@ import shutil
 import subprocess
 
 from cvengine.ai_audit import AI_DOT_DIRS, audit_ai_security
+from cvengine.display import sanitize_path
 from cvengine.git_audit import changed_files_for_diff, scan_git_history
 from cvengine.hunt import HuntError, _rmtree_force, hunt_python, resolve_target
 from cvengine.iac_audit import audit_iac_security
@@ -103,40 +104,64 @@ def _repo_meta(repo_path):
     return meta
 
 
-def _collect_repo_cache(repo_path):
+INTERNAL_ONLY_SKIP_DIRS = {".git", ".venv", "venv", "env", "__pycache__", ".tox", ".mypy_cache"}
+NOTABLE_SKIP_DIRS = {"vendor", "node_modules", "tests", "test", "build", "dist", "target", "third_party"}
+
+
+def _collect_repo_cache(repo_path, include_vendored=False):
     # Single filesystem walk + single read per file shared across secrets, stealth, js_taint, py_taint, and static
     repo_path = os.path.abspath(repo_path)
     file_cache = []
     py_ast_cache = []
+    stats = {"truncated": [], "unparsed_py": [], "skipped_dirs": []}
+    seen_skip = set()
+    walk_skip = INTERNAL_ONLY_SKIP_DIRS if include_vendored else SECRET_SKIP_DIRS
+    py_skip = INTERNAL_ONLY_SKIP_DIRS if include_vendored else STATIC_SKIP_DIRS
+
     for dirpath, dirnames, filenames in os.walk(repo_path):
-        dirnames[:] = [
-            d for d in dirnames
-            if d not in SECRET_SKIP_DIRS and (not d.startswith(".") or d == ".github" or d in AI_DOT_DIRS)
-        ]
+        kept = []
+        for d in dirnames:
+            if d in walk_skip:
+                if not include_vendored and d in NOTABLE_SKIP_DIRS and d not in seen_skip:
+                    seen_skip.add(d)
+                    stats["skipped_dirs"].append(d)
+                continue
+            if d.startswith(".") and d != ".github" and d not in AI_DOT_DIRS:
+                continue
+            kept.append(d)
+        dirnames[:] = kept
+
         for filename in sorted(filenames):
             ext = os.path.splitext(filename)[1].lower()
             if ext in SECRET_SKIP_EXTS:
                 continue
             full_path = os.path.join(dirpath, filename)
+            rel_path = os.path.relpath(full_path, repo_path)
             try:
-                if os.path.getsize(full_path) > MAX_FILE_BYTES:
-                    continue
-                with open(full_path, encoding="utf-8", errors="replace") as handle:
-                    text = handle.read()
+                file_size = os.path.getsize(full_path)
+                # Read up to MAX_FILE_BYTES instead of silently skipping large files (prevents comment-padding evasion)
+                with open(full_path, encoding="utf-8-sig", errors="replace") as handle:
+                    text = handle.read(MAX_FILE_BYTES)
             except OSError:
                 continue
-            rel_path = os.path.relpath(full_path, repo_path)
+            if file_size > MAX_FILE_BYTES:
+                stats["truncated"].append(rel_path)
             file_cache.append((rel_path, ext, text))
 
-            if ext == ".py" and not filename.startswith("test_") and not filename.endswith("_test.py"):
+            if ext == ".py" and (include_vendored or (not filename.startswith("test_") and not filename.endswith("_test.py"))):
                 parts = rel_path.replace("\\", "/").split("/")
-                if not any(p in STATIC_SKIP_DIRS or p.startswith(".") for p in parts[:-1]):
+                if not any(p in py_skip or p.startswith(".") for p in parts[:-1]):
                     try:
                         tree = ast.parse(text, filename=full_path)
                         py_ast_cache.append((rel_path, text.splitlines(), tree))
                     except SyntaxError:
-                        pass
-    return file_cache, py_ast_cache
+                        stats["unparsed_py"].append(rel_path)
+                elif not include_vendored:
+                    for p in parts[:-1]:
+                        if p in NOTABLE_SKIP_DIRS and p not in seen_skip:
+                            seen_skip.add(p)
+                            stats["skipped_dirs"].append(p)
+    return file_cache, py_ast_cache, stats
 
 
 def _norm_rel(path):
@@ -236,7 +261,7 @@ def _filter_baseline(sec, findings, baseline_keys):
     return kept, dropped
 
 
-def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_unsafe=False, diff_ref=None, history_commits=0, baseline_path=None):
+def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_unsafe=False, diff_ref=None, history_commits=0, baseline_path=None, include_vendored=False):
     def notify(msg):
         if on_status:
             on_status(msg)
@@ -252,15 +277,26 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
                 extra_notes.append(diff_note)
 
         notify("CVEngine ][ scanning secrets, stealth, taint, static, and deps ...")
-        file_cache, py_ast_cache = _collect_repo_cache(repo_path)
+        file_cache, py_ast_cache, cache_stats = _collect_repo_cache(repo_path, include_vendored=include_vendored)
+        if cache_stats["truncated"]:
+            names = ", ".join(sanitize_path(p) for p in cache_stats["truncated"][:3])
+            more = f" +{len(cache_stats['truncated']) - 3} more" if len(cache_stats["truncated"]) > 3 else ""
+            extra_notes.append(f"truncated {len(cache_stats['truncated'])} large file(s) >512KB (scanned first 512KB: {names}{more})")
+        if cache_stats["unparsed_py"]:
+            names = ", ".join(sanitize_path(p) for p in cache_stats["unparsed_py"][:3])
+            more = f" +{len(cache_stats['unparsed_py']) - 3} more" if len(cache_stats["unparsed_py"]) > 3 else ""
+            extra_notes.append(f"unparsed Python (regex fallback): {len(cache_stats['unparsed_py'])} file(s) ({names}{more})")
+        if cache_stats["skipped_dirs"]:
+            dirs_txt = ", ".join(sorted(cache_stats["skipped_dirs"]))
+            extra_notes.append(f"skipped dirs: {dirs_txt} (pass --include-vendored to scan)")
 
         with ThreadPoolExecutor(max_workers=11) as pool:
             meta_fut = pool.submit(_repo_meta, repo_path)
-            secrets_fut = pool.submit(scan_secrets, repo_path, file_cache)
+            secrets_fut = pool.submit(scan_secrets, repo_path, file_cache, include_vendored)
             stealth_fut = pool.submit(scan_stealth, repo_path, file_cache)
-            py_taint_fut = pool.submit(audit_python_taint, repo_path, py_ast_cache)
+            py_taint_fut = pool.submit(audit_python_taint, repo_path, py_ast_cache, include_vendored)
             js_taint_fut = pool.submit(audit_js_taint, repo_path, only_files, file_cache)
-            static_fut = pool.submit(audit_python_static, repo_path, True, py_ast_cache, file_cache)
+            static_fut = pool.submit(audit_python_static, repo_path, True, py_ast_cache, file_cache, include_vendored)
             web_fut = pool.submit(audit_web_security, repo_path, py_ast_cache, file_cache)
             ai_fut = pool.submit(audit_ai_security, repo_path, py_ast_cache, file_cache)
             iac_fut = pool.submit(audit_iac_security, repo_path, file_cache)

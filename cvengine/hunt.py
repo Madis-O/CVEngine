@@ -186,7 +186,7 @@ def find_python_targets(repo_path):
             if not mod_name:
                 continue
             try:
-                with open(full_path, encoding="utf-8", errors="replace") as handle:
+                with open(full_path, encoding="utf-8-sig", errors="replace") as handle:
                     tree = ast.parse(handle.read(), filename=full_path)
             except (OSError, SyntaxError):
                 continue
@@ -254,7 +254,7 @@ def _read_source_line(file_path, line_no):
     if not file_path or not line_no or not os.path.isfile(file_path):
         return ""
     try:
-        with open(file_path, encoding="utf-8", errors="replace") as handle:
+        with open(file_path, encoding="utf-8-sig", errors="replace") as handle:
             lines = handle.readlines()
         if 1 <= line_no <= len(lines):
             return lines[line_no - 1].strip()

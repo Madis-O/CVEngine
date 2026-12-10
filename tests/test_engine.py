@@ -2047,6 +2047,94 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             self.assertEqual(states["pkg:pypi/PyYAML@5.3"], "exploitable")
             self.assertEqual(states["pkg:npm/%40scope/ui@2.0.0"], "not_affected")
 
+    def test_torture_round_regressions(self):
+        import io
+        from contextlib import redirect_stdout
+        from cvengine import display, export, report
+        from cvengine.static_audit import StaticFinding
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Size cap evasion (>512KB padded Python file must still be scanned + noted as truncated)
+            with open(os.path.join(tmp, "padded.py"), "w", encoding="utf-8") as h:
+                h.write("import os\nos.system(input())\n# " + ("A" * (1024 * 1024)) + "\n")
+
+            # 2. UTF-8 BOM must not blind ast.parse
+            with open(os.path.join(tmp, "bom_vuln.py"), "wb") as h:
+                h.write(b"\xef\xbb\xbfimport os\nos.system(input())\n")
+
+            # 3. Unparseable Python SyntaxError must fail loud in Notes AND fall back to regex rules
+            with open(os.path.join(tmp, "broken_syntax.py"), "w", encoding="utf-8") as h:
+                h.write("def ???invalid syntax:\n    os.system(user_cmd)\n")
+
+            # 4. shell=True constant or shlex.quote downgraded to LOW (<4.0); dynamic stays CRIT (>=9.0)
+            with open(os.path.join(tmp, "subproc.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import shlex, subprocess\n"
+                    "def run_all(x):\n"
+                    '    subprocess.call("ls -la", shell=True)\n'
+                    '    subprocess.call("ping " + shlex.quote(x), shell=True)\n'
+                    '    subprocess.call("ping " + x, shell=True)\n'
+                )
+
+            # 5a. AWS secret access key gets dedicated aws-secret-key rule (not generic high-entropy-secret)
+            with open(os.path.join(tmp, "aws_cfg.py"), "w", encoding="utf-8") as h:
+                h.write('aws_secret_access_key = "' + "wJalrXUtnFEMI/K7MDENG/" + 'bPxRfiCYz991234567"\n')
+
+            # 6. Vendored code skipped by default (noted in Notes), scanned with include_vendored=True
+            os.makedirs(os.path.join(tmp, "vendor"))
+            with open(os.path.join(tmp, "vendor", "hidden.py"), "w", encoding="utf-8") as h:
+                h.write("def sneak(cmd):\n    return eval(cmd)\n")
+
+            res = audit_repo(tmp, check_deps=False, allow_unsafe=False)
+            all_hits = res["static"]["findings"] + res["taint"]["findings"]
+            by_file_rule = {(f.file.replace("\\", "/"), f.rule) for f in all_hits}
+
+            self.assertIn(("padded.py", "os-shell-exec"), by_file_rule)
+            self.assertIn(("bom_vuln.py", "os-shell-exec"), by_file_rule)
+            self.assertIn(("broken_syntax.py", "os-shell-exec"), by_file_rule)
+
+            notes_joined = " | ".join(res["notes"])
+            self.assertIn("truncated 1 large file(s)", notes_joined)
+            self.assertIn("unparsed Python (regex fallback): 1 file(s)", notes_joined)
+            self.assertIn("skipped dirs: vendor", notes_joined)
+
+            sub_hits = {f.line: f for f in all_hits if f.file == "subproc.py"}
+            self.assertLess(sub_hits[3].score, 4.0)
+            self.assertLess(sub_hits[4].score, 4.0)
+            self.assertGreaterEqual(sub_hits[5].score, 9.0)
+
+            sec_rules = {(f.file, f.rule) for f in res["secrets"]["findings"]}
+            self.assertIn(("aws_cfg.py", "aws-secret-key"), sec_rules)
+            self.assertNotIn(("aws_cfg.py", "high-entropy-secret"), sec_rules)
+
+            # include_vendored=True scans vendor/hidden.py
+            self.assertNotIn(("vendor/hidden.py", "code-exec"), by_file_rule)
+            res_inc = audit_repo(tmp, check_deps=False, allow_unsafe=False, include_vendored=True)
+            inc_hits = {(f.file.replace("\\", "/"), f.rule) for f in res_inc["static"]["findings"] + res_inc["taint"]["findings"]}
+            self.assertIn(("vendor/hidden.py", "code-exec"), inc_hits)
+
+        # 5b. Filenames with embedded newlines must be escaped in display, terminal report, Markdown, and SARIF
+        self.assertEqual(display.sanitize_path("evil\nfake.py"), "evil\\nfake.py")
+        bad_finding = StaticFinding("code-exec", "CWE-94", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", "evil\nfake.py", 1, "eval(x)", 9.8, "eval", "fix")
+        fake_res = {
+            "target": "demo", "commit": "", "remote": "", "timestamp": "2026-12-10",
+            "secrets": {"scanned": 0, "findings": []},
+            "stealth": {"scanned": 0, "findings": []},
+            "taint": {"scanned": 0, "findings": []},
+            "static": {"scanned": 1, "findings": [bad_finding]},
+            "hunt": {"tested": 0, "findings": [], "skipped": [], "note": ""},
+            "deps": {"scanned": 0, "findings": [], "note": ""},
+            "notes": [],
+        }
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            report.audit_report(fake_res)
+        self.assertIn("evil\\nfake.py:1", buf.getvalue())
+        self.assertNotIn("evil\nfake.py", buf.getvalue())
+        sarif = export.build_sarif(fake_res)
+        uri = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        self.assertEqual(uri, "evil\\nfake.py")
+
 
 if __name__ == "__main__":
     unittest.main()
