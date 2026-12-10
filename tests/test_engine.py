@@ -595,7 +595,7 @@ class TestStealthAndSupplyChain(unittest.TestCase):
                 h.write(
                     "permissions: write-all\njobs:\n  build:\n    steps:\n"
                     "      - uses: actions/checkout@v4\n"
-                    "      - uses: tj-actions/changed-files@v35\n"
+                    "      - uses: thirdparty/deploy-action@v2\n"
                     "      - uses: third/pinned@0123456789abcdef0123456789abcdef01234567\n"
                 )
             # GuardDog follow-the-script npm preinstall + behavioral exfil combo
@@ -1846,6 +1846,53 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             self.assertIn(("Newtonsoft.Json", "13.0.3", "NuGet"), pkg_set)
             self.assertIn(("Serilog", "3.1.1", "NuGet"), pkg_set)
             self.assertTrue(any(u.name == "DynamicPkg" for u in skipped))
+
+    def test_gha_zizmor_2025_supply_chain_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wf_dir = os.path.join(tmp, ".github", "workflows")
+            os.makedirs(wf_dir)
+            with open(os.path.join(wf_dir, "release.yml"), "w", encoding="utf-8") as h:
+                h.write(
+                    "on:\n"
+                    "  release:\n"
+                    "    types: [published]\n"
+                    "jobs:\n"
+                    "  pub:\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@v4\n"
+                    "      - uses: actions/cache@v4\n"
+                    "        with:\n"
+                    "          path: ~/.cache\n"
+                    "          key: build-key\n"
+                    "      - uses: tj-actions/changed-files@v45\n"
+                    "      - uses: actions/upload-artifact@v4\n"
+                    "        with:\n"
+                    "          path: dist/\n"
+                )
+            with open(os.path.join(wf_dir, "safe_release.yml"), "w", encoding="utf-8") as h:
+                h.write(
+                    "on:\n"
+                    "  release:\n"
+                    "    types: [published]\n"
+                    "jobs:\n"
+                    "  pub:\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@v4\n"
+                    "        with:\n"
+                    "          persist-credentials: false\n"
+                    "      - uses: actions/upload-artifact@v4\n"
+                    "        with:\n"
+                    "          path: dist/\n"
+                )
+            _, hits = scan_stealth(tmp)
+            by_file = {}
+            for f in hits:
+                by_file.setdefault(f.file.replace("\\", "/"), set()).add(f.rule)
+            self.assertEqual(
+                by_file.get(".github/workflows/release.yml"),
+                {"gha-artipacked", "gha-cache-poisoning", "gha-compromised-action"},
+            )
+            self.assertNotIn(".github/workflows/safe_release.yml", by_file)
 
 
 if __name__ == "__main__":

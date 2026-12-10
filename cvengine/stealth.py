@@ -205,10 +205,28 @@ def _scan_package_json_hooks(full_path, rel_path, text):
     return findings
 
 
+GHA_COMPROMISED_SHAS = {
+    "0e58ed8671d6b60d0890c21b07f8835ace038e67",  # tj-actions/changed-files CVE-2025-30066
+}
+GHA_COMPROMISED_UNPINNED = {
+    "tj-actions/changed-files": "CVE-2025-30066 (runner secret-dump supply-chain attack)",
+    "tj-actions/eslint-changed-files": "CVE-2025-30066 related tj-actions compromise",
+    "reviewdog/action-setup": "CVE-2025-30154 (mutable v1 tag compromise)",
+}
+GHA_PRIVILEGED_CACHE_TRIGGER = re.compile(
+    r"(?:\bpull_request_target\b|\bworkflow_run\b|\brelease\s*:|\bpublish\b|"
+    r"pypa/gh-action-pypi-publish|npm\s+publish|twine\s+upload|gh\s+release\s+create)",
+    re.IGNORECASE,
+)
+GHA_CACHE_SAFE_MODE = re.compile(r"cache-mode\s*:\s*['\"]?(?:none|write|write-only)['\"]?", re.IGNORECASE)
+
+
 def _scan_github_workflow(rel_path, lines):
     findings = []
     full_text = "\n".join(lines)
     has_pr_target = bool(GHA_PR_TARGET.search(full_text))
+    has_priv_cache_ctx = bool(GHA_PRIVILEGED_CACHE_TRIGGER.search(full_text))
+    has_upload_artifact = "actions/upload-artifact@" in full_text
     in_run_block = False
     run_indent = 0
     for lineno, raw in enumerate(lines, 1):
@@ -232,8 +250,22 @@ def _scan_github_workflow(rel_path, lines):
         uses_m = GHA_USES_RE.match(stripped)
         if uses_m:
             action_ref, tag = uses_m.group(1), uses_m.group(2)
-            owner = action_ref.split("/", 1)[0].lower()
-            if owner not in GHA_TRUSTED_OWNERS and not GHA_FULL_SHA.match(tag):
+            action_low = action_ref.lower()
+            tag_low = tag.lower()
+            owner = action_low.split("/", 1)[0]
+            step_window = "\n".join(lines[lineno:min(len(lines), lineno + 10)])
+
+            if tag_low in GHA_COMPROMISED_SHAS or (action_low in GHA_COMPROMISED_UNPINNED and not GHA_FULL_SHA.match(tag)):
+                advisory = GHA_COMPROMISED_UNPINNED.get(action_low, "known compromised GitHub Action commit")
+                findings.append(_make(
+                    "gha-compromised-action",
+                    rel_path,
+                    lineno,
+                    stripped,
+                    f"Workflow references compromised/high-risk action '{action_ref}@{tag}' ({advisory})",
+                    "Remove or migrate to a verified clean commit SHA and rotate any secrets exposed to this workflow",
+                ))
+            elif owner not in GHA_TRUSTED_OWNERS and not GHA_FULL_SHA.match(tag):
                 findings.append(_make(
                     "gha-unpinned-action",
                     rel_path,
@@ -242,6 +274,30 @@ def _scan_github_workflow(rel_path, lines):
                     f"Third-party GitHub Action '{action_ref}@{tag}' is pinned to a mutable tag/branch instead of a 40-char commit SHA",
                     "Pin third-party actions to a full immutable 40-char commit SHA (e.g. uses: owner/repo@<sha> # v1.2.3)",
                 ))
+
+            # Zizmor artipacked: actions/checkout without persist-credentials: false in artifact-uploading workflow
+            if action_low == "actions/checkout" and has_upload_artifact:
+                if not re.search(r"persist-credentials\s*:\s*false", step_window, re.IGNORECASE):
+                    findings.append(_make(
+                        "gha-artipacked",
+                        rel_path,
+                        lineno,
+                        stripped,
+                        "actions/checkout persists git credentials on disk in a workflow that uploads build artifacts (artipacked leak risk)",
+                        "Add `persist-credentials: false` under `with:` on actions/checkout unless git push is explicitly required",
+                    ))
+
+            # Zizmor cache-poisoning: actions/cache (not save-only) in privileged or release workflow
+            if has_priv_cache_ctx and action_low in ("actions/cache", "actions/cache/restore"):
+                if not GHA_CACHE_SAFE_MODE.search(step_window):
+                    findings.append(_make(
+                        "gha-cache-poisoning",
+                        rel_path,
+                        lineno,
+                        stripped,
+                        "Privileged or release workflow restores from shared GitHub Actions cache (cache poisoning / Cacheract risk)",
+                        "Disable cache restoration in release/privileged workflows (or set cache-mode: none / isolate untrusted builds)",
+                    ))
 
         if has_pr_target and GHA_UNTRUSTED_CHECKOUT.search(stripped):
             findings.append(_make(
