@@ -91,35 +91,23 @@ def _cleanup_old_windows_shims(scripts_dir):
                 pass
 
 
-def _windows_scripts_dirs(scripts_dir):
-    dirs = [scripts_dir]
-    prefix_scripts = os.path.join(sys.prefix, "Scripts")
-    seen = set()
-    unique = []
-    for d in dirs + [prefix_scripts]:
-        norm = os.path.normcase(os.path.normpath(os.path.abspath(d)))
-        if norm not in seen and os.path.isdir(d):
-            seen.add(norm)
-            unique.append(d)
-    return unique
-
-
 def _stage_windows_shims(scripts_dir):
     # Windows locks a running .exe against overwrite; try renaming aside with a unique PID suffix first
     moved = []
     locked = []
+    if not scripts_dir or not os.path.isdir(scripts_dir):
+        return moved, locked
     pid = os.getpid()
-    for folder in _windows_scripts_dirs(scripts_dir):
-        _cleanup_old_windows_shims(folder)
-        for name in ("cvng.exe", "cvengine.exe"):
-            src = os.path.join(folder, name)
-            dst = f"{src}.{pid}.old"
-            if os.path.exists(src):
-                try:
-                    os.rename(src, dst)
-                    moved.append((src, dst))
-                except OSError:
-                    locked.append(src)
+    _cleanup_old_windows_shims(scripts_dir)
+    for name in ("cvng.exe", "cvengine.exe"):
+        src = os.path.join(scripts_dir, name)
+        dst = f"{src}.{pid}.old"
+        if os.path.exists(src):
+            try:
+                os.rename(src, dst)
+                moved.append((src, dst))
+            except OSError:
+                locked.append(src)
     return moved, locked
 
 
