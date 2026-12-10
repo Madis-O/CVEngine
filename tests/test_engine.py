@@ -1894,6 +1894,97 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             )
             self.assertNotIn(".github/workflows/safe_release.yml", by_file)
 
+    def test_iac_kubernetes_and_terraform_security(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "deploy.yaml"), "w", encoding="utf-8") as h:
+                h.write(
+                    "apiVersion: apps/v1\n"
+                    "kind: Deployment\n"
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      hostNetwork: true\n"
+                    "      volumes:\n"
+                    "        - name: sock\n"
+                    "          hostPath:\n"
+                    "            path: /var/run/docker.sock\n"
+                    "      containers:\n"
+                    "        - name: app\n"
+                    "          securityContext:\n"
+                    "            privileged: true\n"
+                    "            runAsUser: 0\n"
+                )
+            with open(os.path.join(tmp, "rbac.yaml"), "w", encoding="utf-8") as h:
+                h.write(
+                    "apiVersion: rbac.authorization.k8s.io/v1\n"
+                    "kind: ClusterRoleBinding\n"
+                    "roleRef:\n"
+                    "  kind: ClusterRole\n"
+                    "  name: cluster-admin\n"
+                )
+            with open(os.path.join(tmp, "safe_k8s.yaml"), "w", encoding="utf-8") as h:
+                h.write(
+                    "apiVersion: apps/v1\n"
+                    "kind: Deployment\n"
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "        - name: app\n"
+                    "          securityContext:\n"
+                    "            privileged: false\n"
+                    "            runAsNonRoot: true\n"
+                    "            runAsUser: 10001\n"
+                )
+            with open(os.path.join(tmp, "infra.tf"), "w", encoding="utf-8") as h:
+                h.write(
+                    'resource "aws_security_group" "ssh" {\n'
+                    '  ingress {\n'
+                    '    from_port   = 22\n'
+                    '    to_port     = 22\n'
+                    '    protocol    = "tcp"\n'
+                    '    cidr_blocks = ["0.0.0.0/0"]\n'
+                    '  }\n'
+                    '}\n'
+                    'resource "aws_s3_bucket" "data" {\n'
+                    '  acl = "public-read"\n'
+                    '}\n'
+                    'resource "aws_db_instance" "db" {\n'
+                    '  storage_encrypted = false\n'
+                    '}\n'
+                    'resource "aws_iam_policy" "admin" {\n'
+                    '  policy = jsonencode({ Statement = [{ Effect = "Allow", Action = "*", Resource = "*" }] })\n'
+                    '}\n'
+                )
+            with open(os.path.join(tmp, "safe.tf"), "w", encoding="utf-8") as h:
+                h.write(
+                    'resource "aws_security_group" "https" {\n'
+                    '  ingress {\n'
+                    '    from_port   = 443\n'
+                    '    to_port     = 443\n'
+                    '    protocol    = "tcp"\n'
+                    '    cidr_blocks = ["0.0.0.0/0"]\n'
+                    '  }\n'
+                    '}\n'
+                    'resource "aws_s3_bucket" "priv" {\n'
+                    '  acl = "private"\n'
+                    '}\n'
+                )
+
+            res = audit_repo(tmp, check_deps=False, allow_unsafe=False)
+            by_file = {}
+            for f in res["static"]["findings"]:
+                by_file.setdefault(f.file.replace("\\", "/"), set()).add(f.rule)
+
+            self.assertEqual(by_file.get("deploy.yaml"), {"k8s-privileged-container", "k8s-host-namespace", "k8s-root-user"})
+            self.assertEqual(by_file.get("rbac.yaml"), {"k8s-cluster-admin"})
+            self.assertNotIn("safe_k8s.yaml", by_file)
+            self.assertEqual(
+                by_file.get("infra.tf"),
+                {"tf-public-ingress", "tf-public-storage", "tf-unencrypted-storage", "tf-iam-wildcard"},
+            )
+            self.assertNotIn("safe.tf", by_file)
+
 
 if __name__ == "__main__":
     unittest.main()

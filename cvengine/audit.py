@@ -12,6 +12,7 @@ import subprocess
 from cvengine.ai_audit import AI_DOT_DIRS, audit_ai_security
 from cvengine.git_audit import changed_files_for_diff, scan_git_history
 from cvengine.hunt import HuntError, _rmtree_force, hunt_python, resolve_target
+from cvengine.iac_audit import audit_iac_security
 from cvengine.js_taint import audit_js_taint
 from cvengine.reachability import annotate_dep_reachability
 from cvengine.secrets_scan import MAX_FILE_BYTES, SKIP_DIRS as SECRET_SKIP_DIRS, SKIP_EXTS as SECRET_SKIP_EXTS, scan_secrets
@@ -252,7 +253,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
         notify("CVEngine ][ scanning secrets, stealth, taint, static, and deps ...")
         file_cache, py_ast_cache = _collect_repo_cache(repo_path)
 
-        with ThreadPoolExecutor(max_workers=10) as pool:
+        with ThreadPoolExecutor(max_workers=11) as pool:
             meta_fut = pool.submit(_repo_meta, repo_path)
             secrets_fut = pool.submit(scan_secrets, repo_path, file_cache)
             stealth_fut = pool.submit(scan_stealth, repo_path, file_cache)
@@ -261,6 +262,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
             static_fut = pool.submit(audit_python_static, repo_path, True, py_ast_cache, file_cache)
             web_fut = pool.submit(audit_web_security, repo_path, py_ast_cache, file_cache)
             ai_fut = pool.submit(audit_ai_security, repo_path, py_ast_cache, file_cache)
+            iac_fut = pool.submit(audit_iac_security, repo_path, file_cache)
             deps_fut = pool.submit(_audit_deps, repo_path) if check_deps else None
             hist_fut = pool.submit(scan_git_history, repo_path, history_commits) if history_commits else None
 
@@ -272,6 +274,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
             static_files, raw_static = static_fut.result()
             _web_files, web_findings = web_fut.result()
             _ai_files, ai_static, ai_stealth = ai_fut.result()
+            _iac_files, iac_findings = iac_fut.result()
             deps = deps_fut.result() if deps_fut else {"scanned": 0, "findings": [], "note": "skipped"}
             if deps and deps.get("findings"):
                 annotate_dep_reachability(deps["findings"], file_cache=file_cache, py_ast_cache=py_ast_cache)
@@ -284,7 +287,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
                         seen_st.add((af.rule, af.file, af.line))
                 stealth_findings.sort(key=lambda f: (-f.score, f.file, f.line))
 
-            extra_static = list(web_findings) + list(ai_static)
+            extra_static = list(web_findings) + list(ai_static) + list(iac_findings)
             if extra_static:
                 seen_static = {(f.rule, f.file, f.line) for f in raw_static}
                 token_leak_locs = {(f.file, f.line) for f in web_findings if f.rule == "ssrf-token-leak"}
