@@ -194,17 +194,20 @@ def _scan_js_web_file(rel_path, text, findings):
 
     # 2. JWT verification & algorithm flaws
     if "jwt" in text.lower() or "decodeJwt" in text:
-        if JS_JWT_DECODE_RE.search(text) and not JS_JWT_VERIFY_RE.search(text) and JS_JWT_AUTH_DECISION_RE.search(text):
-            m = JS_JWT_DECODE_RE.search(text)
-            ln = _line_at(text, m.start())
-            findings.append(_make(
-                "jwt-no-verify",
-                rel_path,
-                ln,
-                get_line(ln),
-                "Unverified JWT decode (jwt.decode / decodeJwt) used alongside role/auth logic with no jwt.verify() in file",
-                "Verify token signatures with jwt.verify() / jwtVerify() and an explicit algorithms allowlist before trusting claims",
-            ))
+        if JS_JWT_DECODE_RE.search(text) and not JS_JWT_VERIFY_RE.search(text):
+            for m in JS_JWT_DECODE_RE.finditer(text):
+                ln = _line_at(text, m.start())
+                local_window = "\n".join(get_line(i) for i in range(max(1, ln - 1), ln + 13))
+                if JS_JWT_AUTH_DECISION_RE.search(local_window):
+                    findings.append(_make(
+                        "jwt-no-verify",
+                        rel_path,
+                        ln,
+                        get_line(ln),
+                        "Unverified JWT decode (jwt.decode / decodeJwt) used directly in role/auth decision with no jwt.verify() in file",
+                        "Verify token signatures with jwt.verify() / jwtVerify() and an explicit algorithms allowlist before trusting claims",
+                    ))
+                    break
         for m in JS_JWT_NONE_ALG_RE.finditer(text):
             ln = _line_at(text, m.start())
             findings.append(_make(
@@ -356,6 +359,9 @@ def _scan_js_web_file(rel_path, text, findings):
             ))
         for m in JS_STATIC_SSTI_RE.finditer(text):
             ln = _line_at(text, m.start())
+            prev_ctx = "\n".join(get_line(i) for i in range(max(1, ln - 3), ln + 1))
+            if "handlebars.compile" in m.group(0) and ("readFile" in prev_ctx or "readFileSync" in prev_ctx or "readFileAsString" in prev_ctx):
+                continue
             findings.append(_make(
                 "ssti-template",
                 rel_path,

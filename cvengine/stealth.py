@@ -317,8 +317,14 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings):
     elif norm_rel.startswith(".github/workflows/") and ext in (".yml", ".yaml"):
         findings.extend(_scan_github_workflow(rel_path, get_lines()))
 
-    # Skip self-tests when checking pattern signatures
-    is_test = filename.startswith("test_") or filename.endswith("_test.py") or "/tests/" in f"/{norm_rel}"
+    # Skip self-tests when checking pattern signatures (Python + JS/TS test/spec/e2e files)
+    low_rel = "/" + norm_rel.lower()
+    low_name = filename.lower()
+    is_test = (
+        low_name.startswith("test_")
+        or low_name.endswith(("_test.py", "_test.go", ".spec.ts", ".spec.js", ".spec.tsx", ".test.ts", ".test.js", ".test.tsx"))
+        or any(d in low_rel for d in ("/tests/", "/__tests__/", "/e2e/"))
+    )
 
     # GuardDog-style behavioral correlation: sensitive env/cred access + encoding + outbound network in same file
     if not is_test and ext in (".py", ".js", ".ts", ".mjs", ".cjs") and any(h in text for h in EXFIL_SOURCE_HINTS):
@@ -338,7 +344,7 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings):
                 ))
 
     # Fast C-level bypass: plain ASCII files never have Unicode BiDi/zero-width/homoglyph attacks
-    needs_unicode = not text.isascii()
+    needs_unicode = (not text.isascii()) and (not is_test)
     is_locale = _is_locale_path(norm_rel)
     needs_payload = False
     if not is_test:

@@ -1205,6 +1205,49 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             _, static_hits = audit_python_static(tmp, use_external=False)
             self.assertFalse(any(h.file == "safe_api.py" and h.rule == "tls-no-verify" for h in static_hits))
 
+    def test_stress_test_fp_reductions(self):
+        # 1. Extended SQLAlchemy Core chains (.select_from/.filter_by/.join/.options) must not false-flag sql-injection
+        sa_code = (
+            "async def count_rows(db, user_id):\n"
+            "    return await db.execute(select(func.count()).select_from(Item).join(User).filter_by(user_id=user_id))\n"
+        )
+        self.assertEqual(analyze_python_taint_source(sa_code, "models.py"), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2. Frontend browser fetch(), JS method def async fetch(), and .spec.ts / e2e/ files must not trigger static ssrf-request
+            os.makedirs(os.path.join(tmp, "client", "src"))
+            with open(os.path.join(tmp, "client", "src", "api.ts"), "w", encoding="utf-8") as h:
+                h.write("export const load = (u) => fetch(u);\n")
+            os.makedirs(os.path.join(tmp, "e2e", "specs"))
+            with open(os.path.join(tmp, "e2e", "specs", "flow.spec.ts"), "w", encoding="utf-8") as h:
+                h.write("await fetch(targetUrl);\nconst k = 'xoxb-0000000000-1111111111-xxxxxxxxxxxx';\n")
+            with open(os.path.join(tmp, "BaseClient.js"), "w", encoding="utf-8") as h:
+                h.write("class BaseClient { async fetch(url, init) { return null; } }\n")
+            # 3. Local-window jwt.decode (only reading iat) + handlebars.compile from readFile must not false-flag web_audit
+            with open(os.path.join(tmp, "gates.ts"), "w", encoding="utf-8") as h:
+                h.write(
+                    "function getIat(tok) { const d = jwt.decode(tok); return d?.iat; }\n"
+                    + ("// filler\n" * 16)
+                    + "function other(req) { if (req.user.role === 'admin') return true; }\n"
+                )
+            with open(os.path.join(tmp, "mail.js"), "w", encoding="utf-8") as h:
+                h.write(
+                    "const source = await readFileAsString(path.join(__dirname, 'emails', tpl));\n"
+                    "const compiled = handlebars.compile(source);\n"
+                )
+            # 4. JS .spec.ts BiDi/exfil test vectors must be skipped by stealth
+            with open(os.path.join(tmp, "bidi.spec.ts"), "w", encoding="utf-8") as h:
+                h.write('const sample = "\u202eabc";\n')
+
+            _, st_hits = audit_python_static(tmp, use_external=False)
+            self.assertEqual(st_hits, [])
+            _, web_hits = audit_web_security(tmp)
+            self.assertEqual(web_hits, [])
+            _, sec_hits = scan_secrets(tmp)
+            self.assertEqual(sec_hits, [])
+            _, stealth_hits = scan_stealth(tmp)
+            self.assertEqual(stealth_hits, [])
+
 
 if __name__ == "__main__":
     unittest.main()

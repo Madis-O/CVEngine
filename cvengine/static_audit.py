@@ -19,8 +19,8 @@ StaticFinding = namedtuple(
 
 SKIP_DIRS = {
     ".git", ".venv", "venv", "env", "__pycache__", "node_modules",
-    "build", "dist", "tests", "test", "docs", "examples", ".tox",
-    "vendor", "target",
+    "build", "dist", "tests", "test", "__tests__", "__mocks__", "e2e",
+    "docs", "examples", "fixtures", "testdata", ".tox", "vendor", "target",
 }
 
 SQL_KEYWORDS = ("select ", "insert ", "update ", "delete ", "drop ", "union ")
@@ -570,12 +570,23 @@ def _audit_ast(tree, rel_path, lines):
     return findings
 
 
+JS_FRONTEND_HINTS = (
+    "/client/", "/frontend/", "/web/static/", "/public/", "/components/",
+    "/pages/", "/hooks/", "/mobile/", "/views/", "/store/", "/ui/",
+)
+
+
+JS_FETCH_DEF_RE = re.compile(r"(?:^|[{;]\s*)(?:export\s+)?(?:(?:async|public|private|protected|static|override)\s+)*(?:function\s+)?fetch\s*\([^)]*\)\s*(?::[^{]+)?\{")
+
+
 def _audit_js_file(rel_path, text_or_lines):
     full_text = text_or_lines if isinstance(text_or_lines, str) else "".join(text_or_lines)
     if not any(h in full_text for h in JS_HINTS) and not JS_REGEX_LIT.search(full_text):
         return []
     lines = full_text.splitlines() if isinstance(text_or_lines, str) else text_or_lines
     findings = []
+    norm_rel = "/" + rel_path.replace("\\", "/").lower()
+    is_frontend = norm_rel.endswith((".jsx", ".tsx")) or any(h in norm_rel for h in JS_FRONTEND_HINTS)
     has_proto_guard = bool(JS_PROTO_GUARD.search(full_text))
     has_child_proc = bool(JS_CHILD_PROC_RE.search(full_text))
     in_block = False
@@ -592,6 +603,8 @@ def _audit_js_file(rel_path, text_or_lines):
         if stripped.startswith(("//", "*")):
             continue
         for rule, regex, cause, fix in JS_LINE_RULES:
+            if rule == "ssrf-request" and (is_frontend or JS_FETCH_DEF_RE.search(stripped)):
+                continue
             if rule == "prototype-pollution" and has_proto_guard:
                 continue
             if rule == "os-shell-exec" and not has_child_proc:
@@ -995,7 +1008,10 @@ def _run_semgrep(repo_path):
 
 
 def _dispatch_static_text(rel_path, filename, text, findings):
-    if filename.endswith((".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs")):
+    low_name = filename.lower()
+    if low_name.endswith((".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs")):
+        if any(s in low_name for s in (".test.", ".spec.")) or low_name.endswith(".d.ts"):
+            return False
         findings.extend(_audit_js_file(rel_path, text))
         return True
     if filename.endswith(".go") and not filename.endswith("_test.go"):

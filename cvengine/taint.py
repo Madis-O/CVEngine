@@ -88,7 +88,10 @@ SQLALCHEMY_CORE_BUILDERS = {
 }
 SQLALCHEMY_CHAIN_METHODS = {
     "where", "values", "returning", "on_conflict_do_update", "on_conflict_do_nothing",
-    "filter_by", "order_by", "group_by", "having", "limit", "offset",
+    "filter", "filter_by", "order_by", "group_by", "having", "limit", "offset",
+    "select_from", "join", "outerjoin", "options", "distinct", "subquery",
+    "scalar_subquery", "correlate", "with_for_update", "execution_options", "cte",
+    "union", "union_all", "intersect", "except_", "from_statement", "add_columns",
 }
 
 
@@ -481,6 +484,8 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
 
     # 5. SQL Injection (CWE-89)
     if name.endswith(".execute") and node.args and _looks_sql_execute(name, node.args[0]):
+        if _is_sqlalchemy_core_expr(node.args[0]):
+            return
         trace, kinds = _expr_taint(node.args[0], env, return_summaries)
         if trace and "sql" in kinds:
             record(

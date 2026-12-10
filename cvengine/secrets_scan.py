@@ -115,13 +115,16 @@ PATTERNS = [
 
 PLACEHOLDERS = (
     "example", "changeme", "your_", "your-", "dummy", "placeholder", "xxxx",
-    "test_", "fake", "sample", "foobar",
+    "test_", "fake", "sample", "foobar", "000000",
 )
 EXACT_PLACEHOLDERS = {
     "test", "dev", "prod", "local", "foo", "bar", "baz", "root", "admin",
     "none", "null", "true", "false", "secret", "password", "passwd", "config", "demo",
 }
-DOC_OR_TEST_DIRS = {"tests", "test", "docs", "doc", "examples", "example", "fixtures", "testdata"}
+DOC_OR_TEST_DIRS = {
+    "tests", "test", "__tests__", "e2e", "docs", "doc", "examples", "example",
+    "fixtures", "testdata", "mocks", "mock", "locales", "locale", "i18n",
+}
 
 PREFILTER = re.compile(
     r"(?i)PRIVATE KEY|AKIA|ASIA|gh[pousr]_|xox[baprs]-|sk_live_|sk-ant-api|sk-proj-|npm_|pypi-AgEI|AIza|eyJ|"
@@ -219,7 +222,9 @@ def _scan_secret_text(rel_path, text, findings):
                 continue
             if rule == "generic-secret-assign" and (is_doc_or_test or _looks_placeholder(raw)):
                 continue
-            if rule == "aws-access-key" and _looks_placeholder(raw):
+            if _looks_placeholder(raw):
+                continue
+            if is_doc_or_test and rule in ("openai-api-key", "github-token", "slack-token", "jwt-token", "anthropic-api-key"):
                 continue
             cwe, vector, cvss = rule_metadata(rule)
             findings.append(
