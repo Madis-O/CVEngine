@@ -155,6 +155,173 @@ def read_package_lock(path):
     return packages, []
 
 
+def _split_npm_name_ver(token):
+    # Parse '@scope/pkg@1.2.3(peer)' or 'pkg@1.2.3' or '/pkg/1.2.3' -> (name, version)
+    cleaned = token.strip().strip("'\"").lstrip("/")
+    if "(" in cleaned:
+        cleaned = cleaned.split("(", 1)[0]
+    if "_" in cleaned and "@" not in cleaned and "/" in cleaned:
+        cleaned = cleaned.split("_", 1)[0]
+    if cleaned.startswith("@"):
+        idx = cleaned.find("@", 1)
+        if idx > 1:
+            return cleaned[:idx], cleaned[idx + 1:]
+        parts = cleaned.split("/")
+        if len(parts) >= 3:
+            return f"{parts[0]}/{parts[1]}", parts[2]
+        return "", ""
+    if "@" in cleaned:
+        name, ver = cleaned.rsplit("@", 1)
+        return name, ver
+    if "/" in cleaned:
+        name, ver = cleaned.rsplit("/", 1)
+        return name, ver
+    return "", ""
+
+
+def read_pnpm_lock(path):
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            lines = handle.readlines()
+    except OSError:
+        raise DiscoverError("folder", f"couldn't read {path}")
+    packages = []
+    seen = set()
+    in_packages = False
+    for raw in lines:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        stripped = raw.strip()
+        if indent == 0:
+            in_packages = stripped == "packages:"
+            continue
+        if not in_packages or indent != 2 or not stripped.endswith(":"):
+            continue
+        key = stripped[:-1].strip()
+        name, ver = _split_npm_name_ver(key)
+        if name and ver and ver[0].isdigit() and (name, ver) not in seen:
+            seen.add((name, ver))
+            packages.append((name, ver, "npm"))
+    return packages, []
+
+
+def read_yarn_lock(path):
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            lines = handle.readlines()
+    except OSError:
+        raise DiscoverError("folder", f"couldn't read {path}")
+    packages = []
+    seen = set()
+    cur_name = ""
+    ver_re = re.compile(r'^\s+version(?::\s*|\s+)"?([^"\s]+)"?')
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("__metadata"):
+            continue
+        if not raw.startswith((" ", "\t")) and stripped.endswith(":"):
+            first = stripped[:-1].split(",", 1)[0].strip().strip("'\"")
+            if first.startswith("@"):
+                idx = first.find("@", 1)
+                cur_name = first[:idx] if idx > 1 else ""
+            elif "@" in first:
+                cur_name = first.split("@", 1)[0]
+            else:
+                cur_name = ""
+            continue
+        if cur_name:
+            m = ver_re.match(raw)
+            if m:
+                ver = m.group(1).strip("'\"")
+                if ver and ver[0].isdigit() and (cur_name, ver) not in seen:
+                    seen.add((cur_name, ver))
+                    packages.append((cur_name, ver, "npm"))
+                cur_name = ""
+    return packages, []
+
+
+def read_bun_lock(path):
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            raw = handle.read()
+        # Bun 1.2+ text lockfile is JSONC with trailing commas
+        cleaned = re.sub(r",(\s*[}\]])", r"\1", raw)
+        data = json.loads(cleaned)
+    except (OSError, ValueError):
+        raise DiscoverError("folder", f"couldn't parse {path}")
+    packages = []
+    seen = set()
+    pkgs = data.get("packages")
+    if isinstance(pkgs, dict):
+        for entry in pkgs.values():
+            if not isinstance(entry, list) or not entry or not isinstance(entry[0], str):
+                continue
+            name, ver = _split_npm_name_ver(entry[0])
+            if name and ver and ver[0].isdigit() and (name, ver) not in seen:
+                seen.add((name, ver))
+                packages.append((name, ver, "npm"))
+    return packages, []
+
+
+def read_nuget_lock(path):
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        raise DiscoverError("folder", f"couldn't parse {path}")
+    packages = []
+    seen = set()
+    deps = data.get("dependencies")
+    if isinstance(deps, dict):
+        for tfm_pkgs in deps.values():
+            if not isinstance(tfm_pkgs, dict):
+                continue
+            for name, info in tfm_pkgs.items():
+                if not isinstance(info, dict):
+                    continue
+                ver = str(info.get("resolved") or "").strip()
+                if name and ver and (name, ver) not in seen:
+                    seen.add((name, ver))
+                    packages.append((name, ver, "NuGet"))
+    return packages, []
+
+
+CSPROJ_PKGREF_RE = re.compile(
+    r"<PackageReference\b([^>]*)/?>",
+    re.IGNORECASE,
+)
+
+
+def read_csproj(path):
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            text = handle.read()
+    except OSError:
+        raise DiscoverError("folder", f"couldn't read {path}")
+    packages = []
+    skipped = []
+    seen = set()
+    for m in CSPROJ_PKGREF_RE.finditer(text):
+        attrs = m.group(1)
+        inc_m = re.search(r'\bInclude\s*=\s*["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+        ver_m = re.search(r'\bVersion\s*=\s*["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+        if not inc_m:
+            continue
+        name = inc_m.group(1).strip()
+        if not ver_m:
+            skipped.append(Unpinned(name, "unpinned", "no Version attribute in csproj"))
+            continue
+        ver = ver_m.group(1).strip()
+        if ver.startswith("$(") or "*" in ver or "[" in ver or "(" in ver:
+            skipped.append(Unpinned(name, ver, "dynamic or range version"))
+            continue
+        if (name, ver) not in seen:
+            seen.add((name, ver))
+            packages.append((name, ver, "NuGet"))
+    return packages, skipped
+
+
 def read_composer_lock(path):
     try:
         with open(path, encoding="utf-8-sig") as handle:
@@ -345,7 +512,11 @@ def read_gradle_catalog(path):
 # Lockfiles take precedence over loose manifests in the same directory
 LOCK_PRECEDENCE = {
     "package-lock.json": "package.json",
+    "pnpm-lock.yaml": "package.json",
+    "yarn.lock": "package.json",
+    "bun.lock": "package.json",
     "composer.lock": "composer.json",
+    "packages.lock.json": "*.csproj",
 }
 
 READERS = {
@@ -354,7 +525,11 @@ READERS = {
     "Pipfile.lock": read_pipfile_lock,
     "uv.lock": read_uv_lock,
     "package-lock.json": read_package_lock,
+    "pnpm-lock.yaml": read_pnpm_lock,
+    "yarn.lock": read_yarn_lock,
+    "bun.lock": read_bun_lock,
     "package.json": read_package_json,
+    "packages.lock.json": read_nuget_lock,
     "composer.lock": read_composer_lock,
     "composer.json": read_composer_json,
     "go.mod": read_go_mod,
@@ -391,6 +566,17 @@ def read_project(folder):
                 for pkg in more:
                     seen_pkgs[pkg] = None
                 skipped += less
+        if "*.csproj" not in suppressed:
+            for filename in sorted(filenames):
+                if filename.lower().endswith(".csproj"):
+                    found = True
+                    try:
+                        more, less = read_csproj(os.path.join(dirpath, filename))
+                    except DiscoverError:
+                        continue
+                    for pkg in more:
+                        seen_pkgs[pkg] = None
+                    skipped += less
 
     if not found:
         raise DiscoverError("folder", f"no dependency files in {folder}")

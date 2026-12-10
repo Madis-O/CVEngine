@@ -1772,6 +1772,81 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
         self.assertTrue(deps[0]["reachable"])
         self.assertFalse(deps[-1]["reachable"])
 
+    def test_modern_lockfiles_pnpm_yarn_bun_and_nuget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. pnpm-lock.yaml (v6 & v9 syntax, scoped & peer-dep suffixes) suppresses package.json
+            p_dir = os.path.join(tmp, "pnpm_app")
+            os.makedirs(p_dir)
+            with open(os.path.join(p_dir, "package.json"), "w", encoding="utf-8") as h:
+                h.write('{"dependencies": {"ignored-pkg": "1.0.0"}}\n')
+            with open(os.path.join(p_dir, "pnpm-lock.yaml"), "w", encoding="utf-8") as h:
+                h.write(
+                    "lockfileVersion: '9.0'\n"
+                    "packages:\n"
+                    "  lodash@4.17.21:\n"
+                    "    resolution: {integrity: sha512-abc}\n"
+                    "  '@scope/ui@2.3.4(react@18.2.0)':\n"
+                    "    resolution: {integrity: sha512-def}\n"
+                    "  /axios@1.7.2:\n"
+                    "    resolution: {integrity: sha512-ghi}\n"
+                )
+
+            # 2. yarn.lock (v1 + Berry v2 syntax)
+            y_dir = os.path.join(tmp, "yarn_app")
+            os.makedirs(y_dir)
+            with open(os.path.join(y_dir, "yarn.lock"), "w", encoding="utf-8") as h:
+                h.write(
+                    '"minimist@^1.2.0", minimist@~1.2.5:\n'
+                    '  version "1.2.8"\n'
+                    '"@types/node@npm:^20.0.0":\n'
+                    '  version: 20.11.5\n'
+                )
+
+            # 3. bun.lock (JSONC with trailing commas)
+            b_dir = os.path.join(tmp, "bun_app")
+            os.makedirs(b_dir)
+            with open(os.path.join(b_dir, "bun.lock"), "w", encoding="utf-8") as h:
+                h.write(
+                    '{\n'
+                    '  "lockfileVersion": 1,\n'
+                    '  "packages": {\n'
+                    '    "zod": ["zod@3.23.8", "", {}, "sha512-x"],\n'
+                    '    "@hono/node-server": ["@hono/node-server@1.11.0", "", {}, "sha512-y"],\n'
+                    '  },\n'
+                    '}\n'
+                )
+
+            # 4. .NET packages.lock.json + standalone *.csproj
+            n_dir = os.path.join(tmp, "dotnet_lock")
+            os.makedirs(n_dir)
+            with open(os.path.join(n_dir, "packages.lock.json"), "w", encoding="utf-8") as h:
+                h.write(
+                    '{"version": 1, "dependencies": {"net8.0": {"Newtonsoft.Json": {"resolved": "13.0.3"}}}}\n'
+                )
+            c_dir = os.path.join(tmp, "dotnet_proj")
+            os.makedirs(c_dir)
+            with open(os.path.join(c_dir, "App.csproj"), "w", encoding="utf-8") as h:
+                h.write(
+                    '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>'
+                    '<PackageReference Include="Serilog" Version="3.1.1" />'
+                    '<PackageReference Include="DynamicPkg" Version="$(MyVer)" />'
+                    '</ItemGroup></Project>\n'
+                )
+
+            pkgs, skipped = read_project(tmp)
+            pkg_set = set(pkgs)
+            self.assertIn(("lodash", "4.17.21", "npm"), pkg_set)
+            self.assertIn(("@scope/ui", "2.3.4", "npm"), pkg_set)
+            self.assertIn(("axios", "1.7.2", "npm"), pkg_set)
+            self.assertNotIn(("ignored-pkg", "1.0.0", "npm"), pkg_set)
+            self.assertIn(("minimist", "1.2.8", "npm"), pkg_set)
+            self.assertIn(("@types/node", "20.11.5", "npm"), pkg_set)
+            self.assertIn(("zod", "3.23.8", "npm"), pkg_set)
+            self.assertIn(("@hono/node-server", "1.11.0", "npm"), pkg_set)
+            self.assertIn(("Newtonsoft.Json", "13.0.3", "NuGet"), pkg_set)
+            self.assertIn(("Serilog", "3.1.1", "NuGet"), pkg_set)
+            self.assertTrue(any(u.name == "DynamicPkg" for u in skipped))
+
 
 if __name__ == "__main__":
     unittest.main()
