@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 
+from cvengine.ai_audit import AI_DOT_DIRS, audit_ai_security
 from cvengine.git_audit import changed_files_for_diff, scan_git_history
 from cvengine.hunt import HuntError, _rmtree_force, hunt_python, resolve_target
 from cvengine.js_taint import audit_js_taint
@@ -107,7 +108,7 @@ def _collect_repo_cache(repo_path):
     for dirpath, dirnames, filenames in os.walk(repo_path):
         dirnames[:] = [
             d for d in dirnames
-            if d not in SECRET_SKIP_DIRS and (not d.startswith(".") or d == ".github")
+            if d not in SECRET_SKIP_DIRS and (not d.startswith(".") or d == ".github" or d in AI_DOT_DIRS)
         ]
         for filename in sorted(filenames):
             ext = os.path.splitext(filename)[1].lower()
@@ -250,7 +251,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
         notify("CVEngine ][ scanning secrets, stealth, taint, static, and deps ...")
         file_cache, py_ast_cache = _collect_repo_cache(repo_path)
 
-        with ThreadPoolExecutor(max_workers=9) as pool:
+        with ThreadPoolExecutor(max_workers=10) as pool:
             meta_fut = pool.submit(_repo_meta, repo_path)
             secrets_fut = pool.submit(scan_secrets, repo_path, file_cache)
             stealth_fut = pool.submit(scan_stealth, repo_path, file_cache)
@@ -258,6 +259,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
             js_taint_fut = pool.submit(audit_js_taint, repo_path, only_files, file_cache)
             static_fut = pool.submit(audit_python_static, repo_path, True, py_ast_cache, file_cache)
             web_fut = pool.submit(audit_web_security, repo_path, py_ast_cache, file_cache)
+            ai_fut = pool.submit(audit_ai_security, repo_path, py_ast_cache, file_cache)
             deps_fut = pool.submit(_audit_deps, repo_path) if check_deps else None
             hist_fut = pool.submit(scan_git_history, repo_path, history_commits) if history_commits else None
 
@@ -268,9 +270,19 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
             js_taint_files, js_taint_findings = js_taint_fut.result()
             static_files, raw_static = static_fut.result()
             _web_files, web_findings = web_fut.result()
+            _ai_files, ai_static, ai_stealth = ai_fut.result()
             deps = deps_fut.result() if deps_fut else {"scanned": 0, "findings": [], "note": "skipped"}
 
-            if web_findings:
+            if ai_stealth:
+                seen_st = {(f.rule, f.file, f.line) for f in stealth_findings}
+                for af in ai_stealth:
+                    if (af.rule, af.file, af.line) not in seen_st:
+                        stealth_findings.append(af)
+                        seen_st.add((af.rule, af.file, af.line))
+                stealth_findings.sort(key=lambda f: (-f.score, f.file, f.line))
+
+            extra_static = list(web_findings) + list(ai_static)
+            if extra_static:
                 seen_static = {(f.rule, f.file, f.line) for f in raw_static}
                 token_leak_locs = {(f.file, f.line) for f in web_findings if f.rule == "ssrf-token-leak"}
                 if token_leak_locs:
@@ -278,10 +290,16 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
                         f for f in raw_static
                         if not (f.rule == "ssrf-request" and (f.file, f.line) in token_leak_locs)
                     ]
-                for wf in web_findings:
-                    if (wf.rule, wf.file, wf.line) not in seen_static:
-                        raw_static.append(wf)
-                        seen_static.add((wf.rule, wf.file, wf.line))
+                ai_rce_locs = {(f.file, f.line) for f in ai_static if f.rule in ("mcp-tool-rce", "llm-unsafe-output")}
+                if ai_rce_locs:
+                    raw_static = [
+                        f for f in raw_static
+                        if not (f.rule in ("os-shell-exec", "subprocess-shell", "code-exec", "xss-template") and (f.file, f.line) in ai_rce_locs)
+                    ]
+                for ef in extra_static:
+                    if (ef.rule, ef.file, ef.line) not in seen_static:
+                        raw_static.append(ef)
+                        seen_static.add((ef.rule, ef.file, ef.line))
                 raw_static.sort(key=lambda f: (-f.score, f.file, f.line))
 
             if hist_fut is not None:
