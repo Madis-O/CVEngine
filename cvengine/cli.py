@@ -33,6 +33,7 @@ HELP_EXAMPLES = """examples:
   cvng                                      interactive menu
   cvng audit .                              full 6-stage audit on current repo
   cvng audit . --diff main                  fast PR audit (changed files vs main)
+  cvng audit . --baseline base.json         only report new findings since baseline
   cvng audit . --history 50                 also scan last 50 git commits for deleted secrets
   cvng audit <url> --advisory draft.md      audit + GHSA/CVE disclosure draft
   cvng audit . --sarif out.sarif --fail-on high
@@ -61,7 +62,7 @@ def run_hunt(target, max_examples=50, allow_unsafe=False):
     report.hunt_report(tested, findings, skipped)
 
 
-def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_path=None, sarif_path=None, fail_on=None, allow_unsafe=False, diff_ref=None, history_commits=0):
+def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_path=None, sarif_path=None, fail_on=None, allow_unsafe=False, diff_ref=None, history_commits=0, baseline_path=None):
     try:
         result = audit_repo(
             target,
@@ -71,6 +72,7 @@ def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_
             allow_unsafe=allow_unsafe,
             diff_ref=diff_ref,
             history_commits=history_commits,
+            baseline_path=baseline_path,
         )
     except HuntError as error:
         report.clear_status()
@@ -103,6 +105,7 @@ def run():
     parser.add_argument("--fail-on", choices=["low", "medium", "high", "critical"], default=None, help="Exit 2 if any finding meets threshold")
     parser.add_argument("--no-deps", action="store_true", help="Skip OSV dependency check during audit")
     parser.add_argument("--diff", metavar="REF", default=None, help="Audit only files changed vs a git ref (e.g. main or HEAD~1)")
+    parser.add_argument("--baseline", metavar="JSON", default=None, help="Filter out findings already present in a previous JSON report")
     parser.add_argument("--history", nargs="?", const=50, type=int, default=0, metavar="N", help="Scan last N git commits for deleted secrets/backdoors (default: 50)")
     parser.add_argument("--theme", choices=["dark", "light", "mono"], default=None, help="Color theme: dark, light, or mono (respects NO_COLOR)")
     parser.add_argument("-V", "--version", action="version", version=f"CVEngine {VERSION}")
@@ -134,6 +137,7 @@ def run():
             allow_unsafe=allow_unsafe,
             diff_ref=args.diff,
             history_commits=args.history,
+            baseline_path=args.baseline,
         )
         raise SystemExit
 

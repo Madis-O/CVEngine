@@ -1,10 +1,53 @@
-#Js_taint.py  Intraprocedural JavaScript / TypeScript dataflow taint analyzer
-# Tracks Express/Fastify/Next.js untrusted sources (including ES6 destructuring) through variables and sanitizers into sinks.
+#Js_taint.py  Intraprocedural + cross-file JavaScript / TypeScript dataflow taint analyzer
+# Tracks Express/Fastify/Next.js untrusted sources (including ES6 destructuring and cross-file helper calls) through sanitizers into sinks.
+from collections import defaultdict, namedtuple
 import os
 import re
 
 from cvengine.explain import rule_metadata
 from cvengine.taint import TaintFinding
+
+JsSinkSummary = namedtuple(
+    "JsSinkSummary",
+    ["func_name", "rel_path", "param_idx", "param_name", "is_obj_param", "kind", "finding"],
+)
+
+RULE_TO_KIND = {
+    "code-exec": "code",
+    "os-shell-exec": "shell",
+    "ssti-template": "ssti",
+    "sql-injection": "sql",
+    "path-traversal": "path",
+    "ssrf-request": "ssrf",
+    "open-redirect": "redirect",
+    "nosql-injection": "nosql",
+    "prototype-pollution": "proto",
+}
+
+AMBIGUOUS_JS_FUNCS = {
+    "get", "set", "run", "fetch", "open", "read", "write", "send", "load", "save",
+    "query", "render", "handle", "process", "update", "delete", "create", "init",
+    "main", "parse", "format", "check", "validate", "find", "search", "exec",
+    "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS",
+}
+
+IGNORED_JS_PARAMS = {
+    "req", "request", "res", "response", "next", "ctx", "context", "db", "pool",
+    "conn", "client", "supabase", "logger", "log", "config", "cfg", "opts", "options",
+}
+
+JS_SINK_HINTS = (
+    "eval", "Function", "vm.", "exec", "ejs.", "pug.", "nunjucks.", "handlebars.",
+    ".query(", ".execute(", ".raw(", "fs.", "sendFile", "download(", "fetch(",
+    "axios", "got.", "needle.", "http.get", "https.get", "redirect(",
+    "findOne(", ".find(", "deleteOne(", "updateOne(", "merge(", "deepmerge", "extend(",
+)
+
+JS_EXPORT_FUNC_RE = re.compile(
+    r"(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]{0,300})\)\s*(?::[^{;]+)?\{"
+    r"|export\s+const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\(([^)]{0,300})\)\s*(?::[^=>{]+)?=>\s*\{"
+)
+JS_CALL_RE = re.compile(r"(?<![.\w])([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
 
 SKIP_DIRS = {
     ".git", ".venv", "venv", "env", "__pycache__", "node_modules",
@@ -265,20 +308,104 @@ def _split_line_stmts(line):
     return parts
 
 
-def analyze_js_taint_source(source, rel_path):
-    # Fast C-level skip: files with no HTTP/CLI untrusted sources cannot have source->sink taint
-    if not SOURCE_RE.search(source):
-        return []
-    raw_lines = source.splitlines()
-    cleaned = _strip_comments_preserve_lines(source)
-    lines = cleaned.splitlines()
-    has_proto_guard = bool(PROTO_GUARD_RE.search(cleaned))
-    has_path_canon = bool(PATH_CANON_RE.search(cleaned))
-    has_child_proc = "child_process" in cleaned
+def _split_call_args(expr):
+    args = []
+    buf = []
+    depth = 0
+    in_str = None
+    for idx, ch in enumerate(expr):
+        if in_str:
+            buf.append(ch)
+            if ch == in_str and (idx == 0 or expr[idx - 1] != "\\"):
+                in_str = None
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+            buf.append(ch)
+        elif ch in "([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            args.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        args.append(tail)
+    return args
 
+
+def _extract_balanced_parens(text, open_pos):
+    depth = 0
+    in_str = None
+    for i in range(open_pos, len(text)):
+        ch = text[i]
+        if in_str:
+            if ch == in_str and (i == 0 or text[i - 1] != "\\"):
+                in_str = None
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_pos + 1:i]
+    return text[open_pos + 1:]
+
+
+def _extract_balanced_braces(text, open_pos, max_chars=25000):
+    depth = 0
+    in_str = None
+    end = min(len(text), open_pos + max_chars)
+    for i in range(open_pos, end):
+        ch = text[i]
+        if in_str:
+            if ch == in_str and (i == 0 or text[i - 1] != "\\"):
+                in_str = None
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_pos + 1:i]
+    return ""
+
+
+def _parse_js_params(param_str):
+    # Returns list of (param_idx, param_name, is_obj_param)
+    slots = []
+    for idx, raw in enumerate(_split_call_args(param_str)):
+        part = raw.strip()
+        if not part:
+            continue
+        if part.startswith("{"):
+            inner = part.split("}", 1)[0][1:]
+            for field in inner.split(","):
+                f = field.split("=", 1)[0].strip()
+                if not f:
+                    continue
+                name = f.split(":", 1)[-1].strip() if ":" in f else f
+                if IDENT_RE.fullmatch(name) and name not in IGNORED_JS_PARAMS:
+                    slots.append((idx, name, True))
+        else:
+            name = part.split("=", 1)[0].split(":", 1)[0].lstrip(".").rstrip("?").strip()
+            if IDENT_RE.fullmatch(name) and name not in IGNORED_JS_PARAMS:
+                slots.append((idx, name, False))
+    return slots
+
+
+def _walk_js_lines(raw_lines, lines, rel_path, initial_env=None, base_lineno=1, has_proto_guard=False, has_path_canon=False, has_child_proc=False, sink_summaries=None):
     findings = []
-    # Scope stack of dicts {var: (trace, kinds)} following brace depth
-    scopes = [{}]
+    scopes = [dict(initial_env or {})]
 
     def current_env():
         merged = {}
@@ -286,7 +413,8 @@ def analyze_js_taint_source(source, rel_path):
             merged.update(sc)
         return merged
 
-    for lineno, line in enumerate(lines, 1):
+    for offset, line in enumerate(lines):
+        lineno = base_lineno + offset
         if not line.strip():
             continue
         for stripped in _split_line_stmts(line):
@@ -303,7 +431,8 @@ def analyze_js_taint_source(source, rel_path):
                             sc[gvar] = (tr, kd - {"path"})
                             break
 
-            # 1. Check sinks on this statement
+            # 1. Check direct sinks on this statement
+            matched_direct = False
             for rule, kind, regex, cause, fix in SINKS:
                 if rule == "prototype-pollution" and has_proto_guard:
                     continue
@@ -327,7 +456,44 @@ def analyze_js_taint_source(source, rel_path):
                     code = raw_lines[lineno - 1].strip() if 1 <= lineno <= len(raw_lines) else stripped
                     full_trace = " -> ".join(trace + [f"{sink_label}() (L{lineno})"])
                     findings.append(TaintFinding(rule, cwe, vector, rel_path, lineno, code, score, full_trace, cause, fix))
+                    matched_direct = True
                     break
+
+            # 1b. Check cross-file helper calls against exported sink summaries
+            if not matched_direct and sink_summaries:
+                for cm in JS_CALL_RE.finditer(stripped):
+                    callee = cm.group(1)
+                    summaries = sink_summaries.get(callee)
+                    if not summaries:
+                        continue
+                    arg_body = _extract_balanced_parens(stripped, cm.end() - 1)
+                    call_args = _split_call_args(arg_body)
+                    for summary in summaries:
+                        if summary.rel_path == rel_path and summary.finding.line == lineno:
+                            continue
+                        if summary.param_idx >= len(call_args):
+                            continue
+                        target_arg = call_args[summary.param_idx]
+                        if summary.is_obj_param and target_arg.startswith("{"):
+                            # Extract specific property value if passed as { prop: expr } or shorthand { prop }
+                            prop_m = re.search(rf"\b{re.escape(summary.param_name)}\s*:\s*([^,}}]+)", target_arg)
+                            if prop_m:
+                                target_arg = prop_m.group(1).strip()
+                            elif re.search(rf"\b{re.escape(summary.param_name)}\b", target_arg):
+                                target_arg = summary.param_name
+                            else:
+                                continue
+                        trace, kinds = _expr_taint(target_arg, env, lineno)
+                        if trace and summary.kind in kinds and not trace[0].startswith("param '"):
+                            sf = summary.finding
+                            code = raw_lines[lineno - 1].strip() if 1 <= lineno <= len(raw_lines) else stripped
+                            hop = f"[{summary.rel_path}] {sf.trace}" if summary.rel_path != rel_path else sf.trace
+                            full_trace = " -> ".join(trace + [f"{callee}() (L{lineno})", hop])
+                            findings.append(TaintFinding(
+                                sf.rule, sf.cwe, sf.vector, rel_path, lineno, code, sf.score,
+                                full_trace, f"Cross-file JS/TS dataflow: {sf.cause}", sf.fix,
+                            ))
+                            break
 
             # 2. Update variable taint in current scope
             dm = DESTRUCTURE_RE.match(stripped)
@@ -375,6 +541,76 @@ def analyze_js_taint_source(source, rel_path):
                 if len(scopes) > 1:
                     scopes.pop()
 
+    return findings
+
+
+def _extract_js_sink_summaries(source, rel_path):
+    if ("export " not in source and "module.exports" not in source) or not any(h in source for h in JS_SINK_HINTS):
+        return []
+    raw_lines = source.splitlines()
+    cleaned = _strip_comments_preserve_lines(source)
+    has_proto_guard = bool(PROTO_GUARD_RE.search(cleaned))
+    has_path_canon = bool(PATH_CANON_RE.search(cleaned))
+    has_child_proc = "child_process" in cleaned
+    has_cjs = "module.exports" in cleaned
+    summaries = []
+
+    for m in JS_EXPORT_FUNC_RE.finditer(cleaned):
+        fn_name = m.group(1) or m.group(3)
+        param_str = m.group(2) if m.group(1) else m.group(4)
+        if not fn_name or fn_name in AMBIGUOUS_JS_FUNCS:
+            continue
+        # Only summarize non-exported `function foo()` if CommonJS module.exports is present
+        if m.group(1) and not m.group(0).lstrip().startswith("export") and not has_cjs:
+            continue
+        slots = _parse_js_params(param_str)
+        if not slots:
+            continue
+        fn_line = cleaned.count("\n", 0, m.start()) + 1
+        brace_pos = m.end() - 1
+        body = _extract_balanced_braces(cleaned, brace_pos)
+        if not body or not any(h in body for h in JS_SINK_HINTS):
+            continue
+        body_start_line = cleaned.count("\n", 0, brace_pos) + 1
+        init_env = {pname: ([f"param '{pname}' (L{fn_line})"], ALL_KINDS) for _, pname, _ in slots}
+        slot_map = {pname: (pidx, is_obj) for pidx, pname, is_obj in slots}
+        fn_findings = _walk_js_lines(
+            raw_lines, body.splitlines(), rel_path,
+            initial_env=init_env, base_lineno=body_start_line,
+            has_proto_guard=has_proto_guard, has_path_canon=has_path_canon,
+            has_child_proc=has_child_proc,
+        )
+        for f in fn_findings:
+            if not f.trace.startswith("param '"):
+                continue
+            pname = f.trace.split("'", 2)[1]
+            if pname not in slot_map:
+                continue
+            kind = RULE_TO_KIND.get(f.rule)
+            if not kind:
+                continue
+            pidx, is_obj = slot_map[pname]
+            summaries.append(JsSinkSummary(fn_name, rel_path, pidx, pname, is_obj, kind, f))
+    return summaries
+
+
+def analyze_js_taint_source(source, rel_path, sink_summaries=None):
+    # Fast C-level skip: files with no HTTP/CLI untrusted sources cannot have source->sink taint
+    if not SOURCE_RE.search(source):
+        return []
+    raw_lines = source.splitlines()
+    cleaned = _strip_comments_preserve_lines(source)
+    lines = cleaned.splitlines()
+    has_proto_guard = bool(PROTO_GUARD_RE.search(cleaned))
+    has_path_canon = bool(PATH_CANON_RE.search(cleaned))
+    has_child_proc = "child_process" in cleaned
+
+    findings = _walk_js_lines(
+        raw_lines, lines, rel_path,
+        has_proto_guard=has_proto_guard, has_path_canon=has_path_canon,
+        has_child_proc=has_child_proc, sink_summaries=sink_summaries,
+    )
+
     # Dedupe by (rule, file, line)
     seen = set()
     unique = []
@@ -388,8 +624,7 @@ def analyze_js_taint_source(source, rel_path):
 
 def audit_js_taint(repo_path, only_files=None, file_cache=None):
     repo_path = os.path.abspath(repo_path)
-    findings = []
-    scanned = 0
+    js_files = []
 
     if file_cache is not None:
         for rel_path, ext, text in file_cache:
@@ -402,10 +637,7 @@ def audit_js_taint(repo_path, only_files=None, file_cache=None):
                 continue
             if fname.endswith((".min.js", ".d.ts", ".test.js", ".spec.js", ".test.ts", ".spec.ts")):
                 continue
-            if only_files is not None and norm not in only_files:
-                continue
-            scanned += 1
-            findings.extend(analyze_js_taint_source(text, rel_path))
+            js_files.append((rel_path, norm, text))
     else:
         for dirpath, dirnames, filenames in os.walk(repo_path):
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
@@ -416,17 +648,36 @@ def audit_js_taint(repo_path, only_files=None, file_cache=None):
                     continue
                 full_path = os.path.join(dirpath, filename)
                 rel_path = os.path.relpath(full_path, repo_path)
-                if only_files is not None and rel_path.replace("\\", "/") not in only_files:
-                    continue
                 try:
                     if os.path.getsize(full_path) > MAX_FILE_BYTES:
                         continue
                     with open(full_path, encoding="utf-8", errors="replace") as handle:
-                        source = handle.read()
+                        text = handle.read()
                 except OSError:
                     continue
-                scanned += 1
-                findings.extend(analyze_js_taint_source(source, rel_path))
+                js_files.append((rel_path, rel_path.replace("\\", "/"), text))
+
+    # Pass 1: build cross-file exported sink summaries (dropping colliding bare names across files)
+    raw_summaries = defaultdict(list)
+    name_files = defaultdict(set)
+    for rel_path, _norm, text in js_files:
+        for summary in _extract_js_sink_summaries(text, rel_path):
+            raw_summaries[summary.func_name].append(summary)
+            name_files[summary.func_name].add(rel_path)
+
+    sink_summaries = {
+        k: v for k, v in raw_summaries.items()
+        if len(name_files.get(k, ())) == 1
+    }
+
+    # Pass 2: analyze files with untrusted sources using direct sinks + cross-file summaries
+    findings = []
+    scanned = 0
+    for rel_path, norm, text in js_files:
+        if only_files is not None and norm not in only_files:
+            continue
+        scanned += 1
+        findings.extend(analyze_js_taint_source(text, rel_path, sink_summaries))
 
     findings.sort(key=lambda f: (-f.score, f.file, f.line))
     return scanned, findings

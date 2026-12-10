@@ -134,6 +134,27 @@ NEXT_AUTH_CALL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Go web/auth rules (Gin, Echo, Chi, Gorilla Mux)
+GO_ROUTER_USE_AUTH_RE = re.compile(r"\.(?:Use|Group)\s*\([^;\n]*" + AUTH_TOKEN_RE.pattern, re.IGNORECASE)
+GO_ROUTE_CALL_RE = re.compile(
+    r"(?:(\.\s*With\s*\([^)]+\)\s*))?\.\s*(GET|POST|PUT|PATCH|DELETE|Get|Post|Put|Patch|Delete|HandleFunc)\s*\(\s*\"([^\"]+)\"\s*,\s*([^\n]+)"
+)
+GO_JWT_UNVERIFIED_RE = re.compile(r"\bParseUnverified\s*\(")
+GO_JWT_VERIFIED_RE = re.compile(r"\b(?:jwt\.Parse|ParseWithClaims)\s*\(")
+GO_CORS_WILD_RE = re.compile(r"AllowAllOrigins\s*:\s*true|AllowOrigins\s*:\s*\[\]string\s*\{\s*\"\*\"\s*\}")
+GO_CORS_CRED_RE = re.compile(r"AllowCredentials\s*:\s*true")
+GO_WEB_HINTS = ("HandleFunc", ".GET(", ".POST(", ".PUT(", ".DELETE(", ".Get(", ".Post(", ".Put(", ".Delete(", "ParseUnverified", "AllowCredentials")
+
+# PHP web/auth rules (Laravel, Symfony, extract())
+PHP_LARAVEL_GROUP_AUTH_RE = re.compile(r"Route::middleware\s*\([^)]*(?:auth|sanctum|jwt|admin|verified|can:)", re.IGNORECASE)
+PHP_LARAVEL_ROUTE_RE = re.compile(r"Route::(get|post|put|patch|delete)\s*\(\s*['\"]([^'\"]+)['\"]([^\n;]*)", re.IGNORECASE)
+PHP_SYMFONY_CLASS_GRANT_RE = re.compile(r"#\[IsGranted\b[^\]]*\][\s\S]{0,200}\bclass\s+[A-Za-z_]", re.IGNORECASE)
+PHP_SYMFONY_ROUTE_RE = re.compile(r"#\[Route\s*\(\s*['\"]([^'\"]+)['\"]")
+PHP_SYMFONY_GRANT_RE = re.compile(r"#\[IsGranted\b")
+PHP_EXTRACT_SUPERGLOBAL_RE = re.compile(r"\bextract\s*\(\s*\$_(?:GET|POST|REQUEST|COOKIE)\b(?![^)]*EXTR_SKIP)")
+PHP_LARAVEL_RAW_SQL_RE = re.compile(r"\b(?:DB::raw|whereRaw|orWhereRaw|orderByRaw|selectRaw|havingRaw)\s*\(\s*\"[^\"]*\$[A-Za-z_]")
+PHP_WEB_HINTS = ("Route::", "#[Route", "extract(", "DB::raw", "whereRaw", "orderByRaw", "selectRaw", "havingRaw")
+
 # Fast C-level prefilters
 JS_WEB_HINTS = (
     "router.", "app.", "jwt", "decodeJwt", "JWT_SECRET", "SESSION_SECRET", "TOKEN_SECRET",
@@ -676,6 +697,162 @@ def _scan_py_web_tree(rel_path, lines, tree, findings):
         ))
 
 
+def _scan_go_web_file(rel_path, text, findings):
+    if not any(h in text for h in GO_WEB_HINTS):
+        return
+    lines = text.splitlines()
+
+    def get_line(ln):
+        return lines[ln - 1] if 1 <= ln <= len(lines) else ""
+
+    # 1. Go router auth-consistency outlier check
+    if not GO_ROUTER_USE_AUTH_RE.search(text):
+        routes = []
+        for m in GO_ROUTE_CALL_RE.finditer(text):
+            with_clause, method, path, rest = m.group(1) or "", m.group(2).upper(), m.group(3), m.group(4)
+            has_auth = bool(AUTH_TOKEN_RE.search(with_clause) or AUTH_TOKEN_RE.search(rest))
+            routes.append((_line_at(text, m.start()), method, path, has_auth))
+        non_public = [r for r in routes if not PUBLIC_PATH_RE.search(r[2])]
+        if len(non_public) >= 3:
+            authed = sum(1 for _, _, _, ok in non_public if ok)
+            if authed >= 2 and (authed / len(non_public)) >= 0.75:
+                for ln, method, path, has_auth in non_public:
+                    if not has_auth:
+                        findings.append(_make(
+                            "missing-auth-middleware",
+                            rel_path,
+                            ln,
+                            get_line(ln),
+                            f"Go route {method} '{path}' omits auth middleware while {authed}/{len(non_public)} sibling routes enforce auth",
+                            "Wrap this handler with the router's authentication middleware or document why it is public",
+                        ))
+
+    # 2. Go jwt.ParseUnverified without jwt.Parse/ParseWithClaims
+    if GO_JWT_UNVERIFIED_RE.search(text) and not GO_JWT_VERIFIED_RE.search(text):
+        m = GO_JWT_UNVERIFIED_RE.search(text)
+        ln = _line_at(text, m.start())
+        local = "\n".join(get_line(i) for i in range(max(1, ln - 1), ln + 13))
+        if re.search(r"\b(?:role|admin|user|sub|groups|claims|permission)\b", local, re.IGNORECASE):
+            findings.append(_make(
+                "jwt-no-verify",
+                rel_path,
+                ln,
+                get_line(ln),
+                "Go JWT parsed with ParseUnverified() without cryptographic signature verification",
+                "Use jwt.Parse() or jwt.ParseWithClaims() with explicit keyfunc and signing method validation",
+            ))
+
+    # 3. Go CORS wildcard + credentials
+    if GO_CORS_CRED_RE.search(text):
+        m = GO_CORS_WILD_RE.search(text)
+        if m:
+            ln = _line_at(text, m.start())
+            findings.append(_make(
+                "cors-credentials-wildcard",
+                rel_path,
+                ln,
+                get_line(ln),
+                "Go CORS config enables AllowCredentials: true with wildcard origin '*'",
+                "Replace wildcard '*' with an explicit allowlist of trusted origins when AllowCredentials is true",
+            ))
+
+
+def _scan_php_web_file(rel_path, text, findings):
+    if not any(h in text for h in PHP_WEB_HINTS):
+        return
+    lines = text.splitlines()
+
+    def get_line(ln):
+        return lines[ln - 1] if 1 <= ln <= len(lines) else ""
+
+    # 1. Laravel route auth-consistency outlier
+    if "Route::" in text and not PHP_LARAVEL_GROUP_AUTH_RE.search(text):
+        routes = []
+        for m in PHP_LARAVEL_ROUTE_RE.finditer(text):
+            method, path, tail = m.group(1).upper(), m.group(2), m.group(3)
+            has_auth = bool(re.search(r"->middleware\s*\([^)]*(?:auth|sanctum|jwt|admin|verified|can:)", tail, re.IGNORECASE))
+            routes.append((_line_at(text, m.start()), method, path, has_auth))
+        non_public = [r for r in routes if not PUBLIC_PATH_RE.search(r[2])]
+        if len(non_public) >= 3:
+            authed = sum(1 for _, _, _, ok in non_public if ok)
+            if authed >= 2 and (authed / len(non_public)) >= 0.75:
+                for ln, method, path, has_auth in non_public:
+                    if not has_auth:
+                        findings.append(_make(
+                            "missing-auth-middleware",
+                            rel_path,
+                            ln,
+                            get_line(ln),
+                            f"Laravel route {method} '{path}' omits auth middleware while {authed}/{len(non_public)} sibling routes enforce auth",
+                            "Attach ->middleware('auth') (or move into an authenticated route group)",
+                        ))
+
+    # 2. Symfony #[Route] / #[IsGranted] controller auth-consistency outlier
+    if "#[Route" in text and not PHP_SYMFONY_CLASS_GRANT_RE.search(text):
+        routes = []
+        for m in PHP_SYMFONY_ROUTE_RE.finditer(text):
+            path = m.group(1)
+            ln = _line_at(text, m.start())
+            # Skip class-level #[Route('/api/...')] right above `class Foo`
+            after = "\n".join(get_line(i) for i in range(ln, min(len(lines) + 1, ln + 5)))
+            if re.search(r"^\s*(?:final\s+|abstract\s+)?class\s+", after, re.MULTILINE):
+                continue
+            # Collect contiguous attribute lines around #[Route] (stopping at function/brace boundaries)
+            attr_lines = [get_line(ln)]
+            for i in range(ln - 1, max(0, ln - 5), -1):
+                s = get_line(i).strip()
+                if not s or s.startswith("#["):
+                    attr_lines.append(s)
+                else:
+                    break
+            for i in range(ln + 1, min(len(lines) + 1, ln + 5)):
+                s = get_line(i).strip()
+                if not s or s.startswith("#["):
+                    attr_lines.append(s)
+                else:
+                    break
+            has_auth = bool(PHP_SYMFONY_GRANT_RE.search("\n".join(attr_lines)))
+            routes.append((ln, "ROUTE", path, has_auth))
+        non_public = [r for r in routes if not PUBLIC_PATH_RE.search(r[2])]
+        if len(non_public) >= 3:
+            authed = sum(1 for _, _, _, ok in non_public if ok)
+            if authed >= 2 and (authed / len(non_public)) >= 0.75:
+                for ln, method, path, has_auth in non_public:
+                    if not has_auth:
+                        findings.append(_make(
+                            "missing-auth-middleware",
+                            rel_path,
+                            ln,
+                            get_line(ln),
+                            f"Symfony route '{path}' omits #[IsGranted] while {authed}/{len(non_public)} sibling actions enforce it",
+                            "Add #[IsGranted(...)] on the action or controller class (or explicitly document why it is public)",
+                        ))
+
+    # 3. PHP extract($_GET/$_POST/$_REQUEST) variable overwrite
+    for m in PHP_EXTRACT_SUPERGLOBAL_RE.finditer(text):
+        ln = _line_at(text, m.start())
+        findings.append(_make(
+            "code-exec",
+            rel_path,
+            ln,
+            get_line(ln),
+            "PHP extract() called directly on HTTP superglobal without EXTR_SKIP (arbitrary local variable overwrite)",
+            "Access specific validated keys from $_POST/$_GET directly instead of calling extract()",
+        ))
+
+    # 4. Laravel DB::raw / whereRaw / orderByRaw / selectRaw variable interpolation
+    for m in PHP_LARAVEL_RAW_SQL_RE.finditer(text):
+        ln = _line_at(text, m.start())
+        findings.append(_make(
+            "sql-injection",
+            rel_path,
+            ln,
+            get_line(ln),
+            "Laravel raw SQL query method interpolates PHP variable directly into double-quoted SQL string",
+            "Use parameter bindings: ->whereRaw('col = ?', [$val]) instead of interpolating variables",
+        ))
+
+
 def _check_nextjs_route_outliers(next_routes, findings):
     # Cross-file Next.js App Router API auth consistency: compare sibling app/api/**/route.{ts,js} files
     non_public = [r for r in next_routes if not PUBLIC_PATH_RE.search(r[0])]
@@ -737,23 +914,31 @@ def audit_web_security(repo_path, py_ast_cache=None, file_cache=None):
 
     if file_cache is not None:
         for rel_path, ext, text in file_cache:
-            if ext not in JS_EXTS:
-                continue
             parts = rel_path.replace("\\", "/").split("/")
             base = parts[-1].lower()
             if any(p in SKIP_DIRS or p.startswith(".") for p in parts[:-1]):
                 continue
-            if ".test." in base or ".spec." in base or base.endswith(".d.ts"):
-                continue
-            scanned += 1
-            inspect_js(rel_path, text)
+            if ext in JS_EXTS:
+                if ".test." in base or ".spec." in base or base.endswith(".d.ts"):
+                    continue
+                scanned += 1
+                inspect_js(rel_path, text)
+            elif ext == ".go" and not base.endswith("_test.go"):
+                scanned += 1
+                _scan_go_web_file(rel_path, text, findings)
+            elif ext == ".php":
+                scanned += 1
+                _scan_php_web_file(rel_path, text, findings)
     else:
         for dirpath, dirnames, filenames in os.walk(repo_path):
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
             for filename in sorted(filenames):
                 ext = os.path.splitext(filename)[1].lower()
                 low = filename.lower()
-                if ext not in JS_EXTS or ".test." in low or ".spec." in low or low.endswith(".d.ts"):
+                is_js = ext in JS_EXTS and ".test." not in low and ".spec." not in low and not low.endswith(".d.ts")
+                is_go = ext == ".go" and not low.endswith("_test.go")
+                is_php = ext == ".php"
+                if not (is_js or is_go or is_php):
                     continue
                 full_path = os.path.join(dirpath, filename)
                 try:
@@ -763,8 +948,14 @@ def audit_web_security(repo_path, py_ast_cache=None, file_cache=None):
                         text = handle.read()
                 except OSError:
                     continue
+                rel = os.path.relpath(full_path, repo_path)
                 scanned += 1
-                inspect_js(os.path.relpath(full_path, repo_path), text)
+                if is_js:
+                    inspect_js(rel, text)
+                elif is_go:
+                    _scan_go_web_file(rel, text, findings)
+                else:
+                    _scan_php_web_file(rel, text, findings)
 
     _check_nextjs_route_outliers(next_routes, findings)
 

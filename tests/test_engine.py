@@ -8,10 +8,10 @@ from unittest.mock import patch
 from cvengine.audit import audit_repo, exceeds_threshold
 from cvengine.config import DEFAULTS, load_config, reset_config, save_config
 from cvengine import display
-from cvengine.export import _to_advisory_markdown, _to_markdown, build_sarif, export_sarif
+from cvengine.export import _to_advisory_markdown, _to_markdown, build_sarif, export_report, export_sarif
 from cvengine.git_audit import changed_files_for_diff
 from cvengine.hunt import HuntError, _build_worker_cmd, _normalize_git_url, _scrubbed_env, hunt_python, is_git_url
-from cvengine.js_taint import analyze_js_taint_source
+from cvengine.js_taint import analyze_js_taint_source, audit_js_taint
 from cvengine import menu
 from cvengine.project import read_project
 from cvengine.redos import verify_redos
@@ -1331,6 +1331,128 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             self.assertNotIn("safe_proxy.ts", by_file)
             self.assertEqual(by_file.get("src/app/api/purge/route.ts"), {"missing-auth-middleware"})
             self.assertNotIn("src/app/api/health/route.ts", by_file)
+
+    def test_cross_file_js_taint_go_php_web_suppressions_and_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Cross-file JS/TS taint (route.ts -> meta-api.ts object param, handler.js -> dbHelper.js positional param)
+            with open(os.path.join(tmp, "meta-api.ts"), "w", encoding="utf-8") as h:
+                h.write(
+                    "export async function fetchMediaMeta({ mediaId, accessToken }) {\n"
+                    "  return fetch(`${META_API_BASE}/${mediaId}`);\n"
+                    "}\n"
+                )
+            with open(os.path.join(tmp, "route.ts"), "w", encoding="utf-8") as h:
+                h.write(
+                    "export async function GET(req, { params }) {\n"
+                    "  const { mediaId } = await params;\n"
+                    "  return fetchMediaMeta({ mediaId, accessToken: 'tok' });\n"
+                    "}\n"
+                )
+            with open(os.path.join(tmp, "dbHelper.js"), "w", encoding="utf-8") as h:
+                h.write(
+                    "export function runSearchQuery(term) {\n"
+                    "  return db.query(`SELECT * FROM docs WHERE body LIKE '%${term}%'`);\n"
+                    "}\n"
+                )
+            with open(os.path.join(tmp, "search.js"), "w", encoding="utf-8") as h:
+                h.write(
+                    "app.get('/search', (req, res) => {\n"
+                    "  const q = req.query.q;\n"
+                    "  runSearchQuery(q);\n"
+                    "});\n"
+                )
+            _, js_hits = audit_js_taint(tmp)
+            js_pairs = {(h.file, h.rule) for h in js_hits}
+            self.assertIn(("route.ts", "ssrf-request"), js_pairs)
+            self.assertIn(("search.js", "sql-injection"), js_pairs)
+            route_hit = next(h for h in js_hits if h.file == "route.ts")
+            self.assertIn("fetchMediaMeta()", route_hit.trace)
+            self.assertIn("meta-api.ts", route_hit.trace)
+
+            # 2. Go & PHP auth outliers, JWT/CORS, Laravel raw SQL, PHP extract(), Symfony class-level guard
+            with open(os.path.join(tmp, "routes.go"), "w", encoding="utf-8") as h:
+                h.write(
+                    "package main\n"
+                    "func setup(r *gin.Engine) {\n"
+                    '  r.GET("/a", requireAuth, h1)\n'
+                    '  r.POST("/b", requireAuth, h2)\n'
+                    '  r.DELETE("/c", requireAuth, h3)\n'
+                    '  r.POST("/admin/wipe", wipeAll)\n'
+                    "  tok, _, _ := parser.ParseUnverified(raw, claims)\n"
+                    "  if claims.Role == \"admin\" {}\n"
+                    "  cfg := cors.Config{AllowAllOrigins: true, AllowCredentials: true}\n"
+                    "}\n"
+                )
+            with open(os.path.join(tmp, "web.php"), "w", encoding="utf-8") as h:
+                h.write(
+                    "<?php\n"
+                    "Route::get('/a', [C::class, 'a'])->middleware('auth');\n"
+                    "Route::post('/b', [C::class, 'b'])->middleware('auth');\n"
+                    "Route::delete('/c', [C::class, 'c'])->middleware('auth');\n"
+                    "Route::post('/export', [C::class, 'export']);\n"
+                    "extract($_POST);\n"
+                    '$rows = DB::table("u")->whereRaw("name = $name")->get();\n'
+                    "?>\n"
+                )
+            with open(os.path.join(tmp, "SymCtrl.php"), "w", encoding="utf-8") as h:
+                h.write(
+                    "<?php\nclass SymCtrl {\n"
+                    "  #[Route('/a')]\n  #[IsGranted('ROLE_ADMIN')]\n  public function a() {}\n"
+                    "  #[Route('/b')]\n  #[IsGranted('ROLE_ADMIN')]\n  public function b() {}\n"
+                    "  #[Route('/c')]\n  #[IsGranted('ROLE_ADMIN')]\n  public function c() {}\n"
+                    "  #[Route('/secret')]\n  public function secret() {}\n"
+                    "}\n"
+                )
+            with open(os.path.join(tmp, "SafeSymCtrl.php"), "w", encoding="utf-8") as h:
+                h.write(
+                    "<?php\n#[IsGranted('ROLE_ADMIN')]\nclass SafeSymCtrl {\n"
+                    "  #[Route('/a')]\n  public function a() {}\n"
+                    "  #[Route('/b')]\n  public function b() {}\n"
+                    "  #[Route('/c')]\n  public function c() {}\n"
+                    "}\n"
+                )
+
+            _, web_hits = audit_web_security(tmp)
+            by_file = {}
+            for hit in web_hits:
+                by_file.setdefault(hit.file, set()).add(hit.rule)
+            self.assertEqual(by_file.get("routes.go"), {"missing-auth-middleware", "jwt-no-verify", "cors-credentials-wildcard"})
+            self.assertEqual(by_file.get("web.php"), {"missing-auth-middleware", "code-exec", "sql-injection"})
+            self.assertEqual(by_file.get("SymCtrl.php"), {"missing-auth-middleware"})
+            self.assertNotIn("SafeSymCtrl.php", by_file)
+
+        # 3. Inline cvengine: ignore suppressions + line-independent --baseline JSON diffing
+        with tempfile.TemporaryDirectory() as tmp:
+            app_py = os.path.join(tmp, "app.py")
+            with open(app_py, "w", encoding="utf-8") as h:
+                h.write(
+                    "import os\n"
+                    "# cvengine: ignore[code-exec]\n"
+                    "eval(x)\n"
+                    "os.system(cmd)\n"
+                )
+            res1 = audit_repo(tmp, check_deps=False, allow_unsafe=False)
+            static_rules_1 = [f.rule for f in res1["static"]["findings"]]
+            self.assertNotIn("code-exec", static_rules_1)
+            self.assertIn("os-shell-exec", static_rules_1)
+            self.assertTrue(any("suppressed via cvengine: ignore" in n for n in res1["notes"]))
+
+            # Save baseline, shift lines + add a brand new vulnerability, verify ONLY the new one surfaces
+            base_json = os.path.join(tmp, "baseline.json")
+            export_report(res1, base_json)
+            with open(app_py, "w", encoding="utf-8") as h:
+                h.write(
+                    "# shifted down by comments\n# line 2\n"
+                    "import os, pickle\n"
+                    "# cvengine: ignore[code-exec]\n"
+                    "eval(x)\n"
+                    "os.system(cmd)\n"
+                    "pickle.loads(data)\n"
+                )
+            res2 = audit_repo(tmp, check_deps=False, allow_unsafe=False, baseline_path=base_json)
+            static_rules_2 = [f.rule for f in res2["static"]["findings"]]
+            self.assertEqual(static_rules_2, ["unsafe-deserialize"])
+            self.assertTrue(any("baseline finding(s) filtered" in n for n in res2["notes"]))
 
 
 if __name__ == "__main__":

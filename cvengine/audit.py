@@ -3,7 +3,9 @@
 import ast
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -136,7 +138,100 @@ def _norm_rel(path):
     return path.replace("\\", "/")
 
 
-def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_unsafe=False, diff_ref=None, history_commits=0):
+SUPPRESS_RE = re.compile(r"cvengine\s*:\s*ignore(?:\s*\[\s*([^\]]+)\s*\])?", re.IGNORECASE)
+
+
+def _collect_suppressions(file_cache):
+    # Map (norm_rel_path, lineno) -> None (all rules) or set of lowercase rule IDs
+    suppressed = {}
+    for rel_path, _ext, text in file_cache:
+        if "cvengine" not in text.lower():
+            continue
+        norm = _norm_rel(rel_path)
+        for lineno, line in enumerate(text.splitlines(), 1):
+            m = SUPPRESS_RE.search(line)
+            if not m:
+                continue
+            rules = None
+            if m.group(1):
+                rules = {r.strip().lower() for r in m.group(1).split(",") if r.strip()}
+            for target_line in (lineno, lineno + 1):
+                key = (norm, target_line)
+                if key in suppressed:
+                    if suppressed[key] is None or rules is None:
+                        suppressed[key] = None
+                    else:
+                        suppressed[key] |= rules
+                else:
+                    suppressed[key] = None if rules is None else set(rules)
+    return suppressed
+
+
+def _filter_suppressed(findings, suppressed):
+    if not suppressed or not findings:
+        return findings, 0
+    kept = []
+    dropped = 0
+    for f in findings:
+        key = (_norm_rel(f.file), f.line)
+        if key in suppressed:
+            allowed = suppressed[key]
+            if allowed is None or f.rule.lower() in allowed:
+                dropped += 1
+                continue
+        kept.append(f)
+    return kept, dropped
+
+
+def _load_baseline_keys(baseline_path):
+    try:
+        with open(baseline_path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as err:
+        return None, f"baseline unreadable ({err})"
+    keys = set()
+    for sec in ("secrets", "stealth", "taint", "static"):
+        items = data.get(sec)
+        if isinstance(items, dict):
+            items = items.get("findings", [])
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            rule = item.get("rule", "")
+            rel = _norm_rel(item.get("file", ""))
+            snip = (item.get("code") or item.get("match") or "").strip()
+            keys.add((sec, rule, rel, snip))
+    deps = data.get("deps")
+    if isinstance(deps, dict):
+        deps = deps.get("findings", [])
+    if isinstance(deps, list):
+        for dep in deps:
+            if isinstance(dep, dict):
+                keys.add(("deps", dep.get("name", ""), dep.get("version", ""), dep.get("ecosystem", "")))
+    return keys, ""
+
+
+def _filter_baseline(sec, findings, baseline_keys):
+    if not baseline_keys or not findings:
+        return findings, 0
+    kept = []
+    dropped = 0
+    for f in findings:
+        if sec == "deps":
+            fp = ("deps", f.get("name", ""), f.get("version", ""), f.get("ecosystem", ""))
+        else:
+            snip = (getattr(f, "code", "") or getattr(f, "match", "")).strip()
+            fp = (sec, f.rule, _norm_rel(f.file), snip)
+        if fp in baseline_keys:
+            dropped += 1
+        else:
+            kept.append(f)
+    return kept, dropped
+
+
+def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_unsafe=False, diff_ref=None, history_commits=0, baseline_path=None):
     def notify(msg):
         if on_status:
             on_status(msg)
@@ -217,6 +312,33 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
 
         taint_locs = {(f.file, f.line) for f in taint_findings}
         static_findings = [f for f in raw_static if (f.file, f.line) not in taint_locs]
+
+        # Apply inline `cvengine: ignore` suppressions (transparently noted in output)
+        suppressed = _collect_suppressions(file_cache)
+        if suppressed:
+            total_sup = 0
+            secrets, d = _filter_suppressed(secrets, suppressed); total_sup += d
+            stealth_findings, d = _filter_suppressed(stealth_findings, suppressed); total_sup += d
+            taint_findings, d = _filter_suppressed(taint_findings, suppressed); total_sup += d
+            static_findings, d = _filter_suppressed(static_findings, suppressed); total_sup += d
+            if total_sup:
+                extra_notes.append(f"{total_sup} finding(s) suppressed via cvengine: ignore")
+
+        # Apply --baseline JSON diffing so CI only alerts on new findings
+        if baseline_path:
+            base_keys, base_err = _load_baseline_keys(baseline_path)
+            if base_err:
+                extra_notes.append(base_err)
+            elif base_keys:
+                total_base = 0
+                secrets, d = _filter_baseline("secrets", secrets, base_keys); total_base += d
+                stealth_findings, d = _filter_baseline("stealth", stealth_findings, base_keys); total_base += d
+                taint_findings, d = _filter_baseline("taint", taint_findings, base_keys); total_base += d
+                static_findings, d = _filter_baseline("static", static_findings, base_keys); total_base += d
+                if deps and deps.get("findings"):
+                    deps["findings"], d = _filter_baseline("deps", deps["findings"], base_keys); total_base += d
+                if total_base:
+                    extra_notes.append(f"{total_base} baseline finding(s) filtered")
 
         notify("CVEngine ][ running dynamic crash hunt ...")
         hunt_tested = 0
