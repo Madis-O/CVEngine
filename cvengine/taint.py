@@ -83,8 +83,10 @@ NON_SQL_RECEIVERS = ("gdb", "lldb", "script", "cmd", "task", "job", "action", "r
 SQL_KEYWORDS = ("select ", "insert ", "update ", "delete ", "drop ", "union ", "where ")
 SQLALCHEMY_CORE_BUILDERS = {
     "select", "insert", "update", "delete", "CreateTable",
+    "pg_insert", "sqlite_insert", "mysql_insert",
     "sqlalchemy.select", "sqlalchemy.insert", "sqlalchemy.update", "sqlalchemy.delete",
     "sa.select", "sa.insert", "sa.update", "sa.delete",
+    "postgresql.insert", "sqlite.insert", "mysql.insert",
 }
 SQLALCHEMY_CHAIN_METHODS = {
     "where", "values", "returning", "on_conflict_do_update", "on_conflict_do_nothing",

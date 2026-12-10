@@ -89,7 +89,7 @@ GO_LINE_RULES = [
 
 GO_HTTP_SOURCE = re.compile(r"\b(?:r\.URL\.Query|r\.FormValue|mux\.Vars|c\.Param|c\.Query)\s*\(")
 GO_FILE_SINK = re.compile(r'\b(?:os\.ReadFile|ioutil\.ReadFile|os\.Open|http\.ServeFile)\s*\(\s*(?!")')
-GO_REDIRECT_SINK = re.compile(r'\bhttp\.Redirect\s*\([^,]+,[^,]+,\s*(?!")')
+GO_REDIRECT_SINK = re.compile(r'\bhttp\.Redirect\s*\([^,]+,[^,]+,(?!\s*(?:"/(?!/)|`/(?!/)|"[^"]*"\s*,))')
 GO_PATH_GUARD = re.compile(r"strings\.HasPrefix|filepath\.Rel|filepath\.Base")
 GO_SQL_ASSIGN = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(.+)$")
 GO_SQL_DYNAMIC = re.compile(r'(?i)(?:fmt\.Sprintf\s*\(\s*["`][^"`]*(?:SELECT|INSERT|UPDATE|DELETE)|["`][^"`]*(?:SELECT|INSERT|UPDATE|DELETE)[^"`]*["`]\s*\+\s*[A-Za-z_])')
@@ -111,8 +111,8 @@ C_LINE_RULES = [
 ]
 
 PHP_LINE_RULES = [
-    ("code-exec", re.compile(r"\b(?:eval|assert|create_function)\s*\("),
-     "Dynamic PHP code execution via eval/assert",
+    ("code-exec", re.compile(r"\b(?:eval|create_function)\s*\(|(?<!\\)\bassert\s*\(\s*\$[A-Za-z_][A-Za-z0-9_\[\]'\"->]*\s*(?:,|\))"),
+     "Dynamic PHP code execution via eval/assert/create_function",
      "Remove eval/assert on dynamic input and use explicit logic or safe parsing"),
     ("unsafe-deserialize", re.compile(r"\bunserialize\s*\((?![^)]*allowed_classes['\"]\s*=>\s*false)"),
      "PHP unserialize() on untrusted data leads to PHP object injection / RCE",

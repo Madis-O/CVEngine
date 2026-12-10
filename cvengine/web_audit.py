@@ -104,12 +104,44 @@ JS_STATIC_SSTI_RE = re.compile(
     r"\b(?:ejs\.render|pug\.render|nunjucks\.renderString|handlebars\.compile)\s*\(\s*(?!['\"`])[A-Za-z_$][A-Za-z0-9_$.]*"
 )
 
+# Bearer token forwarding to unvalidated dynamic URL (SSRF + credential leak)
+JS_BEARER_FETCH_RE = re.compile(
+    r"\b(?:fetch|axios(?:\.(?:get|post|put|patch|delete|request))?)\s*\(\s*([A-Za-z_$][A-Za-z0-9_$.]*)\s*,\s*\{[^}]{0,350}Authorization['\"]?\s*:\s*(?:`Bearer\s+\$\{|['\"]Bearer\s+['\"]\s*\+)",
+    re.DOTALL,
+)
+JS_URL_HOST_GUARD_RE = re.compile(
+    r"\b(?:new\s+URL\s*\(|\.hostname\b|\.origin\b|outboundUrlPolicy|createGuardedDispatcher|ALLOWED_HOSTS|allowedHosts|isAllowedUrl|validateUrl)\b"
+)
+
+# Client-bundle secret exposure (NEXT_PUBLIC_ / VITE_ / REACT_APP_)
+CLIENT_SECRET_ENV_RE = re.compile(
+    r"\b(?:NEXT_PUBLIC|VITE|REACT_APP)_[A-Z0-9_]*(?:SECRET|PRIVATE_KEY|SERVICE_ROLE|API_SECRET|DB_PASSWORD|TOKEN_SECRET|ADMIN_KEY|SIGNING_KEY)[A-Z0-9_]*\b"
+)
+
+# Unconditional GraphQL introspection / playground enabled
+GRAPHQL_INTROSPECT_RE = re.compile(
+    r"\b(?:introspection|playground|graphiql)\s*:\s*true\b"
+)
+GRAPHQL_ENV_GUARD_RE = re.compile(r"NODE_ENV|IS_DEV|DEBUG|development|production", re.IGNORECASE)
+
+# Next.js App Router API routes (cross-file mutating route auth-outlier detection)
+NEXT_MUTATING_EXPORT_RE = re.compile(r"\bexport\s+(?:async\s+)?function\s+(POST|PUT|PATCH|DELETE)\b|\bexport\s+const\s+(POST|PUT|PATCH|DELETE)\s*=")
+NEXT_AUTH_CALL_RE = re.compile(
+    r"\b(?:getSession|getServerSession|getSessionUser|currentUser|auth\s*\(|"
+    r"requireAuth|requireAdmin|requireTemplateAdmin|verifyToken|verifyJwt|"
+    r"authenticate|checkAuth|withAuth|validateSession|verifyWebhook|verifySignature|"
+    r"CRON_SECRET|x-api-key|authorization)\b",
+    re.IGNORECASE,
+)
+
 # Fast C-level prefilters
 JS_WEB_HINTS = (
     "router.", "app.", "jwt", "decodeJwt", "JWT_SECRET", "SESSION_SECRET", "TOKEN_SECRET",
     "AUTH_SECRET", "cors(", "Access-Control-Allow-", "multer", "sendFile", "extractAllTo",
     "unzipper", "tar.", "vm2", "node-serialize", "unserialize", "DEFAULT_FULL_SCHEMA",
     "ejs.render", "pug.render", "nunjucks.renderString", "handlebars.compile",
+    "Authorization", "NEXT_PUBLIC_", "VITE_", "REACT_APP_",
+    "introspection", "playground", "graphiql",
 )
 
 PY_ROUTE_DECORATORS = {"get", "post", "put", "patch", "delete", "route", "api_route"}
@@ -371,6 +403,54 @@ def _scan_js_web_file(rel_path, text, findings):
                 "Render static template files and pass untrusted data only as template context variables",
             ))
 
+        # 6. Bearer token forwarded to unvalidated dynamic URL (SSRF + credential exfiltration)
+        if "Authorization" in text and "Bearer" in text and not JS_URL_HOST_GUARD_RE.search(text):
+            for m in JS_BEARER_FETCH_RE.finditer(text):
+                url_var = m.group(1)
+                # Ignore uppercase constant URLs like OPENAI_API_URL
+                if url_var.isupper():
+                    continue
+                # Ignore variables directly initialized from a hardcoded literal or uppercase API base constant
+                if re.search(rf"\b(?:const|let|var)\s+{re.escape(url_var)}\s*=\s*(?:['\"]https?://|`\$\{{[A-Z0-9_]+\}})", text):
+                    continue
+                ln = _line_at(text, m.start())
+                findings.append(_make(
+                    "ssrf-token-leak",
+                    rel_path,
+                    ln,
+                    get_line(ln),
+                    f"Authorization Bearer token forwarded to unvalidated dynamic URL '{url_var}' (SSRF + credential leak risk)",
+                    "Validate URL with new URL(), require https:, disable/re-validate redirects, and pin hostname to an explicit allowlist before attaching Bearer tokens",
+                ))
+
+        # 7. Unconditional GraphQL introspection / playground enabled
+        if "introspection" in text or "playground" in text or "graphiql" in text:
+            for m in GRAPHQL_INTROSPECT_RE.finditer(text):
+                ln = _line_at(text, m.start())
+                ctx = "\n".join(get_line(i) for i in range(max(1, ln - 2), ln + 3))
+                if not GRAPHQL_ENV_GUARD_RE.search(ctx):
+                    findings.append(_make(
+                        "graphql-misconfig",
+                        rel_path,
+                        ln,
+                        get_line(ln),
+                        "GraphQL introspection/playground unconditionally enabled (schema exposure in production)",
+                        "Gate introspection/playground behind an environment check (e.g. process.env.NODE_ENV !== 'production')",
+                    ))
+
+    # 8. Client-bundle secret exposure (NEXT_PUBLIC_ / VITE_ / REACT_APP_) — applies to all JS/TS files
+    if "NEXT_PUBLIC_" in text or "VITE_" in text or "REACT_APP_" in text:
+        for m in CLIENT_SECRET_ENV_RE.finditer(text):
+            ln = _line_at(text, m.start())
+            findings.append(_make(
+                "client-secret-leak",
+                rel_path,
+                ln,
+                get_line(ln),
+                f"Sensitive env var '{m.group(0)}' uses a public client-bundle prefix (leaks secret to every browser visitor)",
+                "Remove the NEXT_PUBLIC_/VITE_/REACT_APP_ prefix so the secret stays strictly server-side",
+            ))
+
 
 def _py_call_name(node):
     if isinstance(node.func, ast.Name):
@@ -596,10 +676,44 @@ def _scan_py_web_tree(rel_path, lines, tree, findings):
         ))
 
 
+def _check_nextjs_route_outliers(next_routes, findings):
+    # Cross-file Next.js App Router API auth consistency: compare sibling app/api/**/route.{ts,js} files
+    non_public = [r for r in next_routes if not PUBLIC_PATH_RE.search(r[0])]
+    if len(non_public) < 3:
+        return
+    authed = sum(1 for _, _, _, has_auth, _ in non_public if has_auth)
+    if authed >= 2 and (authed / len(non_public)) >= 0.75:
+        for rel_path, lineno, method, has_auth, code in non_public:
+            if not has_auth and method:
+                findings.append(_make(
+                    "missing-auth-middleware",
+                    rel_path,
+                    lineno,
+                    code,
+                    f"Next.js API route ({method}) has no session/auth check while {authed}/{len(non_public)} sibling API routes enforce auth",
+                    "Verify the user session and account permissions at the start of this Route Handler or document why it is intentionally public",
+                ))
+
+
 def audit_web_security(repo_path, py_ast_cache=None, file_cache=None):
     repo_path = os.path.abspath(repo_path)
     findings = []
     scanned = 0
+    next_routes = []
+
+    def inspect_js(rel_path, text):
+        _scan_js_web_file(rel_path, text, findings)
+        norm = "/" + rel_path.replace("\\", "/").lower()
+        if "/api/" in norm and norm.endswith(("/route.ts", "/route.js")):
+            has_auth = bool(NEXT_AUTH_CALL_RE.search(text) or AUTH_TOKEN_RE.search(text))
+            mut_m = NEXT_MUTATING_EXPORT_RE.search(text)
+            if mut_m:
+                method = mut_m.group(1) or mut_m.group(2)
+                ln = _line_at(text, mut_m.start())
+                code = text.splitlines()[ln - 1] if ln >= 1 else ""
+                next_routes.append((rel_path, ln, method, has_auth, code))
+            else:
+                next_routes.append((rel_path, 1, "", has_auth, ""))
 
     if py_ast_cache is not None:
         for rel_path, lines, tree in py_ast_cache:
@@ -632,7 +746,7 @@ def audit_web_security(repo_path, py_ast_cache=None, file_cache=None):
             if ".test." in base or ".spec." in base or base.endswith(".d.ts"):
                 continue
             scanned += 1
-            _scan_js_web_file(rel_path, text, findings)
+            inspect_js(rel_path, text)
     else:
         for dirpath, dirnames, filenames in os.walk(repo_path):
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
@@ -650,7 +764,9 @@ def audit_web_security(repo_path, py_ast_cache=None, file_cache=None):
                 except OSError:
                     continue
                 scanned += 1
-                _scan_js_web_file(os.path.relpath(full_path, repo_path), text, findings)
+                inspect_js(os.path.relpath(full_path, repo_path), text)
+
+    _check_nextjs_route_outliers(next_routes, findings)
 
     seen = set()
     unique = []

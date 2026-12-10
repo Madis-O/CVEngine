@@ -1248,6 +1248,90 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             _, stealth_hits = scan_stealth(tmp)
             self.assertEqual(stealth_hits, [])
 
+    def test_competitive_upgrades_nextjs_bearer_ssrf_graphql_and_precision(self):
+        # 1. SQLAlchemy pg_insert must not false-flag sql-injection
+        pg_code = (
+            "async def pin(db, user_id):\n"
+            "    await db.execute(pg_insert(Pin).values(user_id=user_id).on_conflict_do_nothing())\n"
+        )
+        self.assertEqual(analyze_python_taint_source(pg_code, "pin.py"), [])
+
+        # 2. Next.js App Router await params -> fetch URL interpolation caught; encodeURIComponent sanitized
+        next_vuln = (
+            "export async function GET(req, { params }) {\n"
+            "  const { mediaId } = await params;\n"
+            "  return fetch(`${META_API_BASE}/${mediaId}`);\n"
+            "}\n"
+        )
+        next_safe = (
+            "export async function GET(req, { params }) {\n"
+            "  const { mediaId } = await params;\n"
+            "  return fetch(`${META_API_BASE}/${encodeURIComponent(mediaId)}`);\n"
+            "}\n"
+        )
+        self.assertTrue(any(f.rule == "ssrf-request" for f in analyze_js_taint_source(next_vuln, "route.ts")))
+        self.assertEqual(analyze_js_taint_source(next_safe, "route.ts"), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 3. PHP 8 \assert($x instanceof User) clean, bare assert($cmd) flagged; Go relative redirect clean
+            with open(os.path.join(tmp, "ctrl.php"), "w", encoding="utf-8") as h:
+                h.write("<?php\n\\assert($user instanceof User);\nassert($userInput);\n?>\n")
+            with open(os.path.join(tmp, "redir.go"), "w", encoding="utf-8") as h:
+                h.write(
+                    "package main\n"
+                    "func h(w http.ResponseWriter, r *http.Request) {\n"
+                    '  u := r.URL.Query().Get("next")\n'
+                    '  http.Redirect(w, r, "/admin?err="+u, 302)\n'
+                    "  http.Redirect(w, r, u, 302)\n"
+                    "}\n"
+                )
+            _, st_hits = audit_python_static(tmp, use_external=False)
+            st_pairs = {(f.file, f.rule, f.line) for f in st_hits}
+            self.assertNotIn(("ctrl.php", "code-exec", 2), st_pairs)
+            self.assertIn(("ctrl.php", "code-exec", 3), st_pairs)
+            self.assertNotIn(("redir.go", "open-redirect", 4), st_pairs)
+            self.assertIn(("redir.go", "open-redirect", 5), st_pairs)
+
+            # 4. Bearer token forwarding to unvalidated URL + client-secret-leak + GraphQL misconfig + Next.js route auth outlier
+            with open(os.path.join(tmp, "proxy.ts"), "w", encoding="utf-8") as h:
+                h.write(
+                    "export async function dl(downloadUrl, accessToken) {\n"
+                    "  return fetch(downloadUrl, { headers: { Authorization: `Bearer ${accessToken}` } });\n"
+                    "}\n"
+                    "const s = process.env.NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY;\n"
+                    "const server = new ApolloServer({ introspection: true });\n"
+                )
+            with open(os.path.join(tmp, "safe_proxy.ts"), "w", encoding="utf-8") as h:
+                h.write(
+                    "export async function dl(downloadUrl, accessToken) {\n"
+                    "  const parsed = new URL(downloadUrl);\n"
+                    "  if (parsed.hostname !== 'lookaside.fbsbx.com') throw new Error('blocked');\n"
+                    "  return fetch(downloadUrl, { headers: { Authorization: `Bearer ${accessToken}` } });\n"
+                    "}\n"
+                    "const server = new ApolloServer({ introspection: process.env.NODE_ENV !== 'production' });\n"
+                )
+            for name, body in [
+                ("a", "export async function POST() { const s = await getSessionUser(); return Response.json({}); }\n"),
+                ("b", "export async function DELETE() { const s = await getSessionUser(); return Response.json({}); }\n"),
+                ("c", "export async function PATCH() { const s = await getSessionUser(); return Response.json({}); }\n"),
+                ("purge", "export async function POST() { return Response.json({ ok: true }); }\n"),
+                ("health", "export async function GET() { return Response.json({ ok: true }); }\n"),
+            ]:
+                d = os.path.join(tmp, "src", "app", "api", name)
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "route.ts"), "w", encoding="utf-8") as h:
+                    h.write(body)
+
+            _, web_hits = audit_web_security(tmp)
+            by_file = {}
+            for hit in web_hits:
+                by_file.setdefault(hit.file.replace("\\", "/"), set()).add(hit.rule)
+
+            self.assertEqual(by_file.get("proxy.ts"), {"ssrf-token-leak", "client-secret-leak", "graphql-misconfig"})
+            self.assertNotIn("safe_proxy.ts", by_file)
+            self.assertEqual(by_file.get("src/app/api/purge/route.ts"), {"missing-auth-middleware"})
+            self.assertNotIn("src/app/api/health/route.ts", by_file)
+
 
 if __name__ == "__main__":
     unittest.main()

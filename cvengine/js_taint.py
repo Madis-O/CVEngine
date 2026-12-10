@@ -16,10 +16,12 @@ MAX_FILE_BYTES = 512 * 1024
 
 ALL_KINDS = frozenset({"path", "shell", "sql", "code", "ssrf", "html", "ssti", "redirect", "nosql", "proto"})
 
-# Untrusted HTTP/CLI sources in JS/TS servers
+# Untrusted HTTP/CLI sources in JS/TS servers (Express, Fastify, Koa, Next.js App Router)
 SOURCE_RE = re.compile(
     r"\b(?:req|request)\.(?:body|query|params|headers|cookies)\b(?:\.[A-Za-z0-9_$]+|\[\s*['\"][^'\"]+['\"]\s*\])?|"
-    r"\b(?:ctx\.request\.body|ctx\.query|ctx\.params|searchParams\.get\s*\([^)]*\)|request\.json\s*\(\s*\)|process\.argv)\b"
+    r"\b(?:ctx\.request\.body|ctx\.query|ctx\.params|searchParams\.get\s*\([^)]*\)|"
+    r"(?:req|request)\.(?:json|formData|text)\s*\(\s*\)|(?:req|request)\.nextUrl\.searchParams|"
+    r"await\s+params\b|await\s+(?:cookies|headers)\s*\(\s*\)|process\.argv)\b"
 )
 
 # Variable declarations: const/let/var foo = expr  OR  const { a, b: alias } = expr
@@ -167,6 +169,8 @@ def _expr_taint(expr, env, lineno):
     if HTML_SAN_RE.search(expr):
         kinds.discard("html")
         kinds.discard("redirect")
+        if "encodeURIComponent(" in expr:
+            kinds.discard("ssrf")
     if not kinds:
         return None, frozenset()
     return best_trace, frozenset(kinds)
