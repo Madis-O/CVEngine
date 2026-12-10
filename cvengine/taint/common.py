@@ -278,6 +278,18 @@ def _file_meta(tree):
     return tree._cvengine_meta
 
 
+def _is_lxml_xxe_parser(call, aliases=None):
+    """lxml.etree.XMLParser(resolve_entities=True), the explicit way to turn XXE on in lxml."""
+    if not isinstance(call, ast.Call):
+        return False
+    raw = _call_name(call) or ""
+    name = resolve_call_name(raw, aliases) if aliases else raw
+    if name not in ("lxml.etree.XMLParser", "etree.XMLParser", "XMLParser"):
+        return False
+    kw = _kwarg(call, "resolve_entities")
+    return isinstance(kw, ast.Constant) and kw.value is True
+
+
 # A value with every ' (or ") swapped out can't break out of '...' (or "..."), and nowhere else.
 # Flow marks it with one of these and only clears "xpath" once it's seen sitting inside that quote pair.
 XPATH_QUOTE_MARK = {"'": "xq'", '"': 'xq"'}

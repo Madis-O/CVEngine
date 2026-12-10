@@ -303,7 +303,8 @@ def _build_interprocedural_summaries(parsed_files, sink_summaries=None, return_s
             for tr, kd in ret_collector:
                 if tr and kd and not tr[0].startswith("param '"):
                     # Source wrapper: returns request/input data no matter what you pass it
-                    item = (SOURCE_RETURN, tr[0], kd)
+                    # keep just the real origin, or f() -> g() -> f() recursion grows the name every round
+                    item = (SOURCE_RETURN, tr[0].split("() returns ")[-1], kd)
                     for k in keys:
                         if item not in raw_returns[k]:
                             raw_returns[k].append(item)

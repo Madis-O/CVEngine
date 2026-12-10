@@ -3280,8 +3280,49 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             "        return\n"
             "    root.xpath(\"//u[@id='\" + u + \"']\")  # SAFE_noquote_inside_single_quotes\n"
             "    root.xpath(f'//u[@id={u}]')  # BAD_noquote_unquoted\n"
+            # same bugs one variable away: proof has to follow the var, not trust 'kind stripped'
+            "def via_var():\n"
+            "    a = request.args.get('a')\n"
+            "    c1 = 'echo ' + shlex.quote(a) + ' ' + db_row()\n"
+            "    os.system(c1)  # BAD_var_sanitized_plus_unknown\n"
+            "    c2 = 'echo ' + shlex.quote(a)\n"
+            "    c2 += ' ' + db_row()\n"
+            "    os.system(c2)  # BAD_augassign_unknown\n"
+            "    c3 = 'echo ' + shlex.quote(a)\n"
+            "    c3 += ' --flag'\n"
+            "    os.system(c3)  # SAFE_augassign_literal\n"
+            "    d = request.args.get('d')\n"
+            "    if not d.isdigit():\n"
+            "        return\n"
+            "    e1 = d + db_row()\n"
+            "    eval(e1)  # BAD_var_validated_plus_unknown\n"
+            "    e2 = '1 + ' + d\n"
+            "    eval(e2)  # SAFE_var_validated_with_literal\n"
+            "    q = request.args.get('q')\n"
+            "    if q.startswith(\"'\") and q.endswith(\"'\") and \"'\" not in q[1:-1]:\n"
+            "        s = f'f{q}'\n"
+            "        eval(s)  # BAD_var_quoted_literal_fstring\n"
         )
         self._tagged_audit({"app.py": app})
+
+    def test_review_round_two_sinks(self):
+        app = (
+            "import ldap3, lxml.etree\n"
+            "from lxml.etree import XMLParser\n"
+            "from flask import request\n"
+            "conn = ldap3.Connection('ldap://x')\n"
+            "conn.search('ou=users', f\"(uid={request.args.get('u')})\")  # BAD_toplevel_ldap\n"
+            "def xml():\n"
+            "    p = lxml.etree.XMLParser(resolve_entities=True)\n"
+            "    lxml.etree.fromstring(request.data, parser=p)  # BAD_lxml_parser_var\n"
+            "    lxml.etree.fromstring(request.data, parser=XMLParser(resolve_entities=True))  # BAD_lxml_parser_inline\n"
+            "    safe = lxml.etree.XMLParser(resolve_entities=False)\n"
+            "    lxml.etree.fromstring(request.data, parser=safe)  # SAFE_lxml_entities_off\n"
+        )
+        self._tagged_audit({"app.py": app})
+        self.assertFalse(is_git_url("ext::sh -c id #.git"))
+        self.assertFalse(is_git_url("fd::17/x.git"))
+        self.assertTrue(is_git_url("https://github.com/a/b.git"))
 
     def test_exfil_combo_needs_real_code_not_strings(self):
         with tempfile.TemporaryDirectory() as tmp:

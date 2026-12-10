@@ -5,6 +5,7 @@ import re
 
 from cvengine.explain import rule_metadata
 from cvengine.taint.common import (
+    _is_lxml_xxe_parser,
     ALL_NAMES,
     NON_SQL_RECEIVERS,
     SQL_KEYWORDS,
@@ -23,7 +24,7 @@ from cvengine.taint.common import (
     resolve_call_name,
 )
 from cvengine.taint.consts import _has_lit_head, _is_lit_expr
-from cvengine.taint.guards import FULL_SANITIZERS, KIND_SANITIZERS
+from cvengine.taint.guards import _piece_proven, _proof_pieces
 from cvengine.taint.flow import _bind_lambda_env, _expr_taint
 
 
@@ -147,37 +148,6 @@ def _note_sink_proof(findings, rel_path, node, rule, arg, trace, kinds, kind, en
     findings.append(TaintFinding(
         SINK_PROVEN if proven else SINK_UNPROVEN, "", "", rel_path, node.lineno, "", 0, "", rule, "",
     ))
-
-
-def _proof_pieces(arg):
-    """Split a string build into its parts: a + b, f'..{x}..', '%s %s' % (a, b)."""
-    if isinstance(arg, ast.BinOp) and isinstance(arg.op, (ast.Add, ast.Mod)):
-        return _proof_pieces(arg.left) + _proof_pieces(arg.right)
-    if isinstance(arg, ast.JoinedStr):
-        out = []
-        for v in arg.values:
-            out += _proof_pieces(v.value) if isinstance(v, ast.FormattedValue) else [v]
-        return out
-    if isinstance(arg, ast.Tuple):
-        return [p for e in arg.elts for p in _proof_pieces(e)]
-    return [arg]
-
-
-def _piece_proven(piece, kind, env, whole):
-    if _is_lit_expr(piece, env):
-        return True
-    if isinstance(piece, ast.Name):
-        valid = env.get(f"__valid__:{piece.id}", ())
-        if kind == "code" and "qlit" in valid and not whole:
-            return False  # a quoted literal is only harmless as the entire eval arg
-        if kind in valid:
-            return True
-        trace, kinds = env.get(piece.id, (None, frozenset()))
-        return bool(trace) and kind not in kinds  # user input a sanitizer stripped this kind from
-    if isinstance(piece, ast.Call):
-        name = _call_name(piece) or ""
-        return name in FULL_SANITIZERS or KIND_SANITIZERS.get(name) == kind
-    return False
 
 
 def _split_proven(findings):
@@ -533,6 +503,11 @@ def _check_sink_call(
         rk = _attr_key(node.func.value)
         if rk and env.get(f"__xxe_on__:{rk}"):
             xxe_parser = rk
+    if name in LXML_PARSE:
+        p = _kwarg(node, "parser") or (node.args[1] if len(node.args) >= 2 else None)
+        pk = _attr_key(p) if p is not None else None
+        if _is_lxml_xxe_parser(p, aliases) or (pk and env.get(f"__xxe_on__:{pk}")):
+            xxe_parser = pk or "XMLParser(resolve_entities=True)"
     lxml_default = name in LXML_PARSE and _kwarg(node, "parser") is None and not (len(node.args) >= 2)
     if (xxe_parser or lxml_default) and node.args:
         if safe_xml_aliases and raw_name.split(".", 1)[0] in safe_xml_aliases:
@@ -540,7 +515,7 @@ def _check_sink_call(
         trace, kinds = _expr_taint(node.args[0], env, return_summaries, lambdas, aliases)
         if trace and "xml" in kinds:
             why = (
-                f"parser '{xxe_parser}' has external entities switched on (feature_external_ges)"
+                f"parser '{xxe_parser}' has external entities switched on"
                 if xxe_parser else "lxml's default parser resolves entities"
             )
             record(

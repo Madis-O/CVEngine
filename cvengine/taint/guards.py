@@ -3,6 +3,7 @@
 import ast
 
 from cvengine.taint.common import XPATH_QUOTE_MARK, _attr_key, _call_name
+from cvengine.taint.consts import _is_lit_expr
 
 
 FULL_SANITIZERS = {"int", "float", "bool", "len", "uuid.UUID", "UUID"}
@@ -149,6 +150,47 @@ def _validated_kinds(test, truth):
     return out
 
 
+# Kinds the static backstop can be downgraded for, so the ones worth remembering per var
+PROOF_KINDS = ("shell", "code", "deser", "xml")
+
+
+def _proof_pieces(arg):
+    """Split a string build into its parts: a + b, f'..{x}..', '%s %s' % (a, b)."""
+    if isinstance(arg, ast.BinOp) and isinstance(arg.op, (ast.Add, ast.Mod)):
+        return _proof_pieces(arg.left) + _proof_pieces(arg.right)
+    if isinstance(arg, ast.JoinedStr):
+        out = []
+        for v in arg.values:
+            out += _proof_pieces(v.value) if isinstance(v, ast.FormattedValue) else [v]
+        return out
+    if isinstance(arg, ast.Tuple):
+        return [p for e in arg.elts for p in _proof_pieces(e)]
+    return [arg]
+
+
+def _piece_proven(piece, kind, env, whole):
+    """Positive proof only. A var counts if a guard validated it, it's literal-built, or every piece it was
+    built from was proven (__safe__). 'Tainted with this kind stripped' is NOT proof: in
+    quote(a) + db_row() the taint loses shell but db_row() is still unknown."""
+    if _is_lit_expr(piece, env):
+        return True
+    if isinstance(piece, ast.Name):
+        valid = env.get(f"__valid__:{piece.id}", ())
+        if kind == "code" and "qlit" in valid:
+            return whole  # 'x' only evals to a string as the WHOLE arg, f'f{x}' is an f-string
+        return kind in valid or kind in env.get(f"__safe__:{piece.id}", ())
+    if isinstance(piece, ast.Call):
+        name = _call_name(piece) or ""
+        return name in FULL_SANITIZERS or KIND_SANITIZERS.get(name) == kind
+    return False
+
+
+def _proven_kinds(value, env):
+    """What a value is positively safe for, to remember on the var it lands in. Never 'whole', so qlit stays put."""
+    pieces = _proof_pieces(value)
+    return frozenset(k for k in PROOF_KINDS if all(_piece_proven(p, k, env, False) for p in pieces))
+
+
 def _apply_validated(env, cleared):
     for var, kinds in cleared.items():
         # Remember the guard held even if we never saw the value tainted (unknown helper, DB row...)
@@ -175,5 +217,5 @@ def _guarded_url_vars(test_node, env):
 
 
 def _forget_facts(env, var_key):
-    for pfx in ("__const__:", "__valid__:", "__lit__:", "__head__:", "__argv__:", "__xxe_on__:"):
+    for pfx in ("__const__:", "__valid__:", "__safe__:", "__lit__:", "__head__:", "__argv__:", "__xxe_on__:"):
         env.pop(pfx + var_key, None)

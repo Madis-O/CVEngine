@@ -4,6 +4,7 @@ import ast
 import os
 
 from cvengine.taint.common import (
+    _is_lxml_xxe_parser,
     XPATH_QUOTE_MARK,
     EXPLICIT_CLEAN,
     SHELL_BINARIES,
@@ -22,7 +23,7 @@ from cvengine.taint.common import (
 )
 from cvengine.taint.sources import _is_request_source
 from cvengine.taint.consts import _argv_slot, _eval_const_expr, _has_lit_head, _is_lit_expr, _join_argv
-from cvengine.taint.guards import FULL_SANITIZERS, KIND_SANITIZERS, _forget_facts
+from cvengine.taint.guards import FULL_SANITIZERS, KIND_SANITIZERS, _forget_facts, _proven_kinds
 
 
 def _join_envs(envs):
@@ -41,8 +42,8 @@ def _join_envs(envs):
                     merged[k] = e[k]
                     break
             continue
-        if k.startswith("__valid__:"):
-            # Validated only if every incoming path validated it
+        if k.startswith(("__valid__:", "__safe__:")):
+            # Validated/safe only if every incoming path says so
             if all(k in e for e in envs):
                 merged[k] = frozenset.intersection(*[e[k] for e in envs])
             continue
@@ -603,9 +604,13 @@ def _record_value_metadata(var_key, value_node, env, aliases=None):
     env.pop(f"__type__:{var_key}", None)
     env.pop(f"__partial__:{var_key}", None)
     env.pop(f"__url_src__:{var_key}", None)
+    # work out what the new value is safe for BEFORE forgetting, x = x + 'a' reads the old x
+    safe = _proven_kinds(value_node, env) if value_node is not None else frozenset()
     _forget_facts(env, var_key)
     if value_node is None:
         return
+    if safe:
+        env[f"__safe__:{var_key}"] = safe
     if _is_lit_expr(value_node, env):
         env[f"__lit__:{var_key}"] = True
     if _has_lit_head(value_node, env):
@@ -630,6 +635,8 @@ def _record_value_metadata(var_key, value_node, env, aliases=None):
     if ctor in ("functools.partial", "partial") and value_node.args:
         env[f"__partial__:{var_key}"] = (value_node.args[0], list(value_node.args[1:]), list(value_node.keywords))
         return
+    if _is_lxml_xxe_parser(value_node, aliases):
+        env[f"__xxe_on__:{var_key}"] = True
     tail = ctor.rsplit(".", 1)[-1]
     if tail and tail[0].isupper():
         env[f"__type__:{var_key}"] = ctor

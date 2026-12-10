@@ -17,6 +17,7 @@ from cvengine.taint.guards import (
     _forget_facts,
     _guarded_path_vars,
     _guarded_url_vars,
+    _proven_kinds,
     _validated_kinds,
 )
 from cvengine.taint.flow import (
@@ -112,9 +113,13 @@ def _walk_stmts(
                 lambdas, current_func, building_summaries, aliases,
             )
             still_lit = head = False
+            safe = frozenset()
             if isinstance(stmt.target, ast.Name):
                 still_lit = env.get(f"__lit__:{stmt.target.id}") and _is_lit_expr(stmt.value, env)
                 head = env.get(f"__head__:{stmt.target.id}") and isinstance(stmt.op, ast.Add)
+                if isinstance(stmt.op, ast.Add):
+                    # stays safe only if what we append is proven too (cmd += db_row() kills it)
+                    safe = frozenset(env.get(f"__safe__:{stmt.target.id}", ())) & _proven_kinds(stmt.value, env)
                 _forget_facts(env, stmt.target.id)
             t1 = _expr_taint(stmt.target, env, return_summaries, lambdas, aliases)
             t2 = _expr_taint(stmt.value, env, return_summaries, lambdas, aliases)
@@ -126,6 +131,8 @@ def _walk_stmts(
                 env[f"__lit__:{stmt.target.id}"] = True
             if head:
                 env[f"__head__:{stmt.target.id}"] = True
+            if safe:
+                env[f"__safe__:{stmt.target.id}"] = safe
         elif isinstance(stmt, ast.Return):
             if stmt.value is not None:
                 _scan_expr_calls(

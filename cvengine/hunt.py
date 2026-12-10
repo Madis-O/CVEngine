@@ -56,6 +56,8 @@ class HuntError(Exception):
 
 def is_git_url(source):
     lower = source.strip().lower()
+    if "::" in lower or any(ord(c) < 32 for c in lower):
+        return False  # git "transport::address" (ext::sh -c ...) runs commands, never a repo URL
     return lower.startswith(("http://", "https://", "git@", "ssh://")) or lower.endswith(".git")
 
 
@@ -98,7 +100,7 @@ def resolve_target(source):
         temp_dir = tempfile.mkdtemp(prefix="cvengine-hunt-")
         try:
             subprocess.run(
-                [git, "clone", "--depth", "1", "--", source, temp_dir],
+                [git, "-c", "protocol.ext.allow=never", "clone", "--depth", "1", "--", source, temp_dir],
                 capture_output=True,
                 text=True,
                 check=True,

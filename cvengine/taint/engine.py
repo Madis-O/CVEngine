@@ -31,7 +31,7 @@ def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summar
     top_stmts = [s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
     if top_stmts:
         _walk_stmts(
-            top_stmts, {}, rel_path, lines, findings,
+            top_stmts, dict(_file_meta(tree)), rel_path, lines, findings,
             sink_summaries, return_summaries, None, safe_xml,
             {}, None, False, aliases,
         )
