@@ -855,7 +855,7 @@ def _scan_php_web_file(rel_path, text, findings):
 
 def _check_nextjs_route_outliers(next_routes, findings):
     # Cross-file Next.js App Router API auth consistency: compare sibling app/api/**/route.{ts,js} files
-    non_public = [r for r in next_routes if not PUBLIC_PATH_RE.search(r[0])]
+    non_public = [r for r in next_routes if not PUBLIC_PATH_RE.search(r[0].replace("\\", "/"))]
     if len(non_public) < 3:
         return
     authed = sum(1 for _, _, _, has_auth, _ in non_public if has_auth)

@@ -1332,6 +1332,18 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             self.assertEqual(by_file.get("src/app/api/purge/route.ts"), {"missing-auth-middleware"})
             self.assertNotIn("src/app/api/health/route.ts", by_file)
 
+            # Verify Windows backslash relpaths still filter public Next.js routes (e.g. \health\)
+            from cvengine.web_audit import _check_nextjs_route_outliers
+            win_findings = []
+            _check_nextjs_route_outliers([
+                (r"src\app\api\a\route.ts", 1, "POST", True, "export async function POST() {}"),
+                (r"src\app\api\b\route.ts", 1, "DELETE", True, "export async function DELETE() {}"),
+                (r"src\app\api\c\route.ts", 1, "PATCH", True, "export async function PATCH() {}"),
+                (r"src\app\api\purge\route.ts", 1, "POST", False, "export async function POST() {}"),
+                (r"src\app\api\health\route.ts", 1, "", False, ""),
+            ], win_findings)
+            self.assertEqual([(f.file, f.rule) for f in win_findings], [(r"src\app\api\purge\route.ts", "missing-auth-middleware")])
+
     def test_cross_file_js_taint_go_php_web_suppressions_and_baseline(self):
         with tempfile.TemporaryDirectory() as tmp:
             # 1. Cross-file JS/TS taint (route.ts -> meta-api.ts object param, handler.js -> dbHelper.js positional param)
