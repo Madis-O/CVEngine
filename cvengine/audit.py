@@ -19,6 +19,7 @@ from cvengine.static_audit import SKIP_DIRS as STATIC_SKIP_DIRS, audit_python_st
 from cvengine.stealth import scan_stealth
 from cvengine.taint import audit_python_taint
 from cvengine.versions import fix_version
+from cvengine.web_audit import audit_web_security
 
 FAIL_THRESHOLDS = {"low": 0.1, "medium": 4.0, "high": 7.0, "critical": 9.0}
 
@@ -153,13 +154,14 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
         notify("CVEngine ][ scanning secrets, stealth, taint, static, and deps ...")
         file_cache, py_ast_cache = _collect_repo_cache(repo_path)
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=9) as pool:
             meta_fut = pool.submit(_repo_meta, repo_path)
             secrets_fut = pool.submit(scan_secrets, repo_path, file_cache)
             stealth_fut = pool.submit(scan_stealth, repo_path, file_cache)
             py_taint_fut = pool.submit(audit_python_taint, repo_path, py_ast_cache)
             js_taint_fut = pool.submit(audit_js_taint, repo_path, only_files, file_cache)
             static_fut = pool.submit(audit_python_static, repo_path, True, py_ast_cache, file_cache)
+            web_fut = pool.submit(audit_web_security, repo_path, py_ast_cache, file_cache)
             deps_fut = pool.submit(_audit_deps, repo_path) if check_deps else None
             hist_fut = pool.submit(scan_git_history, repo_path, history_commits) if history_commits else None
 
@@ -169,7 +171,16 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
             py_taint_files, py_taint_findings = py_taint_fut.result()
             js_taint_files, js_taint_findings = js_taint_fut.result()
             static_files, raw_static = static_fut.result()
+            _web_files, web_findings = web_fut.result()
             deps = deps_fut.result() if deps_fut else {"scanned": 0, "findings": [], "note": "skipped"}
+
+            if web_findings:
+                seen_static = {(f.rule, f.file, f.line) for f in raw_static}
+                for wf in web_findings:
+                    if (wf.rule, wf.file, wf.line) not in seen_static:
+                        raw_static.append(wf)
+                        seen_static.add((wf.rule, wf.file, wf.line))
+                raw_static.sort(key=lambda f: (-f.score, f.file, f.line))
 
             if hist_fut is not None:
                 _commits, hist_secrets, hist_stealth, hist_note = hist_fut.result()

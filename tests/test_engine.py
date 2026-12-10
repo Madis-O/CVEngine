@@ -19,6 +19,7 @@ from cvengine.secrets_scan import scan_secrets
 from cvengine.static_audit import audit_python_static
 from cvengine.stealth import scan_stealth
 from cvengine.taint import analyze_python_taint_source, audit_python_taint
+from cvengine.web_audit import audit_web_security
 
 
 class TestTaintEngine(unittest.TestCase):
@@ -1094,6 +1095,115 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             self.assertFalse(any(f.file == "physics.py" for f in stealth_hits))
             evil_rules = {f.rule for f in stealth_hits if f.file == "evil.py"}
             self.assertEqual(evil_rules, {"trojan-source", "obfuscated-exec"})
+
+    def test_web_audit_auth_outliers_jwt_cors_uploads_and_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Express route auth-consistency outlier (misses auth on /admin/export, ignores /health)
+            with open(os.path.join(tmp, "users.ts"), "w", encoding="utf-8") as h:
+                h.write(
+                    "router.get('/users', authenticate, listUsers);\n"
+                    "router.post('/users', authenticate, createUser);\n"
+                    "router.delete('/users/:id', authenticate, deleteUser);\n"
+                    "router.get('/admin/export', exportAll);\n"
+                    "router.get('/health', healthCheck);\n"
+                )
+            # Router-level auth middleware must NOT trigger missing-auth-middleware
+            with open(os.path.join(tmp, "guarded.ts"), "w", encoding="utf-8") as h:
+                h.write(
+                    "router.use(authenticate);\n"
+                    "router.get('/a', h1);\n"
+                    "router.post('/b', h2);\n"
+                    "router.delete('/c', h3);\n"
+                )
+            # 2. FastAPI route auth-consistency outlier + JWT alg confusion + CORS wildcard + unsafe upload
+            with open(os.path.join(tmp, "api.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import os, jwt\n"
+                    "SECRET = os.getenv('JWT_SECRET', 'hardcoded-dev-secret')\n"
+                    "app.add_middleware(CORSMiddleware, allow_origins=['*'], allow_credentials=True)\n"
+                    "@router.get('/items')\n"
+                    "def list_items(user=Depends(require_auth)): return []\n"
+                    "@router.post('/items')\n"
+                    "def create_item(user=Depends(require_auth)): return {}\n"
+                    "@router.delete('/items/{id}')\n"
+                    "def delete_item(user=Depends(require_auth)): return {}\n"
+                    "@router.post('/items/purge')\n"
+                    "def purge_all(): return {}\n"
+                    "@router.post('/login')\n"
+                    "def login(): return {}\n"
+                    "def check(tok, key):\n"
+                    "    return jwt.decode(tok, key, algorithms=['none'])\n"
+                    "def save_up(file):\n"
+                    "    file.save(os.path.join('/uploads', file.filename))\n"
+                )
+            # Safe Python: router-level auth + explicit CORS + secure_filename + non-HTTP verify=False
+            with open(os.path.join(tmp, "safe_api.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "router = APIRouter(dependencies=[Depends(require_auth)])\n"
+                    "app.add_middleware(CORSMiddleware, allow_origins=['https://app.example.com'], allow_credentials=True)\n"
+                    "@router.get('/a')\n"
+                    "def a(): return self._manifest(verify=False)\n"
+                    "@router.get('/b')\n"
+                    "def b(): return 1\n"
+                    "@router.get('/c')\n"
+                    "def c(): return 2\n"
+                    "def save_ok(file):\n"
+                    "    file.save(os.path.join('/uploads', secure_filename(file.filename)))\n"
+                )
+            # 3. JS JWT flaws, CORS credential reflection, upload drift, archive slip, vm2, node-serialize, SSTI
+            with open(os.path.join(tmp, "server.js"), "w", encoding="utf-8") as h:
+                h.write(
+                    "const { VM } = require('vm2');\n"
+                    "const secret = process.env.JWT_SECRET || 'fallback-secret';\n"
+                    "app.use(cors({ origin: true, credentials: true }));\n"
+                    "function auth(req) {\n"
+                    "  req.user = jwt.decode(req.headers.authorization);\n"
+                    "  if (req.user.role === 'admin') return true;\n"
+                    "}\n"
+                    "const opts = { algorithms: ['HS256', 'RS256'] };\n"
+                    "zip.extractAllTo('/tmp/out', true);\n"
+                    "serialize.unserialize(payload);\n"
+                    "ejs.render(userTemplate, data);\n"
+                )
+            with open(os.path.join(tmp, "avatar.ts"), "w", encoding="utf-8") as h:
+                h.write(
+                    "const upload = multer({ fileFilter: (req, file, cb) => { const ok = /jpeg|jpg|png/.test(path.extname(file.originalname)); cb(null, ok); } });\n"
+                    "router.get('/avatar/:filename', (req, res) => {\n"
+                    "  if (req.params.filename.includes('..')) return res.status(400).end();\n"
+                    "  res.sendFile(path.join(UPLOADS_DIR, req.params.filename));\n"
+                    "});\n"
+                )
+            with open(os.path.join(tmp, "safe_avatar.ts"), "w", encoding="utf-8") as h:
+                h.write(
+                    "const upload = multer({ fileFilter: (req, file, cb) => cb(null, isAllowedImageBuffer(file.buffer)) });\n"
+                    "router.get('/avatar/:id', (req, res) => {\n"
+                    "  res.setHeader('X-Content-Type-Options', 'nosniff');\n"
+                    "  res.sendFile(safePath);\n"
+                    "});\n"
+                )
+
+            _, web_hits = audit_web_security(tmp)
+            by_file = {}
+            for hit in web_hits:
+                by_file.setdefault(hit.file, set()).add(hit.rule)
+
+            self.assertEqual(by_file.get("users.ts"), {"missing-auth-middleware"})
+            self.assertNotIn("guarded.ts", by_file)
+            self.assertEqual(
+                by_file.get("api.py"),
+                {"missing-auth-middleware", "jwt-weak-secret", "jwt-alg-confusion", "cors-credentials-wildcard", "unsafe-file-upload"},
+            )
+            self.assertNotIn("safe_api.py", by_file)
+            self.assertEqual(
+                by_file.get("server.js"),
+                {"code-exec", "jwt-weak-secret", "cors-credentials-wildcard", "jwt-no-verify", "jwt-alg-confusion", "archive-extractall", "unsafe-deserialize", "ssti-template"},
+            )
+            self.assertEqual(by_file.get("avatar.ts"), {"unsafe-file-upload"})
+            self.assertNotIn("safe_avatar.ts", by_file)
+
+            # Non-HTTP self._manifest(verify=False) must NOT trigger tls-no-verify
+            _, static_hits = audit_python_static(tmp, use_external=False)
+            self.assertFalse(any(h.file == "safe_api.py" and h.rule == "tls-no-verify" for h in static_hits))
 
 
 if __name__ == "__main__":

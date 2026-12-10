@@ -443,7 +443,10 @@ def _audit_ast(tree, rel_path, lines):
                     "SQL query built with string formatting/concatenation",
                     "Use parameterized queries (e.g. cursor.execute(sql, params)) instead of string formatting",
                 )
-            elif _is_const_bool(_kwarg(node, "verify"), False):
+            elif _is_const_bool(_kwarg(node, "verify"), False) and (
+                name in HTTP_FUNCS
+                or any(tok in name.lower() for tok in ("request", "http", "session", "client", "get", "post", "put", "delete", "patch", "head", "fetch", "ssl", "tls"))
+            ):
                 add(
                     "tls-no-verify",
                     node.lineno,
