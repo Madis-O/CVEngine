@@ -37,7 +37,7 @@ JS_REGEX_LIT = re.compile(r"(?<![:\w/])/(?![/*])((?:\\.|[^/\\\r\n])+)/[gimsuy]*"
 JS_NEW_REGEXP = re.compile(r"""new\s+RegExp\(\s*['"]((?:\\.|[^'"\\\r\n])+)['"]""")
 
 JS_LINE_RULES = [
-    ("code-exec", re.compile(r"\b(?:eval|new\s+Function)\s*\("),
+    ("code-exec", re.compile(r"(?:(?<![.\w])eval|\b(?:window|global|globalThis)\.eval|\bnew\s+Function)\s*\("),
      "Dynamic JavaScript code execution via eval/Function",
      "Avoid eval/new Function on untrusted input; use JSON.parse or a safe parser"),
     ("obfuscated-exec", re.compile(r"""(?:global|globalThis|window|this)\s*\[\s*['"](?:eval|Function)['"]\s*\]|(?:eval|Function)\s*\([^)]*(?:atob|Buffer\.from|String\.fromCharCode)"""),

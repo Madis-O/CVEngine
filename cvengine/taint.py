@@ -81,6 +81,54 @@ SQL_RECEIVER_TOKENS = (
 )
 NON_SQL_RECEIVERS = ("gdb", "lldb", "script", "cmd", "task", "job", "action", "runner", "workflow", "plugin")
 SQL_KEYWORDS = ("select ", "insert ", "update ", "delete ", "drop ", "union ", "where ")
+SQLALCHEMY_CORE_BUILDERS = {
+    "select", "insert", "update", "delete", "CreateTable",
+    "sqlalchemy.select", "sqlalchemy.insert", "sqlalchemy.update", "sqlalchemy.delete",
+    "sa.select", "sa.insert", "sa.update", "sa.delete",
+}
+SQLALCHEMY_CHAIN_METHODS = {
+    "where", "values", "returning", "on_conflict_do_update", "on_conflict_do_nothing",
+    "filter_by", "order_by", "group_by", "having", "limit", "offset",
+}
+
+
+def _contains_raw_sql_text(node):
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and _call_name(sub) in ("text", "sqlalchemy.text", "sa.text"):
+            return True
+    return False
+
+
+def _is_sqlalchemy_core_expr(node):
+    if not isinstance(node, ast.Call) or _contains_raw_sql_text(node):
+        return False
+    cur = node
+    while isinstance(cur, ast.Call):
+        cname = _call_name(cur)
+        if cname in SQLALCHEMY_CORE_BUILDERS:
+            return True
+        if isinstance(cur.func, ast.Attribute) and cur.func.attr in SQLALCHEMY_CHAIN_METHODS:
+            cur = cur.func.value
+            if isinstance(cur, ast.Name):
+                return True
+            continue
+        break
+    return False
+
+
+def _defusedxml_aliases(tree):
+    aliases = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "defusedxml" or alias.name.startswith("defusedxml."):
+                    aliases.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "defusedxml" or mod.startswith("defusedxml."):
+                for alias in node.names:
+                    aliases.add(alias.asname or alias.name)
+    return aliases
 
 
 def _looks_sql_execute(name, arg_node):
@@ -257,6 +305,10 @@ def _expr_taint(expr, env, return_summaries=None):
             kinds = kinds - {cleared}
             if not kinds:
                 return None, frozenset()
+        if "sql" in kinds and _is_sqlalchemy_core_expr(expr):
+            kinds = kinds - {"sql"}
+            if not kinds:
+                return None, frozenset()
         return trace, kinds
 
     return None, frozenset()
@@ -303,7 +355,7 @@ def _is_direct_path_passthrough(stmt_value):
     return False
 
 
-def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, return_summaries=None):
+def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, return_summaries=None, safe_xml_aliases=None):
     name = _call_name(node)
     if not name:
         return
@@ -472,6 +524,8 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
 
     # 8. XXE (CWE-611)
     if name in ("xml.etree.ElementTree.fromstring", "ET.fromstring", "xml.dom.minidom.parseString") and node.args:
+        if safe_xml_aliases and name.split(".", 1)[0] in safe_xml_aliases:
+            return
         trace, kinds = _expr_taint(node.args[0], env, return_summaries)
         if trace and "xml" in kinds:
             record(
@@ -558,13 +612,13 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
         return
 
 
-def _walk_stmts(stmts, env, rel_path, lines, findings, sink_summaries=None, return_summaries=None, return_collector=None):
+def _walk_stmts(stmts, env, rel_path, lines, findings, sink_summaries=None, return_summaries=None, return_collector=None, safe_xml_aliases=None):
     for stmt in stmts:
         # Check all call expressions inside this statement (except nested bodies walked below)
         if isinstance(stmt, ast.Assign):
             for child in ast.walk(stmt.value):
                 if isinstance(child, ast.Call):
-                    _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries)
+                    _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries, safe_xml_aliases)
             trace, kinds = _expr_taint(stmt.value, env, return_summaries)
             for target in stmt.targets:
                 if isinstance(target, ast.Name):
@@ -579,7 +633,7 @@ def _walk_stmts(stmts, env, rel_path, lines, findings, sink_summaries=None, retu
             if stmt.value:
                 for child in ast.walk(stmt.value):
                     if isinstance(child, ast.Call):
-                        _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries)
+                        _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries, safe_xml_aliases)
                 trace, kinds = _expr_taint(stmt.value, env, return_summaries)
                 if isinstance(stmt.target, ast.Name):
                     if trace:
@@ -589,7 +643,7 @@ def _walk_stmts(stmts, env, rel_path, lines, findings, sink_summaries=None, retu
         elif isinstance(stmt, ast.AugAssign):
             for child in ast.walk(stmt.value):
                 if isinstance(child, ast.Call):
-                    _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries)
+                    _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries, safe_xml_aliases)
             if isinstance(stmt.target, ast.Name):
                 t1 = env.get(stmt.target.id, (None, frozenset()))
                 t2 = _expr_taint(stmt.value, env, return_summaries)
@@ -600,7 +654,7 @@ def _walk_stmts(stmts, env, rel_path, lines, findings, sink_summaries=None, retu
             if stmt.value is not None:
                 for child in ast.walk(stmt.value):
                     if isinstance(child, ast.Call):
-                        _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries)
+                        _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries, safe_xml_aliases)
                 if return_collector is not None:
                     tr, kd = _expr_taint(stmt.value, env, return_summaries)
                     if tr and kd:
@@ -615,34 +669,34 @@ def _walk_stmts(stmts, env, rel_path, lines, findings, sink_summaries=None, retu
                     if var in branch_env:
                         t, k = branch_env[var]
                         branch_env[var] = (t, k - {"path"})
-            _walk_stmts(stmt.body, branch_env, rel_path, lines, findings, sink_summaries, return_summaries, return_collector)
-            _walk_stmts(stmt.orelse, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector)
+            _walk_stmts(stmt.body, branch_env, rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
+            _walk_stmts(stmt.orelse, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
             if guarded and exits_early:
                 for var in guarded:
                     if var in env:
                         t, k = env[var]
                         env[var] = (t, k - {"path"})
         elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-            _walk_stmts(stmt.body, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector)
-            _walk_stmts(stmt.orelse, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector)
+            _walk_stmts(stmt.body, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
+            _walk_stmts(stmt.orelse, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             for item in stmt.items:
                 for child in ast.walk(item.context_expr):
                     if isinstance(child, ast.Call):
-                        _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries)
-            _walk_stmts(stmt.body, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector)
+                        _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries, safe_xml_aliases)
+            _walk_stmts(stmt.body, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
         elif isinstance(stmt, ast.Try):
-            _walk_stmts(stmt.body, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector)
+            _walk_stmts(stmt.body, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
             for handler in stmt.handlers:
-                _walk_stmts(handler.body, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector)
-            _walk_stmts(stmt.orelse, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector)
-            _walk_stmts(stmt.finalbody, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector)
+                _walk_stmts(handler.body, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
+            _walk_stmts(stmt.orelse, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
+            _walk_stmts(stmt.finalbody, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         else:
             for child in ast.walk(stmt):
                 if isinstance(child, ast.Call):
-                    _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries)
+                    _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries, safe_xml_aliases)
 
 
 def _iter_functions(tree):
@@ -677,6 +731,7 @@ def _build_interprocedural_summaries(parsed_files, sink_summaries=None, return_s
 
     for rel_path, lines, tree in parsed_files:
         mod_stem = os.path.splitext(os.path.basename(rel_path))[0]
+        safe_xml = _defusedxml_aliases(tree)
         for cls_name, func in _iter_functions(tree):
             slots = _extract_param_slots(func)
             env = {p: ([f"param '{p}' (L{func.lineno})"], ALL_KINDS) for p in slots}
@@ -684,7 +739,7 @@ def _build_interprocedural_summaries(parsed_files, sink_summaries=None, return_s
             ret_collector = []
             _walk_stmts(
                 func.body, env, rel_path, lines, local_findings,
-                sink_summaries, return_summaries, ret_collector,
+                sink_summaries, return_summaries, ret_collector, safe_xml,
             )
             all_findings.extend(local_findings)
 
@@ -736,6 +791,7 @@ def _build_interprocedural_summaries(parsed_files, sink_summaries=None, return_s
 
 def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summaries=None):
     findings = []
+    safe_xml = _defusedxml_aliases(tree)
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
@@ -745,7 +801,7 @@ def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summar
             if arg.arg in IGNORED_PARAMS or arg.arg.startswith("_"):
                 continue
             env[arg.arg] = ([f"param '{arg.arg}' (L{node.lineno})"], ALL_KINDS)
-        _walk_stmts(node.body, env, rel_path, lines, findings, sink_summaries, return_summaries)
+        _walk_stmts(node.body, env, rel_path, lines, findings, sink_summaries, return_summaries, None, safe_xml)
     return findings
 
 

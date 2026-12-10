@@ -1041,6 +1041,60 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             _, sec_hits = scan_secrets(tmp)
             self.assertFalse(any(f.file.endswith("guide.rst") for f in sec_hits))
 
+    def test_field_test_precision_rules(self):
+        # 1. SQLAlchemy Core expressions must not trigger sql-injection, while text(f"...") still must
+        safe_sa = (
+            "def upsert(session, username):\n"
+            "    stmt = insert(Users).values(username=username).on_conflict_do_update(set_={'u': username})\n"
+            "    session.execute(stmt)\n"
+            "    return session.execute(select(Users).where(Users.name == username))\n"
+        )
+        unsafe_sa = (
+            "def bad(session, username):\n"
+            "    return session.execute(text(f'SELECT * FROM users WHERE name = {username}'))\n"
+        )
+        self.assertEqual(analyze_python_taint_source(safe_sa, "safe_sa.py"), [])
+        self.assertTrue(any(f.rule == "sql-injection" for f in analyze_python_taint_source(unsafe_sa, "unsafe_sa.py")))
+
+        # 2. defusedxml ET.fromstring must not trigger xxe-xml, while stdlib xml.etree still must
+        safe_xml = (
+            "from defusedxml import ElementTree as ET\n"
+            "def parse(raw):\n"
+            "    return ET.fromstring(raw)\n"
+        )
+        unsafe_xml = (
+            "import xml.etree.ElementTree as ET\n"
+            "def parse(raw):\n"
+            "    return ET.fromstring(raw)\n"
+        )
+        self.assertEqual(analyze_python_taint_source(safe_xml, "safe_xml.py"), [])
+        self.assertTrue(any(f.rule == "xxe-xml" for f in analyze_python_taint_source(unsafe_xml, "unsafe_xml.py")))
+
+        # 3 & 4. Redis .eval(), locale files, math units, and binary magic headers must not false-flag;
+        # bare eval(), real homoglyphs, and printable hex payloads still must
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "redis.ts"), "w", encoding="utf-8") as h:
+                h.write("await this.client.eval(luaScript, 1, key);\n")
+            with open(os.path.join(tmp, "bad.js"), "w", encoding="utf-8") as h:
+                h.write("eval(userInput);\n")
+            os.makedirs(os.path.join(tmp, "locales"))
+            with open(os.path.join(tmp, "locales", "el.locale.ts"), "w", encoding="utf-8") as h:
+                h.write('export const lbl = "MM \u0399\u03b1\u03bd_test";\n')
+            with open(os.path.join(tmp, "physics.py"), "w", encoding="utf-8") as h:
+                h.write('UNIT = "\u03bcg"\nDELTA = "\u0394t"\nMAGIC = b"\\xd0\\xcf\\x11\\xe0\\xa1\\xb1\\x1a\\xe1"\n')
+            with open(os.path.join(tmp, "evil.py"), "w", encoding="utf-8") as h:
+                h.write('p\u0430ssword = "\\x69\\x6d\\x70\\x6f\\x72\\x74\\x20\\x6f\\x73"\n')
+
+            _, st_hits = audit_python_static(tmp, use_external=False)
+            self.assertFalse(any(f.file == "redis.ts" for f in st_hits))
+            self.assertTrue(any(f.file == "bad.js" and f.rule == "code-exec" for f in st_hits))
+
+            _, stealth_hits = scan_stealth(tmp)
+            self.assertFalse(any(f.file.endswith("el.locale.ts") for f in stealth_hits))
+            self.assertFalse(any(f.file == "physics.py" for f in stealth_hits))
+            evil_rules = {f.rule for f in stealth_hits if f.file == "evil.py"}
+            self.assertEqual(evil_rules, {"trojan-source", "obfuscated-exec"})
+
 
 if __name__ == "__main__":
     unittest.main()

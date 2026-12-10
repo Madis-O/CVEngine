@@ -31,11 +31,33 @@ SCRIPT_HEX_EXTS = {".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".php", 
 BIDI_OVERRIDE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
 BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f]")
 ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\u2060]")
-EMOJI_ZWJ_RE = re.compile(r"[\U00010000-\U0010ffff\u2600-\u27bf]\u200d|\u200d[\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]")
+EMOJI_ZWJ_RE = re.compile(
+    r"[\U00010000-\U0010ffff\u2600-\u27bf\u0600-\u06ff\u0900-\u0dff][\u200c\u200d]|"
+    r"[\u200c\u200d][\U00010000-\U0010ffff\u2600-\u27bf\ufe0f\u0600-\u06ff\u0900-\u0dff]"
+)
 HOMOGLYPH_IDENT_RE = re.compile(
     r"(?<!\\)(?<!\w)(?:[A-Za-z_]+[\u0370-\u03ff\u0400-\u04ff][\w\u0370-\u03ff\u0400-\u04ff]*|"
     r"[\u0370-\u03ff\u0400-\u04ff]+[A-Za-z_][\w\u0370-\u03ff\u0400-\u04ff]*)"
 )
+MATH_UNIT_RE = re.compile(r"^[μµΔΩΣΠλθσ][A-Za-z0-9_]{1,2}$")
+LOCALE_PATH_HINTS = ("/locales/", "/locale/", "/i18n/", "/translations/", "/l10n/", "-locales/", "_locales/")
+HEX_BYTE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
+
+
+def _is_locale_path(norm_rel):
+    low = "/" + norm_rel.lower()
+    if any(h in low for h in LOCALE_PATH_HINTS):
+        return True
+    base = os.path.basename(low)
+    return ".locale." in base or base.startswith("locale_") or base.endswith("_locale.ts") or base.endswith("_locale.js")
+
+
+def _is_printable_hex_payload(match_text):
+    vals = [int(h, 16) for h in HEX_BYTE_RE.findall(match_text)]
+    if not vals:
+        return False
+    printable = sum(1 for b in vals if 32 <= b <= 126 or b in (9, 10, 13))
+    return (printable / len(vals)) >= 0.75
 
 # Obfuscation & hidden payload patterns
 HEX_ESCAPE_CHAIN = re.compile(r"(?:\\x[0-9a-fA-F]{2}){8,}")
@@ -317,6 +339,7 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings):
 
     # Fast C-level bypass: plain ASCII files never have Unicode BiDi/zero-width/homoglyph attacks
     needs_unicode = not text.isascii()
+    is_locale = _is_locale_path(norm_rel)
     needs_payload = False
     if not is_test:
         low = text.lower()
@@ -326,7 +349,7 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings):
 
     for lineno, line in enumerate(get_lines(), 1):
         if needs_unicode and not line.isascii():
-            bidi_match = BIDI_OVERRIDE_RE.search(line) if ext == ".json" else BIDI_RE.search(line)
+            bidi_match = BIDI_OVERRIDE_RE.search(line) if (ext == ".json" or is_locale) else BIDI_RE.search(line)
             if bidi_match:
                 findings.append(_make(
                     "trojan-source",
@@ -336,7 +359,7 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings):
                     "Hidden Unicode BiDi override character detected (Trojan Source CVE-2021-42574)",
                     "Remove all invisible bidirectional control characters and inspect the true execution order",
                 ))
-            elif ZERO_WIDTH_RE.search(line) and ext not in (".yml", ".yaml", ".json") and not EMOJI_ZWJ_RE.search(line):
+            elif not is_locale and ZERO_WIDTH_RE.search(line) and ext not in (".yml", ".yaml", ".json") and not EMOJI_ZWJ_RE.search(line):
                 findings.append(_make(
                     "trojan-source",
                     rel_path,
@@ -345,9 +368,9 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings):
                     "Invisible zero-width Unicode character embedded in source code",
                     "Strip zero-width characters and verify identifiers/strings weren't spoofing another symbol",
                 ))
-            elif ext not in (".yml", ".yaml", ".json"):
+            elif not is_locale and ext not in (".yml", ".yaml", ".json"):
                 match = HOMOGLYPH_IDENT_RE.search(line)
-                if match:
+                if match and not MATH_UNIT_RE.match(match.group(0)):
                     findings.append(_make(
                         "trojan-source",
                         rel_path,
@@ -360,15 +383,17 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings):
         if not needs_payload:
             continue
 
-        if ext in SCRIPT_HEX_EXTS and HEX_ESCAPE_CHAIN.search(line):
-            findings.append(_make(
-                "obfuscated-exec",
-                rel_path,
-                lineno,
-                line,
-                "Long hex-escaped byte/string sequence (common payload obfuscation technique)",
-                "Decode and inspect the literal contents; replace obfuscated strings with plain readable code",
-            ))
+        if ext in SCRIPT_HEX_EXTS:
+            hex_m = HEX_ESCAPE_CHAIN.search(line)
+            if hex_m and _is_printable_hex_payload(hex_m.group(0)):
+                findings.append(_make(
+                    "obfuscated-exec",
+                    rel_path,
+                    lineno,
+                    line,
+                    "Long hex-escaped byte/string sequence (common payload obfuscation technique)",
+                    "Decode and inspect the literal contents; replace obfuscated strings with plain readable code",
+                ))
         if CHR_CHAIN.search(line):
             findings.append(_make(
                 "obfuscated-exec",
