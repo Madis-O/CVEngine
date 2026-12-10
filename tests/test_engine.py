@@ -1539,6 +1539,35 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
                 body = handle.read()
             self.assertIn('export PATH="/tmp/custom_cvng_bin:$PATH"', body)
 
+    def test_updater_windows_shims_rollback_and_check_mode(self):
+        from cvengine import updater
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = os.path.join(tmp, "cvng.exe")
+            with open(exe, "wb") as h:
+                h.write(b"MZ-old")
+            moved = updater._stage_windows_shims(tmp)
+            self.assertFalse(os.path.exists(exe))
+            self.assertTrue(os.path.exists(exe + ".old"))
+            # Rollback restores locked shim if pip install fails
+            updater._rollback_windows_shims(moved)
+            self.assertTrue(os.path.exists(exe))
+            self.assertFalse(os.path.exists(exe + ".old"))
+
+        with patch.object(updater, "fetch_latest_remote", return_value={"sha": "abc1234", "message": "New rules"}), \
+             patch.object(updater, "_git_checkout_root", return_value="/fake/repo"), \
+             patch.object(updater, "_local_git_head", return_value="abc1234"):
+            info = updater.run_self_update(check_only=True)
+            self.assertTrue(info["up_to_date"])
+            self.assertEqual(info["remote_sha"], "abc1234")
+            self.assertEqual(info["mode"], "git")
+
+        with patch.object(updater, "fetch_latest_remote", return_value={"sha": "fff9999", "message": "Fresh"}), \
+             patch.object(updater, "_git_checkout_root", return_value=None):
+            info2 = updater.run_self_update(check_only=True)
+            self.assertFalse(info2["up_to_date"])
+            self.assertEqual(info2["mode"], "pip")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -86,6 +86,7 @@ def choose_scan():
                 _item("Installed Packages", "pip, npm, apt, or rpm on this host", "packages"),
                 _item("Hunt a Repo", "Sandboxed Python crash fuzzing", "hunt"),
                 _item("Lookup Package", "Single PyPI package & version", "package"),
+                _item("Update CVEngine", "Pull latest build from GitHub", "update"),
                 _item("Settings", "Theme, examples, sandbox & exports", "settings"),
                 Choice(title=[("class:desc", "Exit")], value="__exit__"),
             ],

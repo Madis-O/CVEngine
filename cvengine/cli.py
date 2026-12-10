@@ -18,6 +18,7 @@ HELP_EXAMPLES = """examples:
   cvng audit <url> --advisory draft.md      audit + GHSA/CVE disclosure draft
   cvng audit . --sarif out.sarif --fail-on high
   cvng hunt <path-or-url> --examples 100    sandboxed Python crash hunt
+  cvng update                               self-update CVEngine to latest GitHub build
   cvng django 3.0.0                         check one PyPI package via OSV
 """
 
@@ -43,6 +44,35 @@ if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
+
+
+def run_update(check_only=False):
+    from cvengine import report
+    from cvengine.updater import UpdateError, run_self_update
+
+    try:
+        info = run_self_update(check_only=check_only, on_status=report.status)
+    except UpdateError as error:
+        report.clear_status()
+        print(f"Update failed: {error.reason}")
+        raise SystemExit(1)
+    finally:
+        report.clear_status()
+
+    if check_only:
+        local = info["local_sha"] or f"v{info['version']}"
+        state = "up to date" if info["up_to_date"] else "update available"
+        print(f"CVEngine {local} | latest main: {info['remote_sha']} ({state})")
+        if info["remote_message"]:
+            print(f"  latest commit: {info['remote_message']}")
+        return
+
+    if info["changed"]:
+        print(f"Updated CVEngine ({info['mode']}): {info['before']} -> {info['after']}")
+        if info["detail"]:
+            print(f"  {info['detail']}")
+    else:
+        print(f"CVEngine is already up to date ({info['after'] or info['before']}).")
 
 
 def run_hunt(target, max_examples=50, allow_unsafe=False):
@@ -103,8 +133,9 @@ def run():
         epilog=HELP_EXAMPLES,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("package", nargs="?", metavar="command|package", help="audit, hunt, or a PyPI package name")
+    parser.add_argument("package", nargs="?", metavar="command|package", help="audit, hunt, update, or a PyPI package name")
     parser.add_argument("version", nargs="?", metavar="target|version", help="repo path/URL or package version")
+    parser.add_argument("--check", action="store_true", help="With 'update': check latest GitHub commit without installing")
     parser.add_argument("--examples", type=int, default=None, help="Hypothesis examples per target (default: 50)")
     parser.add_argument("--out", help="Write audit report to a .md or .json file")
     parser.add_argument("--advisory", help="Write GHSA/CVE disclosure draft to a .md file")
@@ -127,6 +158,10 @@ def run():
     check_deps = False if args.no_deps else cfg["check_deps"]
     fail_on = args.fail_on if args.fail_on is not None else cfg["fail_on"]
     allow_unsafe = cfg["sandbox"] == "unsafe"
+
+    if args.package == "update":
+        run_update(check_only=args.check)
+        raise SystemExit
 
     if args.package == "hunt":
         if args.version is None:
@@ -176,6 +211,9 @@ def run():
                 fail_on = args.fail_on if args.fail_on is not None else cfg["fail_on"]
                 allow_unsafe = cfg["sandbox"] == "unsafe"
                 continue
+            if source == "update":
+                run_update(check_only=False)
+                raise SystemExit
             if source == "package":
                 pkg, ver = choose_package()
                 if not pkg or not ver:
