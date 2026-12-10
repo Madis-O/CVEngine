@@ -61,6 +61,42 @@ pip install -e .
 
 Optional: if `opengrep`, `semgrep`, or `bandit` are on your `PATH`, `cvng audit` picks them up automatically.
 
+## MCP Server (For AI Agents & Coding Assistants)
+
+CVEngine ships a built-in, zero-dependency **Model Context Protocol (MCP)** STDIO server (`cvng mcp`). Any MCP-compatible agent (Claude Code, Claude Desktop, Cursor, Windsurf, VS Code) can run security checks natively before writing, installing, or committing code.
+
+**Quick setup:**
+```bash
+# Print ready-to-paste config with your exact local cvng path
+cvng mcp --print-config
+
+# Claude Code (one command)
+claude mcp add cvengine -- cvng mcp
+```
+
+**Cursor (`.cursor/mcp.json`) / Claude Desktop / Windsurf:**
+```json
+{
+  "mcpServers": {
+    "cvengine": {
+      "command": "cvng",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**Tools exposed to agents (all `readOnlyHint: true`, STDIO-only, zero network listener, never executes target code):**
+
+| Tool | Inputs | When an agent should call it |
+|---|---|---|
+| `scan_code` | `code`, `filename` | Right before saving/committing generated code or configs (`route.ts`, `app.py`, `deploy.yaml`, `infra.tf`, `mcp.json`) |
+| `audit_repo` | `path`, `diff_ref?`, `check_deps?`, `include_vendored?`, `max_findings?` | Before opening a PR (`diff_ref: "main"`) or when auditing a repo for secrets, taint, auth outliers, MCP poisoning, and IaC bugs |
+| `lookup_package` | `name`, `version`, `ecosystem?` | Before running `pip install`, `npm install`, `go get`, or `cargo add` to check live OSV.dev CVEs + fixed version |
+| `scan_dependencies` | `path` | To audit lockfiles (`pnpm`, `yarn`, `bun`, `npm`, `uv`, `poetry`, `Cargo`, `Go`, `NuGet`, etc.) with `[DIRECT]` vs `[TRANSITIVE]` reachability |
+
+All outputs return structured JSON with sanitized paths and truncated snippets marked as untrusted data.
+
 ## Commands & How Each Mode Works
 
 ### 1. Interactive Menu
@@ -164,14 +200,15 @@ One file per job inside `cvengine/`:
 | `cvengine/static_audit.py` | Multi-language static rules (Python, JS/TS, PHP taint, Go, C/C++, Java, Rust, Docker) + `opengrep`/`semgrep`/`bandit` wrappers |
 | `cvengine/redos.py` | Isolated subprocess timing verifier for CWE-1333 ReDoS regexes |
 | `cvengine/hunt.py` | Sandboxed Hypothesis + stress-seed crash hunter (`HUNTERS` registry) |
+| `cvengine/mcp_server.py` | Zero-dependency Model Context Protocol (MCP) STDIO server (`cvng mcp`) exposing 4 read-only security tools to AI agents |
 | `cvengine/updater.py` | Cross-platform self-updater (`cvng update`) with retry fallback and detached Windows handoff |
 | `cvengine/explain.py` | CWE IDs, computed CVSS 3.1 vectors, root-cause explanations, and fix hints |
-| `cvengine/audit.py` | Orchestrates the parallel audit pipeline, inline suppressions, `--baseline`, and `--fail-on` thresholds |
+| `cvengine/audit.py` | Orchestrates the parallel audit pipeline, inline suppressions, `--baseline`, `--include-vendored`, and `--fail-on` thresholds |
 | `cvengine/export.py` | Markdown, JSON, GHSA/CVE advisory draft, SARIF 2.1.0, and CycloneDX 1.5 SBOM exporters |
-| `cvengine/display.py` | WCAG-contrast `dark`/`light`/`mono` themes, `NO_COLOR`, Gothic Crimson/Steel palette, and `[CRIT]` tags |
+| `cvengine/display.py` | WCAG-contrast `dark`/`light`/`mono` themes, `NO_COLOR`, path escaping, Gothic Crimson/Steel palette, and `[CRIT]` tags |
 | `cvengine/report.py` | All terminal progress and report formatting |
 | `install.py` | Zero-dependency isolated installer (`~/.cvengine`) with automatic User `PATH` setup for macOS, Linux, and Windows |
-| `tests/test_engine.py` | Automated test suite (`unittest`, 55 tests across Linux, macOS, and Windows in CI) |
+| `tests/test_engine.py` | Automated test suite (`unittest`, 57 tests across Linux, macOS, and Windows in CI) |
 
 ## Running Tests
 
