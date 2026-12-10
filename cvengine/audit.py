@@ -17,7 +17,7 @@ from cvengine.iac_audit import audit_iac_security
 from cvengine.js_taint import audit_js_taint
 from cvengine.reachability import annotate_dep_reachability
 from cvengine.secrets_scan import MAX_FILE_BYTES, SKIP_DIRS as SECRET_SKIP_DIRS, SKIP_EXTS as SECRET_SKIP_EXTS, scan_secrets
-from cvengine.static_audit import SKIP_DIRS as STATIC_SKIP_DIRS, audit_python_static
+from cvengine.static_audit import LOW_SHELL_SCORE, LOW_SHELL_VECTOR, SKIP_DIRS as STATIC_SKIP_DIRS, audit_python_static
 from cvengine.stealth import scan_stealth
 from cvengine.taint import audit_python_taint
 from cvengine.web_audit import audit_web_security
@@ -305,7 +305,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
             meta_fut = pool.submit(_repo_meta, repo_path)
             secrets_fut = pool.submit(scan_secrets, repo_path, file_cache, include_vendored)
             stealth_fut = pool.submit(scan_stealth, repo_path, file_cache, py_ast_cache)
-            py_taint_fut = pool.submit(audit_python_taint, repo_path, py_ast_cache, include_vendored)
+            py_taint_fut = pool.submit(audit_python_taint, repo_path, py_ast_cache, include_vendored, True)
             js_taint_fut = pool.submit(audit_js_taint, repo_path, only_files, file_cache)
             static_fut = pool.submit(audit_python_static, repo_path, True, py_ast_cache, file_cache, include_vendored)
             web_fut = pool.submit(audit_web_security, repo_path, py_ast_cache, file_cache)
@@ -317,7 +317,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
             meta = meta_fut.result()
             secret_files, secrets = secrets_fut.result()
             stealth_files, stealth_findings = stealth_fut.result()
-            py_taint_files, py_taint_findings = py_taint_fut.result()
+            py_taint_files, py_taint_findings, py_proven_safe = py_taint_fut.result()
             js_taint_files, js_taint_findings = js_taint_fut.result()
             static_files, raw_static = static_fut.result()
             _web_files, web_findings = web_fut.result()
@@ -390,7 +390,20 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
             stealth_findings.sort(key=lambda f: (-f.score, f.file, f.line))
 
         taint_locs = {(f.file, f.line) for f in taint_findings}
-        static_findings = [f for f in raw_static if (f.file, f.line) not in taint_locs]
+        # Static flags every eval/shell call blind. Where taint positively proved the arg is
+        # constant or validated, knock it down to a low-risk note, same as static does for its own constants.
+        static_findings = []
+        for f in raw_static:
+            if (f.file, f.line) in taint_locs:
+                continue
+            if (f.file, f.line, f.rule) in py_proven_safe and f.score > LOW_SHELL_SCORE:
+                f = f._replace(
+                    score=LOW_SHELL_SCORE,
+                    vector=LOW_SHELL_VECTOR,
+                    cause=f"{f.cause} on a value proven constant or validated (low risk)",
+                    fix="Fine as is. Keep user input out of it, or drop the dynamic call for defense in depth",
+                )
+            static_findings.append(f)
 
         # Apply inline `cvengine: ignore` suppressions (transparently noted in output)
         suppressed = _collect_suppressions(file_cache)

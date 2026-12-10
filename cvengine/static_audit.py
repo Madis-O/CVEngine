@@ -12,12 +12,14 @@ import subprocess
 from cvengine.explain import cvss_score, rule_metadata
 from cvengine.redos import verify_redos
 from cvengine.taint import (
+    STDLIB_XML_PARSE,
     _shell_flag_cmd_arg,
     analyze_repo_call_sites,
     collect_import_aliases,
     collect_local_const_vars,
     is_safe_const_expr,
     resolve_call_name,
+    xxe_feature_toggle,
 )
 
 StaticFinding = namedtuple(
@@ -494,6 +496,8 @@ def _audit_ast(tree, rel_path, lines, safe_params=None, mod_consts=None):
     if mod_consts is None:
         mod_consts = _module_const_strings(tree)
     aliases = collect_import_aliases(tree)
+    # Stdlib XML only does XXE if this file switches external entities on somewhere
+    xxe_switched_on = any((xxe_feature_toggle(n) or (None, False))[1] for n in ast.walk(tree))
 
     def add(rule, lineno, cause, fix, score_override=None, vector_override=None):
         code = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
@@ -771,14 +775,14 @@ def _audit_ast(tree, rel_path, lines, safe_params=None, mod_consts=None):
                     "Use least-privilege permissions such as 0o600 or 0o700",
                 )
             elif (
-                name in ("xml.etree.ElementTree.parse", "xml.etree.ElementTree.fromstring", "xml.dom.minidom.parse", "xml.dom.minidom.parseString")
+                (name in STDLIB_XML_PARSE and xxe_switched_on)
                 or (name.endswith("XMLParser") and _is_const_bool(_kwarg(node, "resolve_entities"), True))
             ):
                 add(
                     "xxe-xml",
                     node.lineno,
-                    f"XML parsing via {name}() may be vulnerable to XXE / entity expansion",
-                    "Use defusedxml or disable DTD/entity resolution (resolve_entities=False)",
+                    f"XML parsing via {name}() with external entity resolution switched on (XXE)",
+                    "Leave feature_external_ges off / resolve_entities=False, or use defusedxml",
                 )
             elif name in RE_FUNCS and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
                 pattern = node.args[0].value

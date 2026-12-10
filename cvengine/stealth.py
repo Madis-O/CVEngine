@@ -4,9 +4,11 @@ import ast
 import base64
 import codecs
 from collections import namedtuple
+import io
 import json
 import os
 import re
+import tokenize
 import unicodedata
 
 from cvengine.explain import rule_metadata
@@ -1035,11 +1037,13 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings, py_tree=None):
 
     # GuardDog-style behavioral correlation: sensitive env/cred access + encoding + outbound network in same file
     if not is_test and ext in (".py", ".js", ".ts", ".mjs", ".cjs") and any(h in text for h in EXFIL_SOURCE_HINTS):
-        src_m = EXFIL_SOURCE_RE.search(text)
-        if src_m and EXFIL_ENCODE_RE.search(text):
-            net_m = EXFIL_NETWORK_RE.search(text)
+        # Python: only real code counts, not names sitting in strings/comments (sink tables, docs, linters)
+        code = _py_code_only(text) if ext == ".py" else text
+        src_m = EXFIL_SOURCE_RE.search(code)
+        if src_m and EXFIL_ENCODE_RE.search(code):
+            net_m = EXFIL_NETWORK_RE.search(code)
             if net_m:
-                line_no = text[:net_m.start()].count("\n") + 1
+                line_no = code[:net_m.start()].count("\n") + 1
                 ls = get_lines()
                 findings.append(_make(
                     "supply-chain-exfil",
@@ -1165,6 +1169,29 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings, py_tree=None):
                 "Split-string JavaScript/Node.js evasion (bracket eval or split child_process require)",
                 "Replace obfuscated property/require concatenation with explicit static imports and audit for backdoors",
             ))
+
+
+def _py_code_only(text):
+    """Same text with string and comment contents blanked to spaces (newlines kept, so offsets/lines line up).
+    Falls back to the raw text if it doesn't tokenize, fail loud rather than go blind."""
+    try:
+        toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (tokenize.TokenError, SyntaxError, IndentationError):
+        return text
+    starts = [0]
+    for ln in text.splitlines(keepends=True):
+        starts.append(starts[-1] + len(ln))
+    out = list(text)
+    for tok in toks:
+        if tok.type not in (tokenize.STRING, tokenize.COMMENT) and tok.type != getattr(tokenize, "FSTRING_MIDDLE", -1):
+            continue
+        (sr, sc), (er, ec) = tok.start, tok.end
+        a = starts[sr - 1] + sc
+        b = starts[er - 1] + ec
+        for i in range(a, min(b, len(out))):
+            if out[i] != "\n":
+                out[i] = " "
+    return "".join(out)
 
 
 def scan_stealth(repo_path, file_cache=None, py_ast_cache=None):

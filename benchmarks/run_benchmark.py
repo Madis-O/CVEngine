@@ -14,8 +14,10 @@ import argparse
 from collections import defaultdict
 import csv
 import glob
+import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -26,6 +28,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from cvengine.audit import audit_repo
+from cvengine.explain import rule_metadata
 from cvengine.static_audit import _audit_ast
 from cvengine.stealth import scan_stealth
 from cvengine.taint import analyze_python_taint_source
@@ -75,6 +78,13 @@ def _collect_all_findings(res):
         for f in res.get(sec, {}).get("findings", []):
             out.append((sec, f))
     return out
+
+
+def _is_downgraded(f):
+    rule, score = getattr(f, "rule", None), getattr(f, "score", None)
+    if not rule or score is None:
+        return False
+    return score < rule_metadata(rule)[2]
 
 
 def _matches_expected(findings, expected_rules, expected_cwe):
@@ -196,13 +206,39 @@ def _index_owasp_files(owasp_dir):
     return by_stem
 
 
-def run_owasp_benchmark(owasp_dir, csv_path=None, category_filter=None, limit=0):
+# Tune/holdout split so we stop grading ourselves on cases we tuned against.
+# Stratified by (category, vuln) and ordered by hash, so it's stable across runs and machines.
+# BenchmarkTest00001-00100 always land in tune, we already tuned on those.
+TUNED_ALREADY = 100
+
+
+def _split_owasp(rows, which):
+    if which == "all":
+        return rows
+    tune = set()
+    buckets = defaultdict(list)
+    for name, category, is_vuln, _ in rows:
+        num = name[-5:]
+        if num.isdigit() and int(num) <= TUNED_ALREADY:
+            tune.add(name)
+        else:
+            buckets[(category, is_vuln)].append(name)
+    for names in buckets.values():
+        names.sort(key=lambda n: hashlib.sha256(n.encode()).hexdigest())
+        tune.update(names[::2])
+    want_tune = which == "tune"
+    return [r for r in rows if (r[0] in tune) == want_tune]
+
+
+def run_owasp_benchmark(owasp_dir, csv_path=None, category_filter=None, limit=0, split="all"):
     owasp_dir = os.path.abspath(owasp_dir)
     expected_csv = _find_owasp_csv(owasp_dir, csv_path)
     if not expected_csv:
         raise FileNotFoundError(f"Could not find expectedresults-*.csv in {owasp_dir}")
 
     file_index = _index_owasp_files(owasp_dir)
+    helpers_dir = os.path.join(owasp_dir, "helpers")
+    helpers_dir = helpers_dir if os.path.isdir(helpers_dir) else None
     rows = []
     with open(expected_csv, encoding="utf-8-sig", newline="") as h:
         reader = csv.reader(h)
@@ -220,6 +256,7 @@ def run_owasp_benchmark(owasp_dir, csv_path=None, category_filter=None, limit=0)
                 continue
             rows.append((test_name, category, is_vuln, expected_cwe))
 
+    rows = _split_owasp(rows, split)
     if limit and limit > 0:
         rows = rows[:limit]
 
@@ -234,21 +271,31 @@ def run_owasp_benchmark(owasp_dir, csv_path=None, category_filter=None, limit=0)
         if not src_path:
             missing_files += 1
             continue
-        # Audit each OWASP test case in isolation via a temp folder so cross-case pollution cannot occur
+        # One case per temp repo so cases can't pollute each other. Ship the shared helpers/ package along,
+        # like a real scan of the app would see it, but only score findings in the case file itself.
         with tempfile.TemporaryDirectory() as tmp:
-            dst = os.path.join(tmp, os.path.basename(src_path))
+            case_rel = os.path.relpath(src_path, owasp_dir)
+            dst = os.path.join(tmp, case_rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
             with open(src_path, encoding="utf-8-sig", errors="replace") as src_h:
                 content = src_h.read()
             with open(dst, "w", encoding="utf-8") as dst_h:
                 dst_h.write(content)
+            if helpers_dir:
+                shutil.copytree(helpers_dir, os.path.join(tmp, "helpers"), ignore=shutil.ignore_patterns("resources", "__pycache__"))
             res = audit_repo(tmp, max_examples=0, check_deps=False)
-            findings = _collect_all_findings(res)
+            case_norm = case_rel.replace("\\", "/")
+            findings = [
+                (sec, f) for sec, f in _collect_all_findings(res)
+                if str(getattr(f, "file", "")).replace("\\", "/") == case_norm
+            ]
 
         exp_cwes = OWASP_CWE_EQUIV.get(expected_cwe, {expected_cwe}) if expected_cwe else set()
-        # In OWASP scoring, only findings matching the test case's target CWE family count for that test case
+        # In OWASP scoring, only findings matching the test case's target CWE family count for that test case.
+        # A finding CVEngine itself downgraded below its rule's base score ("low risk" note) isn't a vuln claim.
         matched = [
             (sec, f) for sec, f in findings
-            if not exp_cwes or getattr(f, "cwe", None) in exp_cwes
+            if (not exp_cwes or getattr(f, "cwe", None) in exp_cwes) and not _is_downgraded(f)
         ]
 
         if is_vuln:
@@ -284,10 +331,16 @@ def run_owasp_benchmark(owasp_dir, csv_path=None, category_filter=None, limit=0)
     tot_fp = sum(v[2] for v in by_cat.values())
     tot_tn = sum(v[3] for v in by_cat.values())
 
+    # Holdout is scores only. If you can see which cases you missed you'll end up tuning on them.
+    if split == "holdout":
+        misses, false_positives = [], []
+
     return {
         "mode": "owasp_benchmark",
         "owasp_dir": owasp_dir,
         "csv": os.path.basename(expected_csv),
+        "split": split,
+        "python": sys.version.split()[0],
         "cases_total": tot_tp + tot_fn + tot_fp + tot_tn,
         "missing_files": missing_files,
         "elapsed_s": elapsed,
@@ -302,7 +355,7 @@ def _print_report(report, prev=None):
     ov = report["overall"]
     title = "CVEngine Ground-Truth Benchmark Scorecard"
     if report["mode"] == "owasp_benchmark":
-        title += f" (OWASP: {report['csv']})"
+        title += f" (OWASP: {report['csv']}, split={report['split']}, py{report['python']})"
     print(f"\n{title}")
     print("=" * len(title))
     print(f"Cases: {report['cases_total']}  |  Time: {report['elapsed_s']:.2f}s")
@@ -320,6 +373,10 @@ def _print_report(report, prev=None):
         f"{'OVERALL':<18} {ov['tp']:>4} {ov['fn']:>4} {ov['fp']:>4} {ov['tn']:>4} "
         f"{ov['recall']:>7.1f}% {ov['precision']:>7.1f}% {ov['fpr']:>7.1f}% {ov['f1']:>7.1f}% {ov['youden']:>7.1f}%"
     )
+    if report["mode"] == "owasp_benchmark" and report["categories"]:
+        # Official OWASP score = plain average of per-category scores, so big easy categories can't carry it
+        cat_avg = sum(m["youden"] for m in report["categories"].values()) / len(report["categories"])
+        print(f"{'CATEGORY AVG':<18} {'':>44} {cat_avg:>7.1f}%  <- official OWASP style")
 
     if prev and "overall" in prev:
         po = prev["overall"]
@@ -347,6 +404,7 @@ def main(argv=None):
     parser.add_argument("--owasp-dir", default=None, help="Path to cloned OWASP BenchmarkPython repo for independent scoring")
     parser.add_argument("--owasp-csv", default=None, help="Optional explicit path to OWASP expectedresults-*.csv")
     parser.add_argument("--category", default=None, help="Filter to a single category (e.g. py_taint, stealth, sqli)")
+    parser.add_argument("--split", choices=("all", "tune", "holdout"), default="all", help="OWASP half to run. Tune on 'tune', report on 'holdout'")
     parser.add_argument("--limit", type=int, default=0, help="Limit number of OWASP cases (0 = all)")
     parser.add_argument("--json", dest="json_out", default=None, help="Write JSON scorecard to this path")
     parser.add_argument("--compare", default=None, help="Compare against a previous JSON scorecard baseline")
@@ -354,7 +412,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.owasp_dir:
-        report = run_owasp_benchmark(args.owasp_dir, csv_path=args.owasp_csv, category_filter=args.category, limit=args.limit)
+        report = run_owasp_benchmark(args.owasp_dir, csv_path=args.owasp_csv, category_filter=args.category, limit=args.limit, split=args.split)
     else:
         report = run_corpus_benchmark(manifest_path=args.manifest, category_filter=args.category)
 

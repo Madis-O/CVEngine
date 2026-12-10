@@ -180,6 +180,8 @@ RULE_CVSS = {
     "weak-random": ("CWE-330", "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N"),
     "insecure-cookie": ("CWE-614", "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N"),
     "xpath-injection": ("CWE-643", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"),
+    "ldap-injection": ("CWE-90", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"),
+    "session-trust-boundary": ("CWE-501", "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:H/A:N"),
 }
 
 
