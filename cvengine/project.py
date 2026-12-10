@@ -411,9 +411,16 @@ def read_gemfile_lock(path):
 
 def read_pom_xml(path):
     try:
-        tree = ET.parse(path)
-        root = tree.getroot()
-    except (OSError, ET.ParseError):
+        with open(path, encoding="utf-8-sig", errors="replace") as handle:
+            raw = handle.read(2 * 1024 * 1024)
+    except OSError:
+        raise DiscoverError("folder", f"couldn't parse {path}")
+    # Reject DTD/entity declarations up front to prevent XXE / Billion Laughs XML bombs on untrusted repos
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", raw, re.IGNORECASE):
+        raise DiscoverError("folder", f"refused XML with DOCTYPE/ENTITY in {path}")
+    try:
+        root = ET.fromstring(raw)  # cvengine: ignore[xxe-xml]
+    except ET.ParseError:
         raise DiscoverError("folder", f"couldn't parse {path}")
     ns = ""
     if root.tag.startswith("{"):

@@ -177,6 +177,9 @@ RULE_CVSS = {
     "tls-unverified-ctx": ("CWE-295", "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:N"),
     "insecure-temp": ("CWE-377", "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:L/I:H/A:N"),
     "weak-hash": ("CWE-328", "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:L/A:N"),
+    "weak-random": ("CWE-330", "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N"),
+    "insecure-cookie": ("CWE-614", "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N"),
+    "xpath-injection": ("CWE-643", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"),
 }
 
 

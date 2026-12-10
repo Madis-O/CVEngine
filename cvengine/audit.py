@@ -304,7 +304,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
         with ThreadPoolExecutor(max_workers=11) as pool:
             meta_fut = pool.submit(_repo_meta, repo_path)
             secrets_fut = pool.submit(scan_secrets, repo_path, file_cache, include_vendored)
-            stealth_fut = pool.submit(scan_stealth, repo_path, file_cache)
+            stealth_fut = pool.submit(scan_stealth, repo_path, file_cache, py_ast_cache)
             py_taint_fut = pool.submit(audit_python_taint, repo_path, py_ast_cache, include_vendored)
             js_taint_fut = pool.submit(audit_js_taint, repo_path, only_files, file_cache)
             static_fut = pool.submit(audit_python_static, repo_path, True, py_ast_cache, file_cache, include_vendored)

@@ -14,7 +14,7 @@ SecretFinding = namedtuple(
 
 SKIP_DIRS = {
     ".git", ".venv", "venv", "env", "__pycache__", "node_modules",
-    "build", "dist", ".tox", ".mypy_cache", "vendor",
+    "build", "dist", ".tox", ".mypy_cache", "vendor", "benchmarks",
 }
 
 SKIP_EXTS = {

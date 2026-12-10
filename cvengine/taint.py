@@ -1,5 +1,6 @@
 #Taint.py  Intraprocedural + cross-function/cross-file Python AST taint/dataflow analyzer
-# Tracks untrusted sources through assignments, helper calls, and sanitizers into security sinks with full source->sink traces.
+# Tracks untrusted sources through branches, loops, attributes, containers, unpacking, walrus, lambdas,
+# helper calls, and sanitizers into security sinks with full source->sink traces.
 import ast
 from collections import defaultdict, namedtuple
 import os
@@ -30,6 +31,7 @@ RULE_TO_KIND = {
     "ssti-template": "ssti",
     "open-redirect": "redirect",
     "redos-regex": "regex",
+    "xpath-injection": "xpath",
 }
 
 AMBIGUOUS_FUNC_NAMES = {
@@ -53,24 +55,51 @@ IGNORED_PARAMS = {
     "config", "cfg", "app", "client", "ctx", "context", "settings",
 }
 
+CONFIG_PARAM_PREFIXES = ("config_", "cfg_", "settings_", "default_", "base_")
+CONFIG_PARAM_SUFFIXES = ("_config", "_cfg", "_settings")
+CONFIG_BASE_NAMES = {"config", "cfg", "settings", "conf", "options", "opts", "defaults"}
+
+ENTRY_DECORATOR_TOKENS = {
+    "route", "get", "post", "put", "delete", "patch", "head", "options",
+    "api_view", "endpoint", "tool", "resource", "prompt", "command",
+    "task", "websocket", "handler", "webhook", "expose", "action",
+}
+
 REQUEST_ATTRS = {
     "args", "form", "json", "data", "values", "cookies", "headers", "files",
     "GET", "POST", "FILES", "COOKIES", "META", "body", "query_params", "path_params",
+    "url", "path", "full_path", "host", "stream",
 }
 
-ALL_KINDS = frozenset({"path", "shell", "sql", "code", "deser", "ssrf", "html", "xml", "regex", "ssti", "redirect"})
+ALL_KINDS = frozenset({"path", "shell", "sql", "code", "deser", "ssrf", "html", "xml", "regex", "ssti", "redirect", "xpath"})
+ENV_VAR_KINDS = frozenset({"shell", "code"})
 
 FULL_SANITIZERS = {"int", "float", "bool", "len", "uuid.UUID", "UUID"}
 KIND_SANITIZERS = {
     "os.path.basename": "path",
     "basename": "path",
     "secure_filename": "path",
+    "os.walk": "path",
+    "os.scandir": "path",
+    "os.listdir": "path",
+    "glob.glob": "path",
+    "glob.iglob": "path",
     "shlex.quote": "shell",
     "quote": "shell",
     "html.escape": "html",
     "markupsafe.escape": "html",
+    "escape": "html",
+    "escape_for_html": "html",
     "bleach.clean": "html",
     "nh3.clean": "html",
+    "render_template": "html",
+    "flask.render_template": "html",
+    "jsonify": "html",
+    "flask.jsonify": "html",
+    "send_from_directory": "html",
+    "flask.send_from_directory": "html",
+    "redirect": "html",
+    "flask.redirect": "html",
     "re.escape": "regex",
 }
 
@@ -95,6 +124,65 @@ SQLALCHEMY_CHAIN_METHODS = {
     "scalar_subquery", "correlate", "with_for_update", "execution_options", "cte",
     "union", "union_all", "intersect", "except_", "from_statement", "add_columns",
 }
+
+MAX_INTERPROC_ROUNDS = 8
+EXPLICIT_CLEAN = (None, frozenset())
+
+
+def is_config_param_name(name):
+    low = (name or "").lower()
+    if low in IGNORED_PARAMS or low in CONFIG_BASE_NAMES:
+        return True
+    return low.startswith(CONFIG_PARAM_PREFIXES) or low.endswith(CONFIG_PARAM_SUFFIXES)
+
+
+WEB_ROUTE_DECORATORS = {"route", "get", "post", "put", "delete", "patch", "head", "options", "api_view"}
+
+
+def _is_web_route_func(func_node):
+    for dec in getattr(func_node, "decorator_list", ()):
+        if isinstance(dec, ast.Call):
+            dname = _call_name(dec).lower()
+        elif isinstance(dec, ast.Attribute):
+            dname = dec.attr.lower()
+        elif isinstance(dec, ast.Name):
+            dname = dec.id.lower()
+        else:
+            dname = ""
+        if dname:
+            tail = dname.rsplit(".", 1)[-1]
+            if tail in WEB_ROUTE_DECORATORS:
+                return True
+    return False
+
+
+def _is_json_return_expr(expr):
+    if isinstance(expr, ast.Dict):
+        return True
+    if isinstance(expr, ast.Tuple) and expr.elts and isinstance(expr.elts[0], ast.Dict):
+        return True
+    return False
+
+
+def _is_entry_point_func(func_node):
+    for dec in getattr(func_node, "decorator_list", ()):
+        if isinstance(dec, ast.Call):
+            dname = _call_name(dec).lower()
+        elif isinstance(dec, ast.Attribute):
+            dname = dec.attr.lower()
+        elif isinstance(dec, ast.Name):
+            dname = dec.id.lower()
+        else:
+            dname = ""
+        if dname:
+            parts = dname.split(".")
+            if any(p in ENTRY_DECORATOR_TOKENS for p in parts):
+                return True
+    all_args = func_node.args.posonlyargs + func_node.args.args + func_node.args.kwonlyargs
+    for arg in all_args:
+        if arg.arg in ("request", "req"):
+            return True
+    return False
 
 
 def _contains_raw_sql_text(node):
@@ -143,7 +231,6 @@ def _looks_sql_execute(name, arg_node):
         return False
     if any(tok in prefix for tok in SQL_RECEIVER_TOKENS):
         return True
-    # Fall back to checking if the query expression itself mentions SQL or text(...)
     for sub in ast.walk(arg_node):
         if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
             low = sub.value.lower()
@@ -154,10 +241,38 @@ def _looks_sql_execute(name, arg_node):
     return False
 
 
-def _call_name(node):
+def collect_import_aliases(tree):
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.asname:
+                    aliases[a.asname] = a.name
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for a in node.names:
+                if a.name == "*":
+                    continue
+                local = a.asname or a.name
+                aliases[local] = f"{mod}.{a.name}" if mod else a.name
+    return aliases
+
+
+def resolve_call_name(cname, aliases):
+    if not cname or not aliases:
+        return cname
+    parts = cname.split(".")
+    head = parts[0]
+    if head in aliases:
+        target = aliases[head]
+        return target if len(parts) == 1 else f"{target}." + ".".join(parts[1:])
+    return cname
+
+
+def _call_name(node, aliases=None):
     if isinstance(node.func, ast.Name):
-        return node.func.id
-    if isinstance(node.func, ast.Attribute):
+        raw = node.func.id
+    elif isinstance(node.func, ast.Attribute):
         parts = [node.func.attr]
         cur = node.func.value
         while isinstance(cur, ast.Attribute):
@@ -165,14 +280,44 @@ def _call_name(node):
             cur = cur.value
         if isinstance(cur, ast.Name):
             parts.append(cur.id)
-        return ".".join(reversed(parts))
-    return ""
+        raw = ".".join(reversed(parts))
+    else:
+        return ""
+    return resolve_call_name(raw, aliases) if aliases else raw
+
+
+def _attr_key(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _attr_key(node.value)
+        if base:
+            if base == "cls":
+                base = "self"
+            return f"{base}.{node.attr}"
+    return None
+
+
+def _const_slice_key(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, int, float, bool)):
+        return node.value
+    return None
 
 
 def _kwarg(node, name):
     for kw in node.keywords:
         if kw.arg == name:
             return kw.value
+    return None
+
+
+def _arg_or_kw(node, idx, *kw_names):
+    if 0 <= idx < len(node.args):
+        return node.args[idx]
+    for name in kw_names:
+        val = _kwarg(node, name)
+        if val is not None:
+            return val
     return None
 
 
@@ -183,20 +328,24 @@ def _is_const_bool(expr, expected):
 def _is_request_source(node):
     if isinstance(node, ast.Attribute) and node.attr in REQUEST_ATTRS:
         if isinstance(node.value, ast.Name) and node.value.id in ("request", "req"):
-            return f"{node.value.id}.{node.attr} (L{node.lineno})"
+            return f"{node.value.id}.{node.attr} (L{node.lineno})", ALL_KINDS
+        if isinstance(node.value, ast.Attribute) and node.value.attr == "request":
+            return f"{_attr_key(node)} (L{node.lineno})", ALL_KINDS
     if isinstance(node, ast.Call):
         name = _call_name(node)
-        if name in ("input", "os.getenv", "os.environ.get"):
-            return f"{name}() (L{node.lineno})"
-        if name.startswith(("request.", "req.")) and any(a in name for a in REQUEST_ATTRS):
-            return f"{name}() (L{node.lineno})"
+        if name == "input":
+            return f"{name}() (L{node.lineno})", ALL_KINDS
+        if name in ("os.getenv", "os.environ.get"):
+            return f"{name}() (L{node.lineno})", ENV_VAR_KINDS
+        if (name.startswith(("request.", "req.")) or ".request." in name) and any(a in name for a in REQUEST_ATTRS):
+            return f"{name}() (L{node.lineno})", ALL_KINDS
     if isinstance(node, ast.Subscript):
         if isinstance(node.value, ast.Attribute):
             if isinstance(node.value.value, ast.Name) and node.value.value.id == "sys" and node.value.attr == "argv":
-                return f"sys.argv (L{node.lineno})"
+                return f"sys.argv (L{node.lineno})", ALL_KINDS
             if isinstance(node.value.value, ast.Name) and node.value.value.id == "os" and node.value.attr == "environ":
-                return f"os.environ (L{node.lineno})"
-    return None
+                return f"os.environ (L{node.lineno})", ENV_VAR_KINDS
+    return None, frozenset()
 
 
 def _merge_taint(items):
@@ -211,6 +360,55 @@ def _merge_taint(items):
     if best_trace is None or not active_kinds:
         return None, frozenset()
     return best_trace, frozenset(active_kinds)
+
+
+def _join_envs(envs):
+    if not envs:
+        return {}
+    if len(envs) == 1:
+        return dict(envs[0])
+    all_keys = set()
+    for e in envs:
+        all_keys.update(e.keys())
+    merged = {}
+    for k in all_keys:
+        if k.startswith(("__type__:", "__partial__:", "__url_src__:")):
+            for e in envs:
+                if k in e:
+                    merged[k] = e[k]
+                    break
+            continue
+        if k.startswith("__const__:"):
+            if all(k in e for e in envs):
+                vals = [e[k] for e in envs]
+                first = vals[0]
+                if all(type(v) is type(first) and v == first for v in vals[1:]):
+                    merged[k] = first
+            continue
+        tainted_entries = []
+        clean_count = 0
+        for e in envs:
+            if k in e:
+                tr, kd = e[k]
+                if tr is not None and kd:
+                    tainted_entries.append((tr, kd))
+                else:
+                    clean_count += 1
+        if tainted_entries:
+            merged[k] = _merge_taint(tainted_entries)
+        elif clean_count == len(envs):
+            merged[k] = EXPLICIT_CLEAN
+    return merged
+
+
+def _block_exits(stmts):
+    for s in stmts:
+        if isinstance(s, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            return True
+        if isinstance(s, ast.If) and s.body and s.orelse:
+            if _block_exits(s.body) and _block_exits(s.orelse):
+                return True
+    return False
 
 
 def _call_arg_for_param(node, param_idx, param_name):
@@ -237,75 +435,336 @@ def _lookup_summaries(cname, summaries):
     return summaries.get(tail, [])
 
 
-def _expr_taint(expr, env, return_summaries=None):
+def _bind_lambda_env(lam_node, call_node, env, return_summaries, lambdas, aliases=None):
+    lam_env = dict(env)
+    pos_args = lam_node.args.posonlyargs + lam_node.args.args
+    for idx, arg in enumerate(pos_args):
+        if idx < len(call_node.args):
+            tr, kd = _expr_taint(call_node.args[idx], env, return_summaries, lambdas, aliases)
+            if tr and kd:
+                lam_env[arg.arg] = (tr + [f"lambda arg '{arg.arg}' (L{call_node.lineno})"], kd)
+            else:
+                lam_env.pop(arg.arg, None)
+        else:
+            kw_val = _kwarg(call_node, arg.arg)
+            if kw_val is not None:
+                tr, kd = _expr_taint(kw_val, env, return_summaries, lambdas, aliases)
+                if tr and kd:
+                    lam_env[arg.arg] = (tr + [f"lambda arg '{arg.arg}' (L{call_node.lineno})"], kd)
+                else:
+                    lam_env.pop(arg.arg, None)
+            else:
+                lam_env.pop(arg.arg, None)
+    for arg in lam_node.args.kwonlyargs:
+        kw_val = _kwarg(call_node, arg.arg)
+        if kw_val is not None:
+            tr, kd = _expr_taint(kw_val, env, return_summaries, lambdas, aliases)
+            if tr and kd:
+                lam_env[arg.arg] = (tr + [f"lambda arg '{arg.arg}' (L{call_node.lineno})"], kd)
+            else:
+                lam_env.pop(arg.arg, None)
+        else:
+            lam_env.pop(arg.arg, None)
+    if lam_node.args.vararg is not None:
+        extra = call_node.args[len(pos_args):]
+        tr, kd = _merge_taint([_expr_taint(a, env, return_summaries, lambdas, aliases) for a in extra])
+        if tr and kd:
+            lam_env[lam_node.args.vararg.arg] = (tr + [f"lambda arg '*{lam_node.args.vararg.arg}' (L{call_node.lineno})"], kd)
+        else:
+            lam_env.pop(lam_node.args.vararg.arg, None)
+    if lam_node.args.kwarg is not None:
+        tr, kd = _merge_taint([_expr_taint(kw.value, env, return_summaries, lambdas, aliases) for kw in call_node.keywords])
+        if tr and kd:
+            lam_env[lam_node.args.kwarg.arg] = (tr + [f"lambda arg '**{lam_node.args.kwarg.arg}' (L{call_node.lineno})"], kd)
+        else:
+            lam_env.pop(lam_node.args.kwarg.arg, None)
+    return lam_env
+
+
+def _bind_comprehension_env(generators, env, return_summaries, lambdas, aliases=None):
+    comp_env = dict(env)
+    for gen in generators:
+        tr, kd = _expr_taint(gen.iter, comp_env, return_summaries, lambdas, aliases)
+        _assign_target(gen.target, None, tr, kd, comp_env, lambdas, getattr(gen.target, "lineno", 0), return_summaries, aliases)
+        for cond in gen.ifs:
+            _expr_taint(cond, comp_env, return_summaries, lambdas, aliases)
+    return comp_env
+
+
+def _eval_const_expr(expr, env, depth=0):
+    """Pure-AST constant folder for simple immutable scalar/boolean expressions."""
+    if expr is None or depth > 12:
+        return False, None
+    if isinstance(expr, ast.Constant):
+        if isinstance(expr.value, (int, float, bool, str, type(None))):
+            return True, expr.value
+        return False, None
+    if isinstance(expr, ast.Name):
+        ck = f"__const__:{expr.id}"
+        if env and ck in env:
+            return True, env[ck]
+        return False, None
+    if isinstance(expr, ast.UnaryOp):
+        ok, v = _eval_const_expr(expr.operand, env, depth + 1)
+        if not ok:
+            return False, None
+        if isinstance(expr.op, ast.Not):
+            return True, not v
+        if isinstance(expr.op, ast.USub) and isinstance(v, (int, float)) and not isinstance(v, bool):
+            return True, -v
+        if isinstance(expr.op, ast.UAdd) and isinstance(v, (int, float)) and not isinstance(v, bool):
+            return True, +v
+        return False, None
+    if isinstance(expr, ast.BinOp):
+        ok1, a = _eval_const_expr(expr.left, env, depth + 1)
+        ok2, b = _eval_const_expr(expr.right, env, depth + 1)
+        if not (ok1 and ok2):
+            return False, None
+        try:
+            if isinstance(expr.op, ast.Add) and ((isinstance(a, (int, float)) and isinstance(b, (int, float))) or (isinstance(a, str) and isinstance(b, str))):
+                return True, a + b
+            if isinstance(expr.op, ast.Sub) and isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                return True, a - b
+            if isinstance(expr.op, ast.Mult) and isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                return True, a * b
+            if isinstance(expr.op, ast.FloorDiv) and isinstance(a, (int, float)) and isinstance(b, (int, float)) and b != 0:
+                return True, a // b
+            if isinstance(expr.op, ast.Mod) and isinstance(a, (int, float)) and isinstance(b, (int, float)) and b != 0:
+                return True, a % b
+        except (TypeError, ZeroDivisionError, OverflowError):
+            return False, None
+        return False, None
+    if isinstance(expr, ast.BoolOp):
+        is_and = isinstance(expr.op, ast.And)
+        last = None
+        for val in expr.values:
+            ok, v = _eval_const_expr(val, env, depth + 1)
+            if not ok:
+                return False, None
+            last = v
+            if is_and and not v:
+                return True, v
+            if not is_and and v:
+                return True, v
+        return True, last
+    if isinstance(expr, ast.Compare):
+        ok, left = _eval_const_expr(expr.left, env, depth + 1)
+        if not ok:
+            return False, None
+        cur = left
+        for op, comp in zip(expr.ops, expr.comparators):
+            ok_r, right = _eval_const_expr(comp, env, depth + 1)
+            if not ok_r:
+                return False, None
+            try:
+                if isinstance(op, ast.Eq):
+                    res = cur == right
+                elif isinstance(op, ast.NotEq):
+                    res = cur != right
+                elif isinstance(op, ast.Lt):
+                    res = cur < right
+                elif isinstance(op, ast.LtE):
+                    res = cur <= right
+                elif isinstance(op, ast.Gt):
+                    res = cur > right
+                elif isinstance(op, ast.GtE):
+                    res = cur >= right
+                elif isinstance(op, ast.In) and isinstance(right, str) and isinstance(cur, str):
+                    res = cur in right
+                elif isinstance(op, ast.NotIn) and isinstance(right, str) and isinstance(cur, str):
+                    res = cur not in right
+                elif isinstance(op, ast.Is):
+                    res = cur is right
+                elif isinstance(op, ast.IsNot):
+                    res = cur is not right
+                else:
+                    return False, None
+            except TypeError:
+                return False, None
+            if not res:
+                return True, False
+            cur = right
+        return True, True
+    return False, None
+
+
+def _expr_taint(expr, env, return_summaries=None, lambdas=None, aliases=None):
     if expr is None or isinstance(expr, ast.Constant):
         return None, frozenset()
 
-    req_src = _is_request_source(expr)
+    req_src, req_kinds = _is_request_source(expr)
     if req_src:
-        return [req_src], ALL_KINDS
+        return [req_src], req_kinds
+
+    if isinstance(expr, ast.NamedExpr):
+        tr, kd = _expr_taint(expr.value, env, return_summaries, lambdas, aliases)
+        if isinstance(expr.target, ast.Name):
+            if tr and kd:
+                env[expr.target.id] = (tr + [f"var '{expr.target.id}' (L{expr.lineno})"], kd)
+            else:
+                env.pop(expr.target.id, None)
+        return tr, kd
 
     if isinstance(expr, ast.Name):
         return env.get(expr.id, (None, frozenset()))
 
     if isinstance(expr, ast.JoinedStr):
-        parts = [_expr_taint(v.value, env, return_summaries) for v in expr.values if isinstance(v, ast.FormattedValue)]
+        parts = [_expr_taint(v.value, env, return_summaries, lambdas, aliases) for v in expr.values if isinstance(v, ast.FormattedValue)]
         return _merge_taint(parts)
 
     if isinstance(expr, ast.BinOp):
         return _merge_taint([
-            _expr_taint(expr.left, env, return_summaries),
-            _expr_taint(expr.right, env, return_summaries),
+            _expr_taint(expr.left, env, return_summaries, lambdas, aliases),
+            _expr_taint(expr.right, env, return_summaries, lambdas, aliases),
         ])
 
+    if isinstance(expr, ast.BoolOp):
+        return _merge_taint([_expr_taint(v, env, return_summaries, lambdas, aliases) for v in expr.values])
+
+    if isinstance(expr, ast.UnaryOp):
+        return _expr_taint(expr.operand, env, return_summaries, lambdas, aliases)
+
     if isinstance(expr, ast.Subscript):
-        return _expr_taint(expr.value, env, return_summaries)
+        base = _attr_key(expr.value)
+        skey = _const_slice_key(expr.slice)
+        if base is not None and skey is not None:
+            item_key = f"{base}[{skey!r}]"
+            if item_key in env:
+                return env[item_key]
+        return _expr_taint(expr.value, env, return_summaries, lambdas, aliases)
 
     if isinstance(expr, ast.Attribute):
-        trace, kinds = _expr_taint(expr.value, env, return_summaries)
+        akey = _attr_key(expr)
+        if akey and akey in env:
+            return env[akey]
+        trace, kinds = _expr_taint(expr.value, env, return_summaries, lambdas, aliases)
         if trace and expr.attr == "name":
             return trace, kinds - {"path"}
         return trace, kinds
 
     if isinstance(expr, ast.IfExp):
+        _expr_taint(expr.test, env, return_summaries, lambdas, aliases)
+        ok, cval = _eval_const_expr(expr.test, env)
+        if ok:
+            branch = expr.body if bool(cval) else expr.orelse
+            return _expr_taint(branch, env, return_summaries, lambdas, aliases)
         return _merge_taint([
-            _expr_taint(expr.body, env, return_summaries),
-            _expr_taint(expr.orelse, env, return_summaries),
+            _expr_taint(expr.body, env, return_summaries, lambdas, aliases),
+            _expr_taint(expr.orelse, env, return_summaries, lambdas, aliases),
         ])
 
     if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-        return _merge_taint([_expr_taint(e, env, return_summaries) for e in expr.elts])
+        return _merge_taint([_expr_taint(e, env, return_summaries, lambdas, aliases) for e in expr.elts])
+
+    if isinstance(expr, ast.Dict):
+        items = []
+        for k, v in zip(expr.keys, expr.values):
+            if k is not None:
+                items.append(_expr_taint(k, env, return_summaries, lambdas, aliases))
+            items.append(_expr_taint(v, env, return_summaries, lambdas, aliases))
+        return _merge_taint(items)
+
+    if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+        comp_env = _bind_comprehension_env(expr.generators, env, return_summaries, lambdas, aliases)
+        return _expr_taint(expr.elt, comp_env, return_summaries, lambdas, aliases)
+
+    if isinstance(expr, ast.DictComp):
+        comp_env = _bind_comprehension_env(expr.generators, env, return_summaries, lambdas, aliases)
+        return _merge_taint([
+            _expr_taint(expr.key, comp_env, return_summaries, lambdas, aliases),
+            _expr_taint(expr.value, comp_env, return_summaries, lambdas, aliases),
+        ])
+
+    if isinstance(expr, ast.Starred):
+        return _expr_taint(expr.value, env, return_summaries, lambdas, aliases)
+
+    if isinstance(expr, ast.Await):
+        return _expr_taint(expr.value, env, return_summaries, lambdas, aliases)
 
     if isinstance(expr, ast.Call):
-        name = _call_name(expr)
-        if name in FULL_SANITIZERS:
+        if isinstance(expr.func, ast.Lambda):
+            lam_env = _bind_lambda_env(expr.func, expr, env, return_summaries, lambdas, aliases)
+            return _expr_taint(expr.func.body, lam_env, return_summaries, lambdas, aliases)
+
+        raw_name = _call_name(expr)
+        name = resolve_call_name(raw_name, aliases) if aliases else raw_name
+        if name in FULL_SANITIZERS or raw_name in FULL_SANITIZERS:
             return None, frozenset()
 
-        # Check cross-function return taint summaries first (preserves sanitizer awareness across helpers)
-        ret_entries = _lookup_summaries(name, return_summaries)
+        if lambdas and raw_name in lambdas:
+            lam_env = _bind_lambda_env(lambdas[raw_name], expr, env, return_summaries, lambdas, aliases)
+            return _expr_taint(lambdas[raw_name].body, lam_env, return_summaries, lambdas, aliases)
+
+        # getattr(obj, "attr", default) dynamic attribute lookup
+        if raw_name == "getattr" and len(expr.args) >= 2:
+            base = _attr_key(expr.args[0])
+            attr_name = _const_slice_key(expr.args[1])
+            if base and isinstance(attr_name, str):
+                if base == "cls":
+                    base = "self"
+                akey = f"{base}.{attr_name}"
+                if akey in env:
+                    items = [env[akey]]
+                    if len(expr.args) >= 3:
+                        items.append(_expr_taint(expr.args[2], env, return_summaries, lambdas, aliases))
+                    return _merge_taint(items)
+
+        # dict.get("known_key", default) precision lookup
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "get" and expr.args:
+            base = _attr_key(expr.func.value)
+            skey = _const_slice_key(expr.args[0])
+            if base is not None and skey is not None:
+                item_key = f"{base}[{skey!r}]"
+                if item_key in env:
+                    items = [env[item_key]]
+                    if len(expr.args) > 1:
+                        items.append(_expr_taint(expr.args[1], env, return_summaries, lambdas, aliases))
+                    return _merge_taint(items)
+
+        # map(lambda x: ..., iterable)
+        if raw_name == "map" and len(expr.args) >= 2:
+            fn_arg, iter_arg = expr.args[0], expr.args[1]
+            it_tr, it_kd = _expr_taint(iter_arg, env, return_summaries, lambdas, aliases)
+            if isinstance(fn_arg, ast.Lambda) and fn_arg.args.args:
+                lam_env = dict(env)
+                p0 = fn_arg.args.args[0].arg
+                if it_tr and it_kd:
+                    lam_env[p0] = (it_tr + [f"lambda arg '{p0}' (L{expr.lineno})"], it_kd)
+                else:
+                    lam_env.pop(p0, None)
+                return _expr_taint(fn_arg.body, lam_env, return_summaries, lambdas, aliases)
+            return it_tr, it_kd
+
+        # Cross-function return taint summaries
+        ret_entries = _lookup_summaries(name, return_summaries) or _lookup_summaries(raw_name, return_summaries)
         if ret_entries:
             ret_taints = []
             for p_idx, p_name, r_kinds in ret_entries:
                 arg = _call_arg_for_param(expr, p_idx, p_name)
                 if arg is not None:
-                    tr, kd = _expr_taint(arg, env, return_summaries)
+                    tr, kd = _expr_taint(arg, env, return_summaries, lambdas, aliases)
                     if tr and (kd & r_kinds):
-                        ret_taints.append((tr + [f"{name}() (L{expr.lineno})"], kd & r_kinds))
+                        ret_taints.append((tr + [f"{raw_name}() (L{expr.lineno})"], kd & r_kinds))
             merged_tr, merged_kd = _merge_taint(ret_taints)
             if merged_tr:
                 return merged_tr, merged_kd
             return None, frozenset()
 
-        arg_taints = [_expr_taint(a, env, return_summaries) for a in expr.args]
-        arg_taints += [_expr_taint(kw.value, env, return_summaries) for kw in expr.keywords]
+        arg_taints = [_expr_taint(a, env, return_summaries, lambdas, aliases) for a in expr.args]
+        arg_taints += [_expr_taint(kw.value, env, return_summaries, lambdas, aliases) for kw in expr.keywords]
         if isinstance(expr.func, ast.Attribute):
-            arg_taints.append(_expr_taint(expr.func.value, env, return_summaries))
+            arg_taints.append(_expr_taint(expr.func.value, env, return_summaries, lambdas, aliases))
 
         trace, kinds = _merge_taint(arg_taints)
         if not trace:
             return None, frozenset()
 
-        cleared = KIND_SANITIZERS.get(name)
+        cleared = KIND_SANITIZERS.get(name) or KIND_SANITIZERS.get(raw_name)
+        if not cleared and isinstance(expr.func, ast.Attribute):
+            if expr.func.attr in ("glob", "rglob", "iterdir"):
+                cleared = "path"
+            elif expr.func.attr in ("escape_for_html", "escape_html"):
+                cleared = "html"
         if cleared:
             kinds = kinds - {cleared}
             if not kinds:
@@ -327,32 +786,69 @@ def _guarded_path_vars(test_node):
             cname = _call_name(node)
             if any(cname == g or cname.endswith("." + g) for g in PATH_GUARD_FUNCS):
                 has_guard = True
+        elif isinstance(node, ast.Compare):
+            if (
+                isinstance(node.left, ast.Constant)
+                and isinstance(node.left.value, str)
+                and node.left.value in ("..", "../", "..\\")
+                and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops)
+            ):
+                has_guard = True
     if has_guard:
         for node in ast.walk(test_node):
             if isinstance(node, ast.Name):
                 names.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                ak = _attr_key(node)
+                if ak:
+                    names.add(ak)
     return names
 
 
-def _is_path_composed_or_external(expr, trace):
-    # External/HTTP sources are always untrusted even without path joining
+def _guarded_url_vars(test_node, env):
+    """Identify URL variables validated via parsed.netloc / parsed.hostname allowlist checks."""
+    names = set()
+    for node in ast.walk(test_node):
+        if isinstance(node, ast.Attribute) and node.attr in ("netloc", "hostname", "host"):
+            base = _attr_key(node.value)
+            if base:
+                names.add(base)
+                src = env.get(f"__url_src__:{base}")
+                if src:
+                    names.add(src)
+    return names
+
+
+def _is_path_composed_or_external(expr, trace, env=None, return_summaries=None, lambdas=None, aliases=None):
     if trace and not trace[0].startswith("param '"):
         return True
-    # Multi-step path composition (os.path.join, Path / x, f-string, +, %, .format, or derived var)
+    # Joining a hardcoded literal filename onto a base-dir param (e.g. os.path.join(work_dir, "manifest.json")
+    # or (workspace / "config.json")) is NOT path traversal unless an appended segment is tainted.
+    if env is not None and isinstance(expr, ast.Call):
+        cname = _call_name(expr, aliases)
+        if cname in ("os.path.join", "posixpath.join", "ntpath.join") and len(expr.args) >= 2:
+            sub_tainted = any(
+                "path" in _expr_taint(a, env, return_summaries, lambdas, aliases)[1]
+                for a in expr.args[1:]
+            )
+            return sub_tainted
+    if env is not None and isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+        _, right_kd = _expr_taint(expr.right, env, return_summaries, lambdas, aliases)
+        if "path" not in right_kd:
+            return False
+        return True
     if len(trace) >= 2:
-        # Check if the expression itself or earlier assignment composed a path (not just abspath/expanduser of a direct file-reader arg)
         return True
     if isinstance(expr, (ast.JoinedStr, ast.BinOp)):
         return True
     if isinstance(expr, ast.Call):
-        cname = _call_name(expr)
+        cname = _call_name(expr, aliases)
         if cname in ("os.path.join", "posixpath.join", "ntpath.join") or cname.endswith(".format"):
             return True
     return False
 
 
 def _is_direct_path_passthrough(stmt_value):
-    # `path = os.path.abspath(os.path.expanduser(path))` isn't joining onto a base directory
     if isinstance(stmt_value, ast.Call):
         cname = _call_name(stmt_value)
         if cname in ("os.path.abspath", "os.path.expanduser", "os.path.normpath", "os.path.realpath", "str"):
@@ -360,10 +856,353 @@ def _is_direct_path_passthrough(stmt_value):
     return False
 
 
-def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, return_summaries=None, safe_xml_aliases=None):
-    name = _call_name(node)
-    if not name:
+def _strip_cross_prefix(cause):
+    prefix = "Cross-function dataflow: "
+    while cause.startswith(prefix):
+        cause = cause[len(prefix):]
+    return cause
+
+
+def _handle_container_mutation(call_node, env, return_summaries=None, lambdas=None, aliases=None):
+    # Handle setattr(obj, "attr", val) dynamic attribute writes
+    if isinstance(call_node.func, ast.Name) and call_node.func.id == "setattr" and len(call_node.args) >= 3:
+        base = _attr_key(call_node.args[0])
+        attr_name = _const_slice_key(call_node.args[1])
+        if base and isinstance(attr_name, str):
+            if base == "cls":
+                base = "self"
+            akey = f"{base}.{attr_name}"
+            tr, kd = _expr_taint(call_node.args[2], env, return_summaries, lambdas, aliases)
+            if tr and kd:
+                env[akey] = (tr + [f"attr '{akey}' (L{call_node.lineno})"], kd)
+            else:
+                env.pop(akey, None)
         return
+    if not isinstance(call_node.func, ast.Attribute):
+        return
+    attr = call_node.func.attr
+    if attr not in ("append", "extend", "insert", "add", "update", "setdefault", "set", "put", "clear"):
+        return
+    base = _attr_key(call_node.func.value)
+    if not base:
+        return
+    if attr == "clear":
+        env.pop(base, None)
+        for k in [k for k in env if k.startswith(base + "[")]:
+            env.pop(k, None)
+        return
+    if attr == "insert":
+        val_nodes = [call_node.args[1]] if len(call_node.args) >= 2 else []
+    elif attr == "setdefault":
+        val_nodes = [call_node.args[1]] if len(call_node.args) >= 2 else []
+    else:
+        val_nodes = list(call_node.args) + [kw.value for kw in call_node.keywords]
+    taints = [_expr_taint(v, env, return_summaries, lambdas, aliases) for v in val_nodes]
+    tr, kd = _merge_taint(taints)
+    if tr and kd:
+        existing = env.get(base, EXPLICIT_CLEAN)
+        merged_tr, merged_kd = _merge_taint([existing, (tr + [f"{base}.{attr}() (L{call_node.lineno})"], kd)])
+        env[base] = (merged_tr, merged_kd)
+        if attr == "setdefault" and call_node.args:
+            skey = _const_slice_key(call_node.args[0])
+            if skey is not None:
+                env[f"{base}[{skey!r}]"] = (tr + [f"{base}[{skey!r}] (L{call_node.lineno})"], kd)
+        elif attr == "update":
+            for k in [k for k, v in env.items() if k.startswith(base + "[") and v == EXPLICIT_CLEAN]:
+                env.pop(k, None)
+
+
+def _clear_dict_subkeys(base, env):
+    prefix = base + "["
+    for k in [k for k in env if k.startswith(prefix)]:
+        env.pop(k, None)
+
+
+def _assign_dict_literal(base, dict_node, env, lineno, return_summaries=None, lambdas=None, aliases=None):
+    _clear_dict_subkeys(base, env)
+    all_taints = []
+    for k_node, v_node in zip(dict_node.keys, dict_node.values):
+        v_tr, v_kd = _expr_taint(v_node, env, return_summaries, lambdas, aliases)
+        k_tr, k_kd = _expr_taint(k_node, env, return_summaries, lambdas, aliases) if k_node is not None else EXPLICIT_CLEAN
+        if v_tr and v_kd:
+            all_taints.append((v_tr, v_kd))
+        if k_tr and k_kd:
+            all_taints.append((k_tr, k_kd))
+        if k_node is None:
+            if v_tr and v_kd:
+                for ek in [k for k, v in env.items() if k.startswith(base + "[") and v == EXPLICIT_CLEAN]:
+                    env.pop(ek, None)
+            continue
+        skey = _const_slice_key(k_node)
+        if skey is not None:
+            item_key = f"{base}[{skey!r}]"
+            if v_tr and v_kd:
+                env[item_key] = (v_tr + [f"item '{item_key}' (L{lineno})"], v_kd)
+            else:
+                env[item_key] = EXPLICIT_CLEAN
+    merged_tr, merged_kd = _merge_taint(all_taints)
+    if merged_tr and merged_kd:
+        env[base] = (merged_tr + [f"var '{base}' (L{lineno})"], merged_kd)
+    else:
+        env.pop(base, None)
+
+
+SHELL_BINARIES = {"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
+SHELL_EXEC_FLAGS = {"-c", "-lc", "/c", "/C", "-command", "-encodedcommand"}
+
+
+def _shell_flag_cmd_arg(cmd_arg):
+    if isinstance(cmd_arg, (ast.List, ast.Tuple)) and len(cmd_arg.elts) >= 3:
+        e0, e1 = cmd_arg.elts[0], cmd_arg.elts[1]
+        if isinstance(e0, ast.Constant) and isinstance(e0.value, str) and isinstance(e1, ast.Constant) and isinstance(e1.value, str):
+            base_bin = os.path.basename(e0.value.replace("\\", "/")).lower()
+            if base_bin in SHELL_BINARIES and e1.value.lower() in SHELL_EXEC_FLAGS:
+                return cmd_arg.elts[2]
+    return None
+
+
+def _record_value_metadata(var_key, value_node, env, aliases=None):
+    env.pop(f"__type__:{var_key}", None)
+    env.pop(f"__partial__:{var_key}", None)
+    env.pop(f"__url_src__:{var_key}", None)
+    env.pop(f"__const__:{var_key}", None)
+    if value_node is None:
+        return
+    ok, cval = _eval_const_expr(value_node, env)
+    if ok and isinstance(cval, (int, float, bool, str)):
+        env[f"__const__:{var_key}"] = cval
+        return
+    if not isinstance(value_node, ast.Call):
+        return
+    raw_ctor = _call_name(value_node)
+    if not raw_ctor:
+        return
+    ctor = resolve_call_name(raw_ctor, aliases) if aliases else raw_ctor
+    if ctor in ("urllib.parse.urlparse", "urlparse", "urllib.parse.urlsplit", "urlsplit") and value_node.args:
+        src_key = _attr_key(value_node.args[0])
+        if src_key:
+            env[f"__url_src__:{var_key}"] = src_key
+        return
+    if ctor in ("functools.partial", "partial") and value_node.args:
+        env[f"__partial__:{var_key}"] = (value_node.args[0], list(value_node.args[1:]), list(value_node.keywords))
+        return
+    tail = ctor.rsplit(".", 1)[-1]
+    if tail and tail[0].isupper():
+        env[f"__type__:{var_key}"] = ctor
+
+
+def _assign_target(target, value_node, trace, kinds, env, lambdas, lineno, return_summaries=None, aliases=None):
+    if isinstance(target, ast.Starred):
+        _assign_target(target.value, None, trace, kinds, env, lambdas, lineno, return_summaries, aliases)
+        return
+
+    if isinstance(target, (ast.Tuple, ast.List)):
+        has_starred = any(isinstance(el, ast.Starred) for el in target.elts)
+        if (
+            not has_starred
+            and isinstance(value_node, (ast.Tuple, ast.List))
+            and len(value_node.elts) == len(target.elts)
+        ):
+            evaluated = [
+                (t_el, v_el) + _expr_taint(v_el, env, return_summaries, lambdas, aliases)
+                for t_el, v_el in zip(target.elts, value_node.elts)
+            ]
+            for t_el, v_el, el_tr, el_kd in evaluated:
+                _assign_target(t_el, v_el, el_tr, el_kd, env, lambdas, lineno, return_summaries, aliases)
+        else:
+            for t_el in target.elts:
+                _assign_target(t_el, None, trace, kinds, env, lambdas, lineno, return_summaries, aliases)
+        return
+
+    if isinstance(target, ast.Name):
+        if isinstance(value_node, ast.Lambda):
+            if lambdas is not None:
+                lambdas[target.id] = value_node
+            env.pop(target.id, None)
+            _clear_dict_subkeys(target.id, env)
+            return
+        if lambdas is not None:
+            lambdas.pop(target.id, None)
+        _record_value_metadata(target.id, value_node, env, aliases)
+        if isinstance(value_node, ast.Dict):
+            _assign_dict_literal(target.id, value_node, env, lineno, return_summaries, lambdas, aliases)
+            return
+        _clear_dict_subkeys(target.id, env)
+        if trace and kinds:
+            if (
+                value_node is not None
+                and len(trace) == 1
+                and trace[0].startswith(f"param '{target.id}' (L")
+                and _is_direct_path_passthrough(value_node)
+            ):
+                env[target.id] = (trace, kinds)
+            else:
+                env[target.id] = (trace + [f"var '{target.id}' (L{lineno})"], kinds)
+        else:
+            env.pop(target.id, None)
+        return
+
+    if isinstance(target, ast.Attribute):
+        akey = _attr_key(target)
+        if not akey:
+            return
+        if isinstance(value_node, ast.Lambda):
+            if lambdas is not None:
+                lambdas[akey] = value_node
+            env.pop(akey, None)
+            return
+        if lambdas is not None:
+            lambdas.pop(akey, None)
+        _record_value_metadata(akey, value_node, env, aliases)
+        if isinstance(value_node, ast.Dict):
+            _assign_dict_literal(akey, value_node, env, lineno, return_summaries, lambdas, aliases)
+            return
+        _clear_dict_subkeys(akey, env)
+        if trace and kinds:
+            env[akey] = (trace + [f"attr '{akey}' (L{lineno})"], kinds)
+        else:
+            env.pop(akey, None)
+        return
+
+    if isinstance(target, ast.Subscript):
+        # Support both direct d["k"] = val AND nested d["a"]["b"] = val / arr[0][0] = val
+        is_nested = isinstance(target.value, ast.Subscript)
+        cur = target.value
+        while isinstance(cur, ast.Subscript):
+            cur = cur.value
+        base = _attr_key(cur)
+        if not base:
+            return
+        if not is_nested:
+            skey = _const_slice_key(target.slice)
+            if skey is not None:
+                item_key = f"{base}[{skey!r}]"
+                if trace and kinds:
+                    env[item_key] = (trace + [f"item '{item_key}' (L{lineno})"], kinds)
+                    existing = env.get(base, EXPLICIT_CLEAN)
+                    env[base] = _merge_taint([existing, env[item_key]])
+                else:
+                    env[item_key] = EXPLICIT_CLEAN
+                return
+        if trace and kinds:
+            existing = env.get(base, EXPLICIT_CLEAN)
+            env[base] = _merge_taint([existing, (trace + [f"item '{base}[*]' (L{lineno})"], kinds)])
+            for k in [k for k, v in env.items() if k.startswith(base + "[") and v == EXPLICIT_CLEAN]:
+                env.pop(k, None)
+
+
+def _check_sink_call(
+    node,
+    env,
+    rel_path,
+    lines,
+    findings,
+    sink_summaries=None,
+    return_summaries=None,
+    safe_xml_aliases=None,
+    lambdas=None,
+    current_func=None,
+    building_summaries=False,
+    aliases=None,
+):
+    # Immediate lambda call: (lambda c: os.system(c))(user_input)
+    if isinstance(node.func, ast.Lambda):
+        lam_env = _bind_lambda_env(node.func, node, env, return_summaries, lambdas, aliases)
+        for child in ast.walk(node.func.body):
+            if isinstance(child, ast.Call):
+                _check_sink_call(
+                    child, lam_env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, safe_xml_aliases,
+                    lambdas, current_func, building_summaries, aliases,
+                )
+        return
+
+    raw_name = _call_name(node)
+    if not raw_name:
+        return
+    name = resolve_call_name(raw_name, aliases) if aliases else raw_name
+
+    # Resolve functools.partial(sink, ...) calls into synthetic calls
+    partial_key = f"__partial__:{raw_name}"
+    if partial_key in env:
+        p_func, p_args, p_kws = env[partial_key]
+        syn_call = ast.Call(func=p_func, args=list(p_args) + list(node.args), keywords=list(p_kws) + list(node.keywords))
+        syn_call.lineno = node.lineno
+        syn_call.col_offset = node.col_offset
+        _check_sink_call(
+            syn_call, env, rel_path, lines, findings,
+            sink_summaries, return_summaries, safe_xml_aliases,
+            lambdas, current_func, building_summaries, aliases,
+        )
+        return
+
+    # Resolve typed instance method calls (e.g. s = requests.Session(); s.get() -> requests.Session.get)
+    typed_name = None
+    if isinstance(node.func, ast.Attribute):
+        recv_key = _attr_key(node.func.value)
+        if recv_key and f"__type__:{recv_key}" in env:
+            cls_type = env[f"__type__:{recv_key}"]
+            typed_name = f"{cls_type}.{node.func.attr}"
+            name = typed_name
+        elif isinstance(node.func.value, ast.Call):
+            ctor_raw = _call_name(node.func.value)
+            ctor = resolve_call_name(ctor_raw, aliases) if aliases else ctor_raw
+            tail = ctor.rsplit(".", 1)[-1] if ctor else ""
+            if tail and tail[0].isupper():
+                typed_name = f"{ctor}.{node.func.attr}"
+                name = typed_name
+
+    # Local lambda invocation: run = lambda c: os.system(c); run(user_input)
+    if lambdas and raw_name in lambdas:
+        lam_node = lambdas[raw_name]
+        lam_env = _bind_lambda_env(lam_node, node, env, return_summaries, lambdas, aliases)
+        for child in ast.walk(lam_node.body):
+            if isinstance(child, ast.Call):
+                _check_sink_call(
+                    child, lam_env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, safe_xml_aliases,
+                    lambdas, current_func, building_summaries, aliases,
+                )
+        return
+
+    # map(fn, tainted) where fn is a lambda or dangerous sink
+    if raw_name == "map" and len(node.args) >= 2:
+        fn_arg, iter_arg = node.args[0], node.args[1]
+        it_tr, it_kd = _expr_taint(iter_arg, env, return_summaries, lambdas, aliases)
+        if it_tr and it_kd:
+            if isinstance(fn_arg, ast.Lambda) and fn_arg.args.args:
+                lam_env = dict(env)
+                p0 = fn_arg.args.args[0].arg
+                lam_env[p0] = (it_tr + [f"lambda arg '{p0}' (L{node.lineno})"], it_kd)
+                for child in ast.walk(fn_arg.body):
+                    if isinstance(child, ast.Call):
+                        _check_sink_call(
+                            child, lam_env, rel_path, lines, findings,
+                            sink_summaries, return_summaries, safe_xml_aliases,
+                            lambdas, current_func, building_summaries, aliases,
+                        )
+                return
+            fn_name = resolve_call_name(_attr_key(fn_arg) or "", aliases)
+            if fn_name in ("eval", "exec") and "code" in it_kd:
+                cwe, vector, score = rule_metadata("code-exec")
+                code = lines[node.lineno - 1].strip() if 1 <= node.lineno <= len(lines) else ""
+                full_trace = " -> ".join(it_tr + [f"map({fn_name}) (L{node.lineno})"])
+                findings.append(TaintFinding(
+                    "code-exec", cwe, vector, rel_path, node.lineno, code, score, full_trace,
+                    f"Tainted iterable mapped directly into dynamic code execution sink {fn_name}",
+                    "Never map untrusted data into eval/exec; use ast.literal_eval() or an explicit parser",
+                ))
+                return
+            if fn_name in ("os.system", "os.popen") and "shell" in it_kd:
+                cwe, vector, score = rule_metadata("os-shell-exec")
+                code = lines[node.lineno - 1].strip() if 1 <= node.lineno <= len(lines) else ""
+                full_trace = " -> ".join(it_tr + [f"map({fn_name}) (L{node.lineno})"])
+                findings.append(TaintFinding(
+                    "os-shell-exec", cwe, vector, rel_path, node.lineno, code, score, full_trace,
+                    f"Tainted iterable mapped directly into shell sink {fn_name}",
+                    "Use subprocess.run([...], shell=False) with an argument list instead of shell strings",
+                ))
+                return
 
     def record(rule, trace, sink_label, cause, fix):
         cwe, vector, score = rule_metadata(rule)
@@ -371,24 +1210,31 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
         full_trace = " -> ".join(trace + [f"{sink_label} (L{node.lineno})"])
         findings.append(TaintFinding(rule, cwe, vector, rel_path, node.lineno, code, score, full_trace, cause, fix))
 
-    # 1. Path traversal (CWE-22): open(), send_file(), Path(tainted).read_text()/open()
-    if name in ("open", "io.open", "flask.send_file", "send_file", "shutil.copy", "shutil.copyfile") and node.args:
-        trace, kinds = _expr_taint(node.args[0], env, return_summaries)
-        if trace and "path" in kinds and (
-            name in ("flask.send_file", "send_file") or _is_path_composed_or_external(node.args[0], trace)
-        ):
-            record(
-                "path-traversal",
-                trace,
-                f"{name}()",
-                f"Tainted path reaches {name}() without containment/basename sanitization",
-                "Resolve with Path.resolve() and verify path.is_relative_to(base_dir) or use os.path.basename()",
-            )
-            return
+    # 1. Path traversal (CWE-22): open(), codecs.open(), send_file(), file copy/delete/move, Path(tainted).read_text()/open()
+    if name in (
+        "open", "io.open", "codecs.open", "flask.send_file", "send_file",
+        "shutil.copy", "shutil.copyfile", "shutil.rmtree", "shutil.move",
+        "os.remove", "os.unlink", "os.rmdir", "os.replace",
+    ):
+        path_arg = _arg_or_kw(node, 0, "file", "path", "path_or_file", "filename_or_fp", "src")
+        if path_arg is not None:
+            trace, kinds = _expr_taint(path_arg, env, return_summaries, lambdas, aliases)
+            if trace and "path" in kinds and (
+                name in ("flask.send_file", "send_file")
+                or _is_path_composed_or_external(path_arg, trace, env, return_summaries, lambdas, aliases)
+            ):
+                record(
+                    "path-traversal",
+                    trace,
+                    f"{name}()",
+                    f"Tainted path reaches {name}() without containment/basename sanitization",
+                    "Resolve with Path.resolve() and verify path.is_relative_to(base_dir) or use os.path.basename()",
+                )
+                return
 
     if isinstance(node.func, ast.Attribute) and node.func.attr in ("open", "read_text", "read_bytes", "write_text", "write_bytes"):
-        trace, kinds = _expr_taint(node.func.value, env, return_summaries)
-        if trace and "path" in kinds and _is_path_composed_or_external(node.func.value, trace):
+        trace, kinds = _expr_taint(node.func.value, env, return_summaries, lambdas, aliases)
+        if trace and "path" in kinds and _is_path_composed_or_external(node.func.value, trace, env, return_summaries, lambdas, aliases):
             record(
                 "path-traversal",
                 trace,
@@ -399,33 +1245,50 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
             return
 
     # 2. OS Command Injection (CWE-78)
-    if name in ("os.system", "os.popen") and node.args:
-        trace, kinds = _expr_taint(node.args[0], env, return_summaries)
-        if trace and "shell" in kinds:
-            record(
-                "os-shell-exec",
-                trace,
-                f"{name}()",
-                f"Tainted input reaches shell command sink {name}()",
-                "Use subprocess.run([...], shell=False) with an argument list instead of shell strings",
-            )
-            return
+    if name in ("os.system", "os.popen", "asyncio.create_subprocess_shell", "asyncio.subprocess.create_subprocess_shell", "pty.spawn"):
+        cmd_arg = _arg_or_kw(node, 0, "command", "cmd")
+        if cmd_arg is not None:
+            trace, kinds = _expr_taint(cmd_arg, env, return_summaries, lambdas, aliases)
+            if trace and "shell" in kinds:
+                record(
+                    "os-shell-exec",
+                    trace,
+                    f"{name}()",
+                    f"Tainted input reaches shell command sink {name}()",
+                    "Use subprocess.run([...], shell=False) with an argument list instead of shell strings",
+                )
+                return
 
-    if name.startswith("subprocess.") and _is_const_bool(_kwarg(node, "shell"), True) and node.args:
-        trace, kinds = _expr_taint(node.args[0], env, return_summaries)
-        if trace and "shell" in kinds:
-            record(
-                "subprocess-shell",
-                trace,
-                f"{name}(shell=True)",
-                f"Tainted input reaches {name}() with shell=True",
-                "Pass arguments as a list with shell=False and avoid shell interpolation",
-            )
-            return
+    if name.startswith("subprocess."):
+        cmd_arg = _arg_or_kw(node, 0, "args")
+        if _is_const_bool(_kwarg(node, "shell"), True) and cmd_arg is not None:
+            trace, kinds = _expr_taint(cmd_arg, env, return_summaries, lambdas, aliases)
+            if trace and "shell" in kinds:
+                record(
+                    "subprocess-shell",
+                    trace,
+                    f"{name}(shell=True)",
+                    f"Tainted input reaches {name}() with shell=True",
+                    "Pass arguments as a list with shell=False and avoid shell interpolation",
+                )
+                return
+        else:
+            shell_el = _shell_flag_cmd_arg(cmd_arg)
+            if shell_el is not None:
+                trace, kinds = _expr_taint(shell_el, env, return_summaries, lambdas, aliases)
+                if trace and "shell" in kinds:
+                    record(
+                        "subprocess-shell",
+                        trace,
+                        f"{name}(['sh', '-c', ...])",
+                        f"Tainted input reaches shell -c command argument in {name}()",
+                        "Invoke the target executable directly without wrapping in sh/bash -c",
+                    )
+                    return
 
     # 3. Code Execution (CWE-94)
     if name in ("eval", "exec") and node.args:
-        trace, kinds = _expr_taint(node.args[0], env, return_summaries)
+        trace, kinds = _expr_taint(node.args[0], env, return_summaries, lambdas, aliases)
         if trace and "code" in kinds:
             record(
                 "code-exec",
@@ -441,7 +1304,7 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
         "pickle.loads", "pickle.load", "marshal.loads",
         "joblib.load", "dill.loads", "dill.load", "cloudpickle.loads", "cloudpickle.load",
     ) and node.args:
-        trace, kinds = _expr_taint(node.args[0], env, return_summaries)
+        trace, kinds = _expr_taint(node.args[0], env, return_summaries, lambdas, aliases)
         if trace and "deser" in kinds:
             record(
                 "unsafe-deserialize",
@@ -453,7 +1316,7 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
             return
 
     if name == "torch.load" and node.args and not _is_const_bool(_kwarg(node, "weights_only"), True):
-        trace, kinds = _expr_taint(node.args[0], env, return_summaries)
+        trace, kinds = _expr_taint(node.args[0], env, return_summaries, lambdas, aliases)
         if trace and "deser" in kinds:
             record(
                 "unsafe-deserialize",
@@ -464,7 +1327,8 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
             )
             return
 
-    if name in ("yaml.load", "yaml.unsafe_load") and node.args:
+    if name in ("yaml.load", "yaml.unsafe_load"):
+        yaml_arg = _arg_or_kw(node, 0, "stream")
         loader = _kwarg(node, "Loader")
         safe_loader = (
             name == "yaml.load"
@@ -472,8 +1336,8 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
             and isinstance(loader, (ast.Name, ast.Attribute))
             and getattr(loader, "attr", getattr(loader, "id", "")) in ("SafeLoader", "CSafeLoader", "BaseLoader")
         )
-        if not safe_loader:
-            trace, kinds = _expr_taint(node.args[0], env, return_summaries)
+        if yaml_arg is not None and not safe_loader:
+            trace, kinds = _expr_taint(yaml_arg, env, return_summaries, lambdas, aliases)
             if trace and "deser" in kinds:
                 record(
                     "unsafe-yaml",
@@ -485,40 +1349,51 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
                 return
 
     # 5. SQL Injection (CWE-89)
-    if name.endswith(".execute") and node.args and _looks_sql_execute(name, node.args[0]):
+    if (
+        (name.endswith((".execute", ".executemany", ".executescript", ".exec_driver_sql")) and node.args and _looks_sql_execute(name, node.args[0]))
+        or (name.endswith(".objects.raw") and node.args)
+    ):
         if _is_sqlalchemy_core_expr(node.args[0]):
             return
-        trace, kinds = _expr_taint(node.args[0], env, return_summaries)
+        trace, kinds = _expr_taint(node.args[0], env, return_summaries, lambdas, aliases)
         if trace and "sql" in kinds:
             record(
                 "sql-injection",
                 trace,
                 f"{name}()",
-                "Tainted input flows into SQL query string passed to .execute()",
+                "Tainted input flows into SQL query string passed to database execution sink",
                 "Use parameterized queries: cursor.execute('SELECT ... WHERE id = ?', (val,))",
             )
             return
 
-    # 6. SSRF (CWE-918)
-    if name in (
-        "requests.get", "requests.post", "requests.put", "requests.delete", "requests.head", "requests.request",
-        "urllib.request.urlopen", "urlopen", "httpx.get", "httpx.post", "httpx.request",
-    ) and node.args:
-        url_arg = node.args[1] if name.endswith(".request") and len(node.args) > 1 else node.args[0]
-        trace, kinds = _expr_taint(url_arg, env, return_summaries)
-        if trace and "ssrf" in kinds:
-            record(
-                "ssrf-request",
-                trace,
-                f"{name}()",
-                f"Tainted URL flows into outbound HTTP request {name}() (SSRF risk)",
-                "Allowlist schemes/hosts and block resolved private, loopback, and cloud metadata IPs",
-            )
-            return
+    # 6. SSRF (CWE-918) — includes requests.Session, httpx.Client/AsyncClient, aiohttp.ClientSession, urllib3.PoolManager
+    HTTP_CLIENT_SINKS = (
+        "requests.get", "requests.post", "requests.put", "requests.delete", "requests.head", "requests.patch", "requests.request",
+        "requests.Session.get", "requests.Session.post", "requests.Session.put", "requests.Session.delete", "requests.Session.head", "requests.Session.patch", "requests.Session.request",
+        "urllib.request.urlopen", "urlopen",
+        "httpx.get", "httpx.post", "httpx.put", "httpx.delete", "httpx.head", "httpx.patch", "httpx.request",
+        "httpx.Client.get", "httpx.Client.post", "httpx.Client.put", "httpx.Client.delete", "httpx.Client.head", "httpx.Client.patch", "httpx.Client.request",
+        "httpx.AsyncClient.get", "httpx.AsyncClient.post", "httpx.AsyncClient.put", "httpx.AsyncClient.delete", "httpx.AsyncClient.head", "httpx.AsyncClient.patch", "httpx.AsyncClient.request",
+        "aiohttp.ClientSession.get", "aiohttp.ClientSession.post", "aiohttp.ClientSession.put", "aiohttp.ClientSession.delete", "aiohttp.ClientSession.head", "aiohttp.ClientSession.patch", "aiohttp.ClientSession.request",
+        "urllib3.PoolManager.request",
+    )
+    if name in HTTP_CLIENT_SINKS:
+        url_arg = _arg_or_kw(node, 1, "url") if name.endswith(".request") else _arg_or_kw(node, 0, "url")
+        if url_arg is not None:
+            trace, kinds = _expr_taint(url_arg, env, return_summaries, lambdas, aliases)
+            if trace and "ssrf" in kinds:
+                record(
+                    "ssrf-request",
+                    trace,
+                    f"{name}()",
+                    f"Tainted URL flows into outbound HTTP request {name}() (SSRF risk)",
+                    "Allowlist schemes/hosts and block resolved private, loopback, and cloud metadata IPs",
+                )
+                return
 
     # 7. XSS / Unsafe HTML (CWE-79)
     if name in ("mark_safe", "django.utils.safestring.mark_safe", "Markup", "markupsafe.Markup") and node.args:
-        trace, kinds = _expr_taint(node.args[0], env, return_summaries)
+        trace, kinds = _expr_taint(node.args[0], env, return_summaries, lambdas, aliases)
         if trace and "html" in kinds:
             record(
                 "xss-template",
@@ -531,9 +1406,9 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
 
     # 8. XXE (CWE-611)
     if name in ("xml.etree.ElementTree.fromstring", "ET.fromstring", "xml.dom.minidom.parseString") and node.args:
-        if safe_xml_aliases and name.split(".", 1)[0] in safe_xml_aliases:
+        if safe_xml_aliases and raw_name.split(".", 1)[0] in safe_xml_aliases:
             return
-        trace, kinds = _expr_taint(node.args[0], env, return_summaries)
+        trace, kinds = _expr_taint(node.args[0], env, return_summaries, lambdas, aliases)
         if trace and "xml" in kinds:
             record(
                 "xxe-xml",
@@ -545,8 +1420,11 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
             return
 
     # 9. Server-Side Template Injection (CWE-1336)
-    if name in ("render_template_string", "flask.render_template_string", "jinja2.Template", "Template") and node.args:
-        trace, kinds = _expr_taint(node.args[0], env, return_summaries)
+    if (
+        name in ("render_template_string", "flask.render_template_string", "jinja2.Template", "Template", "jinja2.Environment.from_string", "Environment.from_string", "mako.template.Template")
+        or (name.endswith(".from_string") and any(t in name.lower() for t in ("jinja", "env", "template")))
+    ) and node.args:
+        trace, kinds = _expr_taint(node.args[0], env, return_summaries, lambdas, aliases)
         if trace and "ssti" in kinds:
             record(
                 "ssti-template",
@@ -559,7 +1437,7 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
 
     # 10. Open Redirect (CWE-601)
     if name in ("redirect", "flask.redirect", "django.shortcuts.redirect", "HttpResponseRedirect") and node.args:
-        trace, kinds = _expr_taint(node.args[0], env, return_summaries)
+        trace, kinds = _expr_taint(node.args[0], env, return_summaries, lambdas, aliases)
         if trace and "redirect" in kinds and not trace[0].startswith("param '"):
             record(
                 "open-redirect",
@@ -571,37 +1449,60 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
             return
 
     # 11. Regex Injection (CWE-1333)
-    if name in ("re.compile", "re.search", "re.match", "re.sub", "re.findall") and node.args:
-        trace, kinds = _expr_taint(node.args[0], env, return_summaries)
-        if trace and "regex" in kinds:
+    if name in ("re.compile", "re.search", "re.match", "re.sub", "re.findall"):
+        pat_arg = _arg_or_kw(node, 0, "pattern")
+        if pat_arg is not None:
+            trace, kinds = _expr_taint(pat_arg, env, return_summaries, lambdas, aliases)
+            if trace and "regex" in kinds:
+                record(
+                    "redos-regex",
+                    trace,
+                    f"{name}()",
+                    f"Tainted pattern flows into {name}() without re.escape() (regex injection / ReDoS)",
+                    "Escape untrusted pattern fragments with re.escape() before compiling or substituting",
+                )
+                return
+
+    # 11b. XPath Injection (CWE-643)
+    if (name in ("lxml.etree.XPath", "etree.XPath", "XPath") or name.endswith(".xpath")) and node.args:
+        trace, kinds = _expr_taint(node.args[0], env, return_summaries, lambdas, aliases)
+        if trace and "xpath" in kinds:
             record(
-                "redos-regex",
+                "xpath-injection",
                 trace,
                 f"{name}()",
-                f"Tainted pattern flows into {name}() without re.escape() (regex injection / ReDoS)",
-                "Escape untrusted pattern fragments with re.escape() before compiling or substituting",
+                f"Tainted input flows into XPath expression {name}() (XPath Injection)",
+                "Use parameterized XPath variables ($var) instead of interpolating untrusted input",
             )
             return
 
     # 12. Interprocedural (cross-function / cross-file) sink propagation
-    for summary in _lookup_summaries(name, sink_summaries):
+    sum_hits = _lookup_summaries(name, sink_summaries) or _lookup_summaries(raw_name, sink_summaries)
+    if not sum_hits and typed_name and "." in typed_name:
+        short_typed = ".".join(typed_name.rsplit(".", 2)[-2:])
+        sum_hits = _lookup_summaries(short_typed, sink_summaries)
+    for summary in sum_hits:
         if summary.rel_path == rel_path and summary.finding.line == node.lineno:
+            continue
+        if current_func and summary.rel_path == rel_path and summary.func_name == current_func:
             continue
         arg = _call_arg_for_param(node, summary.param_idx, summary.param_name)
         if arg is None:
             continue
-        trace, kinds = _expr_taint(arg, env, return_summaries)
+        trace, kinds = _expr_taint(arg, env, return_summaries, lambdas, aliases)
         if not trace or summary.kind not in kinds:
             continue
-        # Only propagate across call boundaries when caller introduces a real external source or distinct cross-file hop
         is_external = not trace[0].startswith("param '")
         is_cross_file = summary.rel_path != rel_path
-        if not is_external and not is_cross_file:
+        if not is_external and not is_cross_file and not building_summaries:
             continue
         sf = summary.finding
+        # Prevent cycle in summary traces
+        if f"{raw_name}() (L{node.lineno})" in sf.trace:
+            continue
         code = lines[node.lineno - 1].strip() if 1 <= node.lineno <= len(lines) else ""
         hop = f"[{summary.rel_path}] {sf.trace}" if is_cross_file else sf.trace
-        full_trace = " -> ".join(trace + [f"{name}() (L{node.lineno})", hop])
+        full_trace = " -> ".join(trace + [f"{raw_name}() (L{node.lineno})", hop])
         findings.append(
             TaintFinding(
                 sf.rule,
@@ -612,98 +1513,368 @@ def _check_sink_call(node, env, rel_path, lines, findings, sink_summaries=None, 
                 code,
                 sf.score,
                 full_trace,
-                f"Cross-function dataflow: {sf.cause}",
+                f"Cross-function dataflow: {_strip_cross_prefix(sf.cause)}",
                 sf.fix,
             )
         )
         return
 
 
-def _walk_stmts(stmts, env, rel_path, lines, findings, sink_summaries=None, return_summaries=None, return_collector=None, safe_xml_aliases=None):
+def _scan_expr_calls(
+    expr,
+    env,
+    rel_path,
+    lines,
+    findings,
+    sink_summaries,
+    return_summaries,
+    safe_xml_aliases,
+    lambdas,
+    current_func,
+    building_summaries,
+    aliases=None,
+):
+    if expr is None:
+        return
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.NamedExpr):
+            _expr_taint(sub, env, return_summaries, lambdas, aliases)
+    for child in ast.walk(expr):
+        if isinstance(child, ast.Call):
+            _handle_container_mutation(child, env, return_summaries, lambdas, aliases)
+            _check_sink_call(
+                child, env, rel_path, lines, findings,
+                sink_summaries, return_summaries, safe_xml_aliases,
+                lambdas, current_func, building_summaries, aliases,
+            )
+
+
+def _walk_stmts(
+    stmts,
+    env,
+    rel_path,
+    lines,
+    findings,
+    sink_summaries=None,
+    return_summaries=None,
+    return_collector=None,
+    safe_xml_aliases=None,
+    lambdas=None,
+    current_func=None,
+    building_summaries=False,
+    aliases=None,
+    is_web_route=False,
+):
+    if lambdas is None:
+        lambdas = {}
     for stmt in stmts:
-        # Check all call expressions inside this statement (except nested bodies walked below)
         if isinstance(stmt, ast.Assign):
-            for child in ast.walk(stmt.value):
-                if isinstance(child, ast.Call):
-                    _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries, safe_xml_aliases)
-            trace, kinds = _expr_taint(stmt.value, env, return_summaries)
+            _scan_expr_calls(
+                stmt.value, env, rel_path, lines, findings,
+                sink_summaries, return_summaries, safe_xml_aliases,
+                lambdas, current_func, building_summaries, aliases,
+            )
+            trace, kinds = _expr_taint(stmt.value, env, return_summaries, lambdas, aliases)
             for target in stmt.targets:
-                if isinstance(target, ast.Name):
-                    if trace:
-                        if len(trace) == 1 and trace[0] == f"param '{target.id}' (L{trace[0].split('(L')[1]}" and _is_direct_path_passthrough(stmt.value):
-                            env[target.id] = (trace, kinds)
-                        else:
-                            env[target.id] = (trace + [f"var '{target.id}' (L{stmt.lineno})"], kinds)
-                    else:
-                        env.pop(target.id, None)
+                _assign_target(target, stmt.value, trace, kinds, env, lambdas, stmt.lineno, return_summaries, aliases)
         elif isinstance(stmt, ast.AnnAssign):
-            if stmt.value:
-                for child in ast.walk(stmt.value):
-                    if isinstance(child, ast.Call):
-                        _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries, safe_xml_aliases)
-                trace, kinds = _expr_taint(stmt.value, env, return_summaries)
-                if isinstance(stmt.target, ast.Name):
-                    if trace:
-                        env[stmt.target.id] = (trace + [f"var '{stmt.target.id}' (L{stmt.lineno})"], kinds)
-                    else:
-                        env.pop(stmt.target.id, None)
+            if stmt.value is not None:
+                _scan_expr_calls(
+                    stmt.value, env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, safe_xml_aliases,
+                    lambdas, current_func, building_summaries, aliases,
+                )
+                trace, kinds = _expr_taint(stmt.value, env, return_summaries, lambdas, aliases)
+                _assign_target(stmt.target, stmt.value, trace, kinds, env, lambdas, stmt.lineno, return_summaries, aliases)
         elif isinstance(stmt, ast.AugAssign):
-            for child in ast.walk(stmt.value):
-                if isinstance(child, ast.Call):
-                    _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries, safe_xml_aliases)
+            _scan_expr_calls(
+                stmt.value, env, rel_path, lines, findings,
+                sink_summaries, return_summaries, safe_xml_aliases,
+                lambdas, current_func, building_summaries, aliases,
+            )
             if isinstance(stmt.target, ast.Name):
-                t1 = env.get(stmt.target.id, (None, frozenset()))
-                t2 = _expr_taint(stmt.value, env, return_summaries)
-                trace, kinds = _merge_taint([t1, t2])
-                if trace:
-                    env[stmt.target.id] = (trace + [f"var '{stmt.target.id}' (L{stmt.lineno})"], kinds)
+                env.pop(f"__const__:{stmt.target.id}", None)
+            t1 = _expr_taint(stmt.target, env, return_summaries, lambdas, aliases)
+            t2 = _expr_taint(stmt.value, env, return_summaries, lambdas, aliases)
+            trace, kinds = _merge_taint([t1, t2])
+            if trace:
+                _assign_target(stmt.target, None, trace, kinds, env, lambdas, stmt.lineno, return_summaries, aliases)
         elif isinstance(stmt, ast.Return):
             if stmt.value is not None:
-                for child in ast.walk(stmt.value):
-                    if isinstance(child, ast.Call):
-                        _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries, safe_xml_aliases)
+                _scan_expr_calls(
+                    stmt.value, env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, safe_xml_aliases,
+                    lambdas, current_func, building_summaries, aliases,
+                )
+                tr, kd = _expr_taint(stmt.value, env, return_summaries, lambdas, aliases)
+                if return_collector is not None and tr and kd:
+                    return_collector.append((tr, kd))
+                if (
+                    is_web_route
+                    and not building_summaries
+                    and tr
+                    and "html" in kd
+                    and not _is_json_return_expr(stmt.value)
+                ):
+                    cwe, vector, score = rule_metadata("xss-template")
+                    code = lines[stmt.lineno - 1].strip() if 1 <= stmt.lineno <= len(lines) else ""
+                    full_trace = " -> ".join(tr + [f"return (L{stmt.lineno})"])
+                    findings.append(
+                        TaintFinding(
+                            "xss-template",
+                            cwe,
+                            vector,
+                            rel_path,
+                            stmt.lineno,
+                            code,
+                            score,
+                            full_trace,
+                            "Tainted input returned directly in HTTP route response without HTML escaping (Reflected XSS)",
+                            "Escape untrusted values with html.escape() / markupsafe.escape() or render via an auto-escaped template",
+                        )
+                    )
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, (ast.Yield, ast.YieldFrom)):
+            yval = stmt.value.value
+            if yval is not None:
+                _scan_expr_calls(
+                    yval, env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, safe_xml_aliases,
+                    lambdas, current_func, building_summaries, aliases,
+                )
                 if return_collector is not None:
-                    tr, kd = _expr_taint(stmt.value, env, return_summaries)
+                    tr, kd = _expr_taint(yval, env, return_summaries, lambdas, aliases)
                     if tr and kd:
                         return_collector.append((tr, kd))
         elif isinstance(stmt, ast.If):
+            _scan_expr_calls(
+                stmt.test, env, rel_path, lines, findings,
+                sink_summaries, return_summaries, safe_xml_aliases,
+                lambdas, current_func, building_summaries, aliases,
+            )
+            ok_const, const_cond = _eval_const_expr(stmt.test, env)
+            if ok_const:
+                taken = stmt.body if bool(const_cond) else stmt.orelse
+                if taken:
+                    _walk_stmts(
+                        taken, env, rel_path, lines, findings,
+                        sink_summaries, return_summaries, return_collector, safe_xml_aliases,
+                        lambdas, current_func, building_summaries, aliases, is_web_route,
+                    )
+                continue
             guarded = _guarded_path_vars(stmt.test)
-            # If the if-branch raises/returns on a failed path guard, sanitize the variable for subsequent statements
-            exits_early = any(isinstance(s, (ast.Raise, ast.Return)) for s in stmt.body)
-            branch_env = dict(env)
-            if guarded and not exits_early:
+            guarded_urls = _guarded_url_vars(stmt.test, env)
+            body_exits = _block_exits(stmt.body)
+            else_exits = _block_exits(stmt.orelse) if stmt.orelse else False
+
+            body_env = dict(env)
+            body_lams = dict(lambdas)
+            if guarded and not body_exits:
                 for var in guarded:
-                    if var in branch_env:
-                        t, k = branch_env[var]
-                        branch_env[var] = (t, k - {"path"})
-            _walk_stmts(stmt.body, branch_env, rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
-            _walk_stmts(stmt.orelse, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
-            if guarded and exits_early:
+                    if var in body_env:
+                        t, k = body_env[var]
+                        body_env[var] = (t, k - {"path"})
+            if guarded_urls and not body_exits:
+                for var in guarded_urls:
+                    if var in body_env:
+                        t, k = body_env[var]
+                        body_env[var] = (t, k - {"redirect", "ssrf"})
+            _walk_stmts(
+                stmt.body, body_env, rel_path, lines, findings,
+                sink_summaries, return_summaries, return_collector, safe_xml_aliases,
+                body_lams, current_func, building_summaries, aliases, is_web_route,
+            )
+
+            else_env = dict(env)
+            else_lams = dict(lambdas)
+            if guarded and body_exits:
                 for var in guarded:
-                    if var in env:
-                        t, k = env[var]
-                        env[var] = (t, k - {"path"})
+                    if var in else_env:
+                        t, k = else_env[var]
+                        else_env[var] = (t, k - {"path"})
+            if guarded_urls and body_exits:
+                for var in guarded_urls:
+                    if var in else_env:
+                        t, k = else_env[var]
+                        else_env[var] = (t, k - {"redirect", "ssrf"})
+            if stmt.orelse:
+                _walk_stmts(
+                    stmt.orelse, else_env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, return_collector, safe_xml_aliases,
+                    else_lams, current_func, building_summaries, aliases, is_web_route,
+                )
+
+            exit_envs = []
+            if not body_exits:
+                exit_envs.append(body_env)
+            if not else_exits:
+                exit_envs.append(else_env)
+            if exit_envs:
+                merged = _join_envs(exit_envs)
+                env.clear()
+                env.update(merged)
+                if not body_exits:
+                    lambdas.update(body_lams)
+                if not else_exits:
+                    lambdas.update(else_lams)
         elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-            _walk_stmts(stmt.body, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
-            _walk_stmts(stmt.orelse, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _scan_expr_calls(
+                    stmt.iter, env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, safe_xml_aliases,
+                    lambdas, current_func, building_summaries, aliases,
+                )
+            else:
+                _scan_expr_calls(
+                    stmt.test, env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, safe_xml_aliases,
+                    lambdas, current_func, building_summaries, aliases,
+                )
+
+            pre_env = dict(env)
+            pre_lams = dict(lambdas)
+
+            loop_env = dict(pre_env)
+            loop_lams = dict(pre_lams)
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                it_tr, it_kd = _expr_taint(stmt.iter, loop_env, return_summaries, loop_lams, aliases)
+                _assign_target(stmt.target, None, it_tr, it_kd, loop_env, loop_lams, stmt.lineno, return_summaries, aliases)
+            _walk_stmts(
+                stmt.body, loop_env, rel_path, lines, [],
+                sink_summaries, return_summaries, None, safe_xml_aliases,
+                loop_lams, current_func, building_summaries, aliases,
+            )
+
+            pass2_env = _join_envs([pre_env, loop_env])
+            pass2_lams = dict(pre_lams)
+            pass2_lams.update(loop_lams)
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                it_tr, it_kd = _expr_taint(stmt.iter, pass2_env, return_summaries, pass2_lams, aliases)
+                _assign_target(stmt.target, None, it_tr, it_kd, pass2_env, pass2_lams, stmt.lineno, return_summaries, aliases)
+            else:
+                _expr_taint(stmt.test, pass2_env, return_summaries, pass2_lams, aliases)
+            _walk_stmts(
+                stmt.body, pass2_env, rel_path, lines, findings,
+                sink_summaries, return_summaries, return_collector, safe_xml_aliases,
+                pass2_lams, current_func, building_summaries, aliases, is_web_route,
+            )
+
+            exit_envs = [pre_env, pass2_env]
+            if stmt.orelse:
+                else_env = dict(pass2_env)
+                _walk_stmts(
+                    stmt.orelse, else_env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, return_collector, safe_xml_aliases,
+                    dict(pass2_lams), current_func, building_summaries, aliases, is_web_route,
+                )
+                exit_envs.append(else_env)
+            merged = _join_envs(exit_envs)
+            env.clear()
+            env.update(merged)
+            lambdas.update(pass2_lams)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             for item in stmt.items:
-                for child in ast.walk(item.context_expr):
-                    if isinstance(child, ast.Call):
-                        _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries, safe_xml_aliases)
-            _walk_stmts(stmt.body, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
-        elif isinstance(stmt, ast.Try):
-            _walk_stmts(stmt.body, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
+                _scan_expr_calls(
+                    item.context_expr, env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, safe_xml_aliases,
+                    lambdas, current_func, building_summaries, aliases,
+                )
+                if item.optional_vars is not None:
+                    tr, kd = _expr_taint(item.context_expr, env, return_summaries, lambdas, aliases)
+                    _assign_target(item.optional_vars, item.context_expr, tr, kd, env, lambdas, stmt.lineno, return_summaries, aliases)
+            _walk_stmts(
+                stmt.body, env, rel_path, lines, findings,
+                sink_summaries, return_summaries, return_collector, safe_xml_aliases,
+                lambdas, current_func, building_summaries, aliases, is_web_route,
+            )
+        elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+            pre_env = dict(env)
+            try_env = dict(pre_env)
+            try_lams = dict(lambdas)
+            _walk_stmts(
+                stmt.body, try_env, rel_path, lines, findings,
+                sink_summaries, return_summaries, return_collector, safe_xml_aliases,
+                try_lams, current_func, building_summaries, aliases, is_web_route,
+            )
+            exit_envs = []
+            if stmt.orelse:
+                orelse_env = dict(try_env)
+                _walk_stmts(
+                    stmt.orelse, orelse_env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, return_collector, safe_xml_aliases,
+                    dict(try_lams), current_func, building_summaries, aliases, is_web_route,
+                )
+                if not _block_exits(stmt.orelse):
+                    exit_envs.append(orelse_env)
+            elif not _block_exits(stmt.body):
+                exit_envs.append(try_env)
+
+            handler_base = _join_envs([pre_env, try_env])
             for handler in stmt.handlers:
-                _walk_stmts(handler.body, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
-            _walk_stmts(stmt.orelse, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
-            _walk_stmts(stmt.finalbody, dict(env), rel_path, lines, findings, sink_summaries, return_summaries, return_collector, safe_xml_aliases)
-        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                h_env = dict(handler_base)
+                _walk_stmts(
+                    handler.body, h_env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, return_collector, safe_xml_aliases,
+                    dict(try_lams), current_func, building_summaries, aliases, is_web_route,
+                )
+                if not _block_exits(handler.body):
+                    exit_envs.append(h_env)
+            if exit_envs:
+                merged = _join_envs(exit_envs)
+                env.clear()
+                env.update(merged)
+                lambdas.update(try_lams)
+            if stmt.finalbody:
+                _walk_stmts(
+                    stmt.finalbody, env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, return_collector, safe_xml_aliases,
+                    lambdas, current_func, building_summaries, aliases, is_web_route,
+                )
+        elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            _scan_expr_calls(
+                stmt.subject, env, rel_path, lines, findings,
+                sink_summaries, return_summaries, safe_xml_aliases,
+                lambdas, current_func, building_summaries, aliases,
+            )
+            pre_env = dict(env)
+            exit_envs = [pre_env]
+            for case in stmt.cases:
+                c_env = dict(pre_env)
+                _walk_stmts(
+                    case.body, c_env, rel_path, lines, findings,
+                    sink_summaries, return_summaries, return_collector, safe_xml_aliases,
+                    dict(lambdas), current_func, building_summaries, aliases, is_web_route,
+                )
+                if not _block_exits(case.body):
+                    exit_envs.append(c_env)
+            merged = _join_envs(exit_envs)
+            env.clear()
+            env.update(merged)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            nested_env = dict(env)
+            n_args = list(stmt.args.posonlyargs) + list(stmt.args.args) + list(stmt.args.kwonlyargs)
+            if stmt.args.vararg is not None:
+                n_args.append(stmt.args.vararg)
+            if stmt.args.kwarg is not None:
+                n_args.append(stmt.args.kwarg)
+            for arg in n_args:
+                if arg.arg in IGNORED_PARAMS or arg.arg.startswith("_"):
+                    continue
+                if is_config_param_name(arg.arg) and not _is_entry_point_func(stmt):
+                    continue
+                nested_env[arg.arg] = ([f"param '{arg.arg}' (L{stmt.lineno})"], ALL_KINDS)
+            _walk_stmts(
+                stmt.body, nested_env, rel_path, lines, findings,
+                sink_summaries, return_summaries, None, safe_xml_aliases,
+                dict(lambdas), stmt.name, building_summaries, aliases, _is_web_route_func(stmt),
+            )
+        elif isinstance(stmt, ast.ClassDef):
             continue
         else:
-            for child in ast.walk(stmt):
-                if isinstance(child, ast.Call):
-                    _check_sink_call(child, env, rel_path, lines, findings, sink_summaries, return_summaries, safe_xml_aliases)
+            _scan_expr_calls(
+                stmt, env, rel_path, lines, findings,
+                sink_summaries, return_summaries, safe_xml_aliases,
+                lambdas, current_func, building_summaries, aliases,
+            )
 
 
 def _iter_functions(tree):
@@ -716,17 +1887,430 @@ def _iter_functions(tree):
                     yield node.name, child
 
 
-def _extract_param_slots(func_node):
-    all_args = func_node.args.posonlyargs + func_node.args.args + func_node.args.kwonlyargs
+def _extract_param_slots(func_node, include_config=False):
+    all_args = list(func_node.args.posonlyargs) + list(func_node.args.args) + list(func_node.args.kwonlyargs)
     pos_args = func_node.args.posonlyargs + func_node.args.args
     offset = 1 if pos_args and pos_args[0].arg in ("self", "cls") else 0
     slots = {}
     for idx, arg in enumerate(all_args):
-        if arg.arg in IGNORED_PARAMS or arg.arg.startswith("_"):
+        if arg.arg in ("self", "cls") or arg.arg.startswith("_"):
+            continue
+        if not include_config and arg.arg in IGNORED_PARAMS:
             continue
         call_idx = (idx - offset) if idx < len(pos_args) else -1
         slots[arg.arg] = call_idx
+    for extra in (func_node.args.vararg, func_node.args.kwarg):
+        if extra is not None and not extra.arg.startswith("_"):
+            if include_config or extra.arg not in IGNORED_PARAMS:
+                slots[extra.arg] = -1
     return slots
+
+
+def _const_default_params(func_node, mod_consts):
+    safe_defaults = set()
+    pos_args = func_node.args.posonlyargs + func_node.args.args
+    defaults = func_node.args.defaults or []
+    if defaults:
+        for arg, dval in zip(pos_args[-len(defaults):], defaults):
+            if is_safe_const_expr(dval, set(), mod_consts):
+                safe_defaults.add(arg.arg)
+    for arg, dval in zip(func_node.args.kwonlyargs, func_node.args.kw_defaults or []):
+        if dval is not None and is_safe_const_expr(dval, set(), mod_consts):
+            safe_defaults.add(arg.arg)
+    return safe_defaults
+
+
+def is_safe_const_expr(expr, local_consts, mod_consts):
+    if expr is None or isinstance(expr, ast.Constant):
+        return True
+    if isinstance(expr, ast.Name):
+        return (
+            expr.id in local_consts
+            or expr.id in mod_consts
+            or expr.id in CONFIG_BASE_NAMES
+            or is_config_param_name(expr.id)
+        )
+    if isinstance(expr, ast.Attribute):
+        akey = _attr_key(expr)
+        if akey and (akey in local_consts or akey in mod_consts):
+            return True
+        if isinstance(expr.value, ast.Name) and (
+            expr.value.id in CONFIG_BASE_NAMES
+            or expr.value.id in local_consts
+            or expr.value.id in mod_consts
+            or is_config_param_name(expr.value.id)
+        ):
+            return True
+        return is_safe_const_expr(expr.value, local_consts, mod_consts)
+    if isinstance(expr, ast.Subscript):
+        if (
+            isinstance(expr.value, ast.Attribute)
+            and isinstance(expr.value.value, ast.Name)
+            and expr.value.value.id == "os"
+            and expr.value.attr == "environ"
+        ):
+            return True
+        return is_safe_const_expr(expr.value, local_consts, mod_consts) and is_safe_const_expr(expr.slice, local_consts, mod_consts)
+    if isinstance(expr, ast.JoinedStr):
+        return all(
+            isinstance(v, ast.Constant)
+            or (isinstance(v, ast.FormattedValue) and is_safe_const_expr(v.value, local_consts, mod_consts))
+            for v in expr.values
+        )
+    if isinstance(expr, ast.BinOp):
+        return is_safe_const_expr(expr.left, local_consts, mod_consts) and is_safe_const_expr(expr.right, local_consts, mod_consts)
+    if isinstance(expr, ast.UnaryOp):
+        return is_safe_const_expr(expr.operand, local_consts, mod_consts)
+    if isinstance(expr, ast.IfExp):
+        return is_safe_const_expr(expr.body, local_consts, mod_consts) and is_safe_const_expr(expr.orelse, local_consts, mod_consts)
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        return all(is_safe_const_expr(el, local_consts, mod_consts) for el in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return (
+            all(k is None or is_safe_const_expr(k, local_consts, mod_consts) for k in expr.keys)
+            and all(is_safe_const_expr(v, local_consts, mod_consts) for v in expr.values)
+        )
+    if isinstance(expr, ast.Call):
+        cname = _call_name(expr)
+        if cname in ("os.getenv", "os.environ.get", "int", "float", "bool", "len", "uuid.UUID", "UUID"):
+            return True
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "get":
+            if is_safe_const_expr(expr.func.value, local_consts, mod_consts):
+                return all(is_safe_const_expr(a, local_consts, mod_consts) for a in expr.args)
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "format":
+            return (
+                is_safe_const_expr(expr.func.value, local_consts, mod_consts)
+                and all(is_safe_const_expr(a, local_consts, mod_consts) for a in expr.args)
+                and all(is_safe_const_expr(kw.value, local_consts, mod_consts) for kw in expr.keywords)
+            )
+        if cname in (
+            "os.path.join", "posixpath.join", "ntpath.join", "Path", "pathlib.Path", "str",
+            "sorted", "reversed", "enumerate", "zip", "list", "tuple", "set", "frozenset", "dict", "range",
+        ):
+            return all(is_safe_const_expr(a, local_consts, mod_consts) for a in expr.args)
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr in (
+            "items", "keys", "values", "strip", "lstrip", "rstrip", "lower", "upper", "title", "replace", "split", "join",
+        ):
+            return (
+                is_safe_const_expr(expr.func.value, local_consts, mod_consts)
+                and all(is_safe_const_expr(a, local_consts, mod_consts) for a in expr.args)
+            )
+    return False
+
+
+def _collect_module_consts(tree):
+    consts = set()
+    non_consts = set()
+    for _ in range(3):
+        changed = False
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                safe = is_safe_const_expr(stmt.value, set(), consts - non_consts)
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        if safe and target.id not in non_consts:
+                            if target.id not in consts:
+                                consts.add(target.id)
+                                changed = True
+                        else:
+                            if target.id not in non_consts:
+                                non_consts.add(target.id)
+                                changed = True
+                            consts.discard(target.id)
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                safe = is_safe_const_expr(stmt.value, set(), consts - non_consts)
+                if isinstance(stmt.target, ast.Name):
+                    if safe and stmt.target.id not in non_consts:
+                        if stmt.target.id not in consts:
+                            consts.add(stmt.target.id)
+                            changed = True
+                    else:
+                        if stmt.target.id not in non_consts:
+                            non_consts.add(stmt.target.id)
+                            changed = True
+                        consts.discard(stmt.target.id)
+            elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+                safe = is_safe_const_expr(stmt.value, set(), consts - non_consts)
+                if not safe or stmt.target.id not in consts:
+                    non_consts.add(stmt.target.id)
+                    consts.discard(stmt.target.id)
+        if not changed:
+            break
+    return consts - non_consts
+
+
+def collect_local_const_vars(stmts, mod_consts, initial_consts=None):
+    """Return variable names in `stmts` that are ONLY ever assigned constant/safe values."""
+    consts = set(initial_consts or ())
+    non_consts = set()
+
+    def _collect_target_names(target):
+        out = []
+        if isinstance(target, ast.Name):
+            out.append(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for el in target.elts:
+                out.extend(_collect_target_names(el))
+        elif isinstance(target, ast.Starred):
+            out.extend(_collect_target_names(target.value))
+        return out
+
+    def _scan(node_list):
+        for stmt in node_list:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.Assign):
+                safe = is_safe_const_expr(stmt.value, consts - non_consts, mod_consts)
+                for t in stmt.targets:
+                    for nm in _collect_target_names(t):
+                        if safe and nm not in non_consts:
+                            consts.add(nm)
+                        else:
+                            non_consts.add(nm)
+                            consts.discard(nm)
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                safe = is_safe_const_expr(stmt.value, consts - non_consts, mod_consts)
+                for nm in _collect_target_names(stmt.target):
+                    if safe and nm not in non_consts:
+                        consts.add(nm)
+                    else:
+                        non_consts.add(nm)
+                        consts.discard(nm)
+            elif isinstance(stmt, ast.AugAssign):
+                safe = is_safe_const_expr(stmt.value, consts - non_consts, mod_consts)
+                for nm in _collect_target_names(stmt.target):
+                    if not safe or nm not in consts:
+                        non_consts.add(nm)
+                        consts.discard(nm)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                safe = is_safe_const_expr(stmt.iter, consts - non_consts, mod_consts)
+                for nm in _collect_target_names(stmt.target):
+                    if safe and nm not in non_consts:
+                        consts.add(nm)
+                    else:
+                        non_consts.add(nm)
+                        consts.discard(nm)
+                _scan(stmt.body)
+                _scan(stmt.orelse)
+            elif isinstance(stmt, ast.If):
+                _scan(stmt.body)
+                _scan(stmt.orelse)
+            elif isinstance(stmt, ast.While):
+                _scan(stmt.body)
+                _scan(stmt.orelse)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    if item.optional_vars is not None:
+                        safe = is_safe_const_expr(item.context_expr, consts - non_consts, mod_consts)
+                        for nm in _collect_target_names(item.optional_vars):
+                            if safe and nm not in non_consts:
+                                consts.add(nm)
+                            else:
+                                non_consts.add(nm)
+                                consts.discard(nm)
+                _scan(stmt.body)
+            elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+                _scan(stmt.body)
+                for h in stmt.handlers:
+                    _scan(h.body)
+                _scan(stmt.orelse)
+                _scan(stmt.finalbody)
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _scan(case.body)
+
+    for _ in range(2):
+        _scan(stmts)
+    return consts - non_consts
+
+
+def analyze_repo_call_sites(parsed_files):
+    """Identify function parameters that are only ever supplied constant/config values across the repo."""
+    mod_consts_by_file = {}
+    aliases_by_file = {}
+    func_defs = []  # (rel_path, cls_name, func_node, slots, const_defaults, is_entry)
+    qualified_defs = defaultdict(list)
+    local_defs = defaultdict(list)  # (rel_path, bare_or_cls_key) -> [rec]
+
+    for rel_path, _lines, tree in parsed_files:
+        mconsts = _collect_module_consts(tree)
+        mod_consts_by_file[rel_path] = mconsts
+        aliases_by_file[rel_path] = collect_import_aliases(tree)
+        mod_stem = os.path.splitext(os.path.basename(rel_path))[0]
+        for cls_name, func in _iter_functions(tree):
+            slots = _extract_param_slots(func, include_config=True)
+            cdefaults = _const_default_params(func, mconsts)
+            is_entry = _is_entry_point_func(func)
+            rec = (rel_path, cls_name, func, slots, cdefaults, is_entry)
+            func_defs.append(rec)
+            qualified_defs[f"{mod_stem}.{func.name}"].append(rec)
+            if cls_name:
+                qualified_defs[f"{cls_name}.{func.name}"].append(rec)
+                local_defs[(rel_path, f"{cls_name}.{func.name}")].append(rec)
+                if func.name == "__init__":
+                    qualified_defs[f"{mod_stem}.{cls_name}"].append(rec)
+                    local_defs[(rel_path, cls_name)].append(rec)
+            if func.name != "__init__":
+                local_defs[(rel_path, func.name)].append(rec)
+
+    safe_params = set()
+
+    for _ in range(3):
+        call_counts = defaultdict(int)
+        all_const = {}
+
+        def _resolve_targets(raw_cname, caller_rel, caller_cls, aliases):
+            if not raw_cname:
+                return []
+            if caller_cls and raw_cname.startswith(("self.", "cls.")):
+                m = raw_cname.split(".", 1)[1]
+                return local_defs.get((caller_rel, f"{caller_cls}.{m}"), [])
+            resolved = resolve_call_name(raw_cname, aliases)
+            # Bare call (not imported from another module): match ONLY same-file definitions
+            if "." not in resolved:
+                return local_defs.get((caller_rel, resolved), [])
+            hits = qualified_defs.get(resolved)
+            if hits:
+                return hits
+            parts = resolved.split(".")
+            if len(parts) >= 2:
+                tail2 = ".".join(parts[-2:])
+                if tail2 in qualified_defs:
+                    return qualified_defs[tail2]
+            return []
+
+        def _record_calls_in_node(root_node, local_consts, mconsts, caller_rel, caller_id, aliases):
+            caller_cls = caller_id[1] if caller_id else None
+            for node in ast.walk(root_node):
+                if not isinstance(node, ast.Call):
+                    continue
+                raw_cname = _call_name(node)
+                targets = _resolve_targets(raw_cname, caller_rel, caller_cls, aliases)
+                if not targets:
+                    continue
+                for rel_p, cls_n, fn_n, slots, cdefaults, _is_entry in targets:
+                    callee_id = (rel_p, cls_n, fn_n.name)
+                    if callee_id == caller_id:
+                        continue
+                    has_dyn_star = any(
+                        isinstance(a, ast.Starred) and not is_safe_const_expr(a.value, local_consts, mconsts)
+                        for a in node.args
+                    ) or any(
+                        kw.arg is None and not is_safe_const_expr(kw.value, local_consts, mconsts)
+                        for kw in node.keywords
+                    )
+                    for p_name, p_idx in slots.items():
+                        arg = _call_arg_for_param(node, p_idx, p_name)
+                        if arg is None:
+                            arg_safe = (not has_dyn_star) and (p_name in cdefaults)
+                        elif isinstance(arg, ast.Starred):
+                            arg_safe = is_safe_const_expr(arg.value, local_consts, mconsts)
+                        else:
+                            arg_safe = is_safe_const_expr(arg, local_consts, mconsts)
+                        pkey = (rel_p, cls_n, fn_n.name, p_name)
+                        call_counts[pkey] += 1
+                        if pkey not in all_const:
+                            all_const[pkey] = arg_safe
+                        else:
+                            all_const[pkey] = all_const[pkey] and arg_safe
+
+        for rel_path, _lines, tree in parsed_files:
+            mconsts = mod_consts_by_file[rel_path]
+            aliases = aliases_by_file[rel_path]
+            top_stmts = [s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+            if top_stmts:
+                top_local = collect_local_const_vars(top_stmts, mconsts)
+                for s in top_stmts:
+                    _record_calls_in_node(s, top_local, mconsts, rel_path, None, aliases)
+            for cls_name, func in _iter_functions(tree):
+                init_consts = {
+                    p_name for (rp, cn, fn, p_name) in safe_params
+                    if rp == rel_path and cn == cls_name and fn == func.name
+                }
+                local_c = collect_local_const_vars(func.body, mconsts, init_consts)
+                _record_calls_in_node(func, local_c, mconsts, rel_path, (rel_path, cls_name, func.name), aliases)
+
+        new_safe = set()
+        for rel_p, cls_n, fn_n, slots, _cdefaults, is_entry in func_defs:
+            if is_entry:
+                continue
+            for p_name in slots:
+                pkey = (rel_p, cls_n, fn_n.name, p_name)
+                cnt = call_counts.get(pkey, 0)
+                is_const = all_const.get(pkey, False)
+                if cnt >= 1 and is_const:
+                    new_safe.add(pkey)
+                elif is_config_param_name(p_name) and (cnt == 0 or is_const):
+                    new_safe.add(pkey)
+
+        if new_safe == safe_params:
+            break
+        safe_params = new_safe
+
+    return safe_params, mod_consts_by_file
+
+
+def _collect_class_self_env(cls_node, rel_path, lines, sink_summaries, return_summaries, safe_xml, safe_params=None, building_summaries=False, aliases=None):
+    """Collect self.<attr> taints established in __init__ or external-source setters of a class."""
+    cls_name = cls_node.name
+    self_envs = []
+    for child in cls_node.body:
+        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        slots = _extract_param_slots(child, include_config=building_summaries)
+        env = {}
+        for p in slots:
+            if not building_summaries and safe_params and (rel_path, cls_name, child.name, p) in safe_params:
+                continue
+            if not building_summaries and is_config_param_name(p):
+                continue
+            env[p] = ([f"param '{p}' (L{child.lineno})"], ALL_KINDS)
+        _walk_stmts(
+            child.body, env, rel_path, lines, [],
+            sink_summaries, return_summaries, None, safe_xml,
+            {}, child.name, building_summaries, aliases,
+        )
+        self_only = {
+            k: v for k, v in env.items()
+            if k.startswith("self.") and v[0] is not None and v[1]
+        }
+        if self_only:
+            self_envs.append(self_only)
+    return _join_envs(self_envs)
+
+
+def _build_class_self_envs(tree, rel_path, lines, sink_summaries, return_summaries, safe_xml, safe_params=None, building_summaries=False, aliases=None):
+    class_self_envs = {}
+    class_bases = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            class_self_envs[node.name] = _collect_class_self_env(
+                node, rel_path, lines, sink_summaries, return_summaries, safe_xml,
+                safe_params=safe_params, building_summaries=building_summaries, aliases=aliases,
+            )
+            bases = []
+            for b in node.bases:
+                if isinstance(b, ast.Name):
+                    bases.append(b.id)
+                elif isinstance(b, ast.Attribute):
+                    bases.append(b.attr)
+            class_bases[node.name] = bases
+    # Propagate inherited self.<attr> taints from Base -> Child (up to 3 inheritance levels)
+    for _ in range(3):
+        changed = False
+        for cname, bases in class_bases.items():
+            parts = [class_self_envs[cname]]
+            for b in bases:
+                if b in class_self_envs and class_self_envs[b]:
+                    parts.append(class_self_envs[b])
+            if len(parts) > 1:
+                merged = _join_envs(parts)
+                if merged != class_self_envs[cname]:
+                    class_self_envs[cname] = merged
+                    changed = True
+        if not changed:
+            break
+    return class_self_envs
 
 
 def _build_interprocedural_summaries(parsed_files, sink_summaries=None, return_summaries=None):
@@ -739,14 +2323,23 @@ def _build_interprocedural_summaries(parsed_files, sink_summaries=None, return_s
     for rel_path, lines, tree in parsed_files:
         mod_stem = os.path.splitext(os.path.basename(rel_path))[0]
         safe_xml = _defusedxml_aliases(tree)
+        aliases = collect_import_aliases(tree)
+        class_self_envs = _build_class_self_envs(
+            tree, rel_path, lines, sink_summaries, return_summaries, safe_xml,
+            safe_params=None, building_summaries=True, aliases=aliases,
+        )
+
         for cls_name, func in _iter_functions(tree):
-            slots = _extract_param_slots(func)
-            env = {p: ([f"param '{p}' (L{func.lineno})"], ALL_KINDS) for p in slots}
+            slots = _extract_param_slots(func, include_config=True)
+            env = dict(class_self_envs.get(cls_name, {})) if cls_name else {}
+            for p in slots:
+                env[p] = ([f"param '{p}' (L{func.lineno})"], ALL_KINDS)
             local_findings = []
             ret_collector = []
             _walk_stmts(
                 func.body, env, rel_path, lines, local_findings,
                 sink_summaries, return_summaries, ret_collector, safe_xml,
+                {}, func.name, True, aliases,
             )
             all_findings.extend(local_findings)
 
@@ -784,7 +2377,6 @@ def _build_interprocedural_summaries(parsed_files, sink_summaries=None, return_s
                 if func.name in keys:
                     bare_ret_files[func.name].add(rel_path)
 
-    # Drop bare names that collide across multiple files (keep module.func / Class.func qualified keys)
     clean_sinks = {
         k: v for k, v in raw_sinks.items()
         if "." in k or len(bare_sink_files.get(k, ())) <= 1
@@ -796,36 +2388,88 @@ def _build_interprocedural_summaries(parsed_files, sink_summaries=None, return_s
     return clean_sinks, clean_returns, all_findings
 
 
-def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summaries=None):
+def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summaries=None, safe_params=None):
     findings = []
     safe_xml = _defusedxml_aliases(tree)
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        env = {}
-        all_args = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+    aliases = collect_import_aliases(tree)
+
+    top_stmts = [s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    if top_stmts:
+        _walk_stmts(
+            top_stmts, {}, rel_path, lines, findings,
+            sink_summaries, return_summaries, None, safe_xml,
+            {}, None, False, aliases,
+        )
+
+    class_self_envs = _build_class_self_envs(
+        tree, rel_path, lines, sink_summaries, return_summaries, safe_xml,
+        safe_params=safe_params, building_summaries=False, aliases=aliases,
+    )
+
+    for cls_name, node in _iter_functions(tree):
+        env = dict(class_self_envs.get(cls_name, {})) if cls_name else {}
+        all_args = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
+        if node.args.vararg is not None:
+            all_args.append(node.args.vararg)
+        if node.args.kwarg is not None:
+            all_args.append(node.args.kwarg)
         for arg in all_args:
             if arg.arg in IGNORED_PARAMS or arg.arg.startswith("_"):
                 continue
+            if safe_params and (rel_path, cls_name, node.name, arg.arg) in safe_params:
+                continue
+            if is_config_param_name(arg.arg) and not _is_entry_point_func(node):
+                continue
             env[arg.arg] = ([f"param '{arg.arg}' (L{node.lineno})"], ALL_KINDS)
-        _walk_stmts(node.body, env, rel_path, lines, findings, sink_summaries, return_summaries, None, safe_xml)
+        _walk_stmts(
+            node.body, env, rel_path, lines, findings,
+            sink_summaries, return_summaries, None, safe_xml,
+            {}, node.name, False, aliases, _is_web_route_func(node),
+        )
     return findings
+
+
+def _dedupe_findings(findings):
+    seen = set()
+    unique = []
+    for f in findings:
+        key = (f.rule, f.file, f.line)
+        if key not in seen:
+            seen.add(key)
+            unique.append(f)
+    unique.sort(key=lambda f: (-f.score, f.file, f.line))
+    return unique
+
+
+def _converge_summaries(parsed):
+    sinks, rets, _ = _build_interprocedural_summaries(parsed)
+    for _ in range(MAX_INTERPROC_ROUNDS - 1):
+        if not sinks and not rets:
+            break
+        sinks_next, rets_next, _ = _build_interprocedural_summaries(parsed, sinks, rets)
+        changed = False
+        for k, entries in sinks_next.items():
+            existing = sinks.setdefault(k, [])
+            existing_keys = {(e.func_name, e.rel_path, e.param_idx, e.kind) for e in existing}
+            for e in entries:
+                ek = (e.func_name, e.rel_path, e.param_idx, e.kind)
+                if ek not in existing_keys:
+                    existing.append(e)
+                    existing_keys.add(ek)
+                    changed = True
+        if rets_next != rets:
+            rets = rets_next
+            changed = True
+        if not changed:
+            break
+    return sinks, rets
 
 
 def analyze_python_taint_tree(tree, lines, rel_path):
     parsed = [(rel_path, lines, tree)]
-    sinks, rets, pass1_findings = _build_interprocedural_summaries(parsed)
-    if not sinks and not rets:
-        # Also catch nested function defs not yielded by top-level _iter_functions
-        has_nested = any(
-            isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
-            for _, fn in _iter_functions(tree)
-            for sub in ast.walk(fn)
-            if sub is not fn
-        )
-        if not has_nested:
-            return pass1_findings
-    return _analyze_tree_pass(tree, lines, rel_path, sinks, rets)
+    safe_params, _ = analyze_repo_call_sites(parsed)
+    sinks, rets = _converge_summaries(parsed)
+    return _dedupe_findings(_analyze_tree_pass(tree, lines, rel_path, sinks, rets, safe_params))
 
 
 def analyze_python_taint_source(source, rel_path):
@@ -859,35 +2503,13 @@ def audit_python_taint(repo_path, py_ast_cache=None, include_vendored=False):
                     continue
                 parsed.append((os.path.relpath(full_path, repo_path), source.splitlines(), tree))
 
-    # 2 summary rounds resolve 2-hop cross-file chains (e.g. route -> service -> db)
-    sinks, rets, pass1_findings = _build_interprocedural_summaries(parsed)
-    if sinks:
-        sinks2, rets2, _ = _build_interprocedural_summaries(parsed, sinks, rets)
-        for k, v in sinks2.items():
-            if k not in sinks:
-                sinks[k] = v
-        for k, v in rets2.items():
-            if k not in rets:
-                rets[k] = v
+    safe_params, _ = analyze_repo_call_sites(parsed)
+    sinks, rets = _converge_summaries(parsed)
 
-    if not sinks and not rets:
-        findings = pass1_findings
-    else:
-        # Only re-walk files that actually contain a Call node (skips pure-arithmetic/data files fast)
-        findings = []
-        for rel_path, lines, tree in parsed:
-            has_calls = any(isinstance(n, ast.Call) for n in ast.walk(tree))
-            if has_calls:
-                findings.extend(_analyze_tree_pass(tree, lines, rel_path, sinks, rets))
+    findings = []
+    for rel_path, lines, tree in parsed:
+        has_calls = any(isinstance(n, ast.Call) for n in ast.walk(tree))
+        if has_calls:
+            findings.extend(_analyze_tree_pass(tree, lines, rel_path, sinks, rets, safe_params))
 
-    # Dedupe by (rule, file, line)
-    seen = set()
-    unique = []
-    for f in findings:
-        key = (f.rule, f.file, f.line)
-        if key not in seen:
-            seen.add(key)
-            unique.append(f)
-
-    unique.sort(key=lambda f: (-f.score, f.file, f.line))
-    return len(parsed), unique
+    return len(parsed), _dedupe_findings(findings)

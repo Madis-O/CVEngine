@@ -2280,6 +2280,673 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
         self.assertTrue(any((r.get("source") or {}).get("name") == "FIRST.org EPSS" for r in log4j_vuln["ratings"]))
         self.assertTrue(any(p["name"] == "cvengine:cisa_kev" and p["value"] == "true" for p in log4j_vuln["properties"]))
 
+    def test_taint_wave1_control_flow_containers_self_walrus_lambda_and_deep_cross_file(self):
+        # 1. Control flow (if/else merge, loop-carried taint, try/except, with)
+        cf_src = (
+            "import os\n"
+            "def branch_taint(request, flag):\n"
+            "    cmd = 'echo ok'\n"
+            "    if flag:\n"
+            "        cmd = request.args.get('c')\n"
+            "    os.system(cmd)\n"
+            "def branch_sanitized(request, flag):\n"
+            "    x = request.args.get('c')\n"
+            "    if flag:\n"
+            "        x = 'safe1'\n"
+            "    else:\n"
+            "        x = 'safe2'\n"
+            "    os.system(x)\n"
+            "def loop_taint(request):\n"
+            "    items = request.args.getlist('i')\n"
+            "    acc = ''\n"
+            "    for it in items:\n"
+            "        acc += it\n"
+            "    os.system(acc)\n"
+            "def try_taint(request):\n"
+            "    try:\n"
+            "        val = request.args.get('t')\n"
+            "    except Exception:\n"
+            "        val = 'fallback'\n"
+            "    os.system(val)\n"
+        )
+        cf_hits = analyze_python_taint_source(cf_src, "cf.py")
+        cf_lines = {f.line for f in cf_hits if f.rule == "os-shell-exec"}
+        self.assertIn(6, cf_lines)
+        self.assertNotIn(13, cf_lines)
+        self.assertIn(19, cf_lines)
+        self.assertIn(25, cf_lines)
+
+        # 2. self.x, dicts (per-key precision), lists, tuple unpacking, walrus, lambdas
+        py_src = (
+            "import os\n"
+            "class Runner:\n"
+            "    def __init__(self, cmd):\n"
+            "        self.cmd = cmd\n"
+            "    def run(self):\n"
+            "        os.system(self.cmd)\n"
+            "def containers(user_in):\n"
+            "    d = {'bad': user_in, 'good': 'echo hi'}\n"
+            "    os.system(d['bad'])\n"
+            "    os.system(d['good'])\n"
+            "    d2 = {}\n"
+            "    d2['k'] = user_in\n"
+            "    os.system(d2.get('k'))\n"
+            "    arr = []\n"
+            "    arr.append(user_in)\n"
+            "    os.system(arr[0])\n"
+            "    safe, dirty = 'ls', user_in\n"
+            "    os.system(safe)\n"
+            "    os.system(dirty)\n"
+            "    if (w := user_in.strip()):\n"
+            "        os.system(w)\n"
+            "    fn = lambda c: os.system(c)\n"
+            "    fn(user_in)\n"
+            "    wrap = lambda s: f'echo {s}'\n"
+            "    os.system(wrap(user_in))\n"
+        )
+        py_hits = analyze_python_taint_source(py_src, "structs.py")
+        py_lines = {f.line for f in py_hits if f.rule == "os-shell-exec"}
+        self.assertIn(6, py_lines)   # self.cmd
+        self.assertIn(9, py_lines)   # d['bad']
+        self.assertNotIn(10, py_lines)  # d['good'] is clean!
+        self.assertIn(13, py_lines)  # d2.get('k')
+        self.assertIn(16, py_lines)  # arr.append -> arr[0]
+        self.assertNotIn(18, py_lines)  # unpacked safe constant
+        self.assertIn(19, py_lines)  # unpacked dirty
+        self.assertIn(21, py_lines)  # walrus :=
+        self.assertIn(22, py_lines)  # lambda sink body
+        self.assertIn(25, py_lines)  # lambda return value
+
+        # 3. 5-hop cross-file chain (a -> b -> c -> d -> e)
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "e.py"), "w", encoding="utf-8") as h:
+                h.write("import os\ndef step5(cmd):\n    os.system(cmd)\n")
+            with open(os.path.join(tmp, "d.py"), "w", encoding="utf-8") as h:
+                h.write("import e\ndef step4(cmd):\n    return e.step5(cmd)\n")
+            with open(os.path.join(tmp, "c.py"), "w", encoding="utf-8") as h:
+                h.write("import d\ndef step3(cmd):\n    return d.step4(cmd)\n")
+            with open(os.path.join(tmp, "b.py"), "w", encoding="utf-8") as h:
+                h.write("import c\ndef step2(cmd):\n    return c.step3(cmd)\n")
+            with open(os.path.join(tmp, "a.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import b\n"
+                    "def entry(request):\n"
+                    "    x = request.args.get('cmd')\n"
+                    "    return b.step2(x)\n"
+                )
+            _, chain_hits = audit_python_taint(tmp)
+            a_hits = [f for f in chain_hits if f.file == "a.py" and f.rule == "os-shell-exec"]
+            self.assertEqual(len(a_hits), 1)
+            self.assertIn("[e.py]", a_hits[0].trace)
+            self.assertIn("request.args.get()", a_hits[0].trace)
+            self.assertEqual(a_hits[0].cause.count("Cross-function dataflow:"), 1)
+
+    def test_taint_wave1_benign_config_loop_and_constant_helpers_zero_fp(self):
+        # All 3 classic benign patterns must produce ZERO findings across taint + static + full audit,
+        # while a real tainted caller into the same kind of helper MUST still be caught.
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "benign.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import os, requests\n\n"
+                    "API_BASE = 'https://api.example.com'\n"
+                    "TABLES = ('users', 'orders', 'invoices')\n\n"
+                    "def fetch_config_url(config_url):\n"
+                    "    return requests.get(config_url)\n\n"
+                    "def fetch_env_and_const(config):\n"
+                    "    a = requests.get(os.getenv('HEALTH_URL', 'https://api.example.com/health'))\n"
+                    "    b = requests.get(f'{API_BASE}/status')\n"
+                    "    c = requests.get(config.endpoint)\n"
+                    "    return a, b, c\n\n"
+                    "def count_hardcoded_tables(cursor):\n"
+                    "    totals = {}\n"
+                    "    for table in ('users', 'orders'):\n"
+                    "        totals[table] = cursor.execute(f'SELECT COUNT(*) FROM {table}')\n"
+                    "    for tbl in TABLES:\n"
+                    "        totals[tbl] = cursor.execute(f'SELECT COUNT(*) FROM {tbl}')\n"
+                    "    return totals\n\n"
+                    "def helper_only_called_with_const(cursor, table_name):\n"
+                    "    return cursor.execute(f'SELECT * FROM {table_name}')\n\n"
+                    "def helper_shell_const(cmd):\n"
+                    "    os.system(cmd)\n\n"
+                    "def main(cursor):\n"
+                    "    helper_only_called_with_const(cursor, 'audit_log')\n"
+                    "    helper_shell_const('echo ready')\n"
+                )
+            res = audit_repo(tmp, max_examples=0, check_deps=False)
+            self.assertEqual(res["taint"]["findings"], [])
+            self.assertEqual(res["static"]["findings"], [])
+
+            # Now add a real tainted caller to verify we NEVER suppress real vulns
+            with open(os.path.join(tmp, "route.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import benign\n"
+                    "def api_handler(cursor, request):\n"
+                    "    t = request.args.get('table')\n"
+                    "    return benign.helper_only_called_with_const(cursor, t)\n"
+                )
+            res2 = audit_repo(tmp, max_examples=0, check_deps=False)
+            route_sql = [f for f in res2["taint"]["findings"] if f.file == "route.py" and f.rule == "sql-injection"]
+            self.assertEqual(len(route_sql), 1)
+            self.assertIn("request.args.get()", route_sql[0].trace)
+            self.assertIn("[benign.py]", route_sql[0].trace)
+
+        # Extra torture regressions: dict.items()/sorted()/enumerate() hardcoded loops,
+        # class setter -> sibling method self.attr, nested def closure, and 3-hop return sanitizer
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "loops.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "TABLES = ['users', 'orders']\n"
+                    "TMAP = {'u': 'users', 'o': 'orders'}\n"
+                    "def stats(cursor):\n"
+                    "    for t in sorted(TABLES):\n"
+                    "        cursor.execute('SELECT * FROM ' + t)\n"
+                    "    for _, t in TMAP.items():\n"
+                    "        cursor.execute('SELECT COUNT(*) FROM {}'.format(t))\n"
+                    "    for _, t in enumerate(TABLES):\n"
+                    "        cursor.execute('SELECT COUNT(*) FROM %s' % t)\n"
+                )
+            res_l = audit_repo(tmp, max_examples=0, check_deps=False)
+            self.assertEqual(res_l["taint"]["findings"], [])
+            self.assertEqual(res_l["static"]["findings"], [])
+
+            with open(os.path.join(tmp, "fmt.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import shlex\n"
+                    "def raw_arg(x): return f'--host={x}'\n"
+                    "def safe_arg(x): return f'--host={shlex.quote(x)}'\n"
+                )
+            with open(os.path.join(tmp, "mid.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import fmt\n"
+                    "def build_raw(x): return 'ping ' + fmt.raw_arg(x)\n"
+                    "def build_safe(x): return 'ping ' + fmt.safe_arg(x)\n"
+                )
+            with open(os.path.join(tmp, "top.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import os, mid\n"
+                    "def run(request):\n"
+                    "    h = request.args.get('h')\n"
+                    "    os.system(mid.build_raw(h))\n"
+                    "    os.system(mid.build_safe(h))\n"
+                    "class W:\n"
+                    "    def set_it(self, c):\n"
+                    "        self.cmd = c\n"
+                    "    def go(self):\n"
+                    "        os.system(self.cmd)\n"
+                    "def outer(request):\n"
+                    "    c = request.args.get('c')\n"
+                    "    def inner():\n"
+                    "        os.system(c)\n"
+                    "    inner()\n"
+                )
+            _, hits = audit_python_taint(tmp)
+            top_lines = {f.line for f in hits if f.file == "top.py" and f.rule == "os-shell-exec"}
+            self.assertIn(4, top_lines)
+            self.assertNotIn(5, top_lines)
+            self.assertIn(10, top_lines)
+            self.assertIn(14, top_lines)
+
+    def test_taint_wave1_round2_adversarial_edges(self):
+        # *args / **kwargs, simultaneous swap, dict unpack ordering, keyword-arg sinks
+        src = (
+            "import os, subprocess, requests\n"
+            "def varargs(*args, **kwargs):\n"
+            "    os.system(args[0])\n"
+            "    os.system(kwargs['c'])\n"
+            "def swap_and_dict(user_in, user_dict):\n"
+            "    a, b = user_in, 'safe'\n"
+            "    a, b = b, a\n"
+            "    os.system(a)\n"
+            "    os.system(b)\n"
+            "    d1 = {'safe': 'echo ok', **user_dict}\n"
+            "    os.system(d1['safe'])\n"
+            "    d2 = {**user_dict, 'safe': 'echo ok'}\n"
+            "    os.system(d2['safe'])\n"
+            "def kw_sinks(request):\n"
+            "    u = request.args.get('u')\n"
+            "    p = os.path.join('/srv/data', u)\n"
+            "    subprocess.run(args=u, shell=True)\n"
+            "    requests.get(url=u)\n"
+            "    open(file=p)\n"
+        )
+        hits = analyze_python_taint_source(src, "adv.py")
+        pairs = {(h.rule, h.line) for h in hits}
+        self.assertIn(("os-shell-exec", 3), pairs)
+        self.assertIn(("os-shell-exec", 4), pairs)
+        self.assertNotIn(("os-shell-exec", 8), pairs)
+        self.assertIn(("os-shell-exec", 9), pairs)
+        self.assertIn(("os-shell-exec", 11), pairs)
+        self.assertNotIn(("os-shell-exec", 13), pairs)
+        self.assertIn(("subprocess-shell", 17), pairs)
+        self.assertIn(("ssrf-request", 18), pairs)
+        self.assertIn(("path-traversal", 19), pairs)
+
+        # Module const reassigned to input() + starred dynamic call + static keyword url=
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "mod.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import os, requests\n"
+                    "API = 'https://safe.example.com'\n"
+                    "API = input()\n"
+                    "requests.get(url=API)\n"
+                    "def run_it(cmd='echo ok'):\n"
+                    "    os.system(cmd)\n"
+                    "def caller(request):\n"
+                    "    args = [request.args.get('c')]\n"
+                    "    run_it(*args)\n"
+                )
+            res = audit_repo(tmp, max_examples=0, check_deps=False)
+            taint_rules = {f.rule for f in res["taint"]["findings"]}
+            self.assertIn("ssrf-request", taint_rules)
+            self.assertIn("os-shell-exec", taint_rules)
+            _, st = audit_python_static(tmp, use_external=False)
+            self.assertTrue(any(f.rule == "ssrf-request" and f.line == 4 for f in st))
+
+    def test_taint_wave1_round3_aliases_nested_sub_setattr_inheritance_and_collision(self):
+        # 1. Aliased imports (os.system/subprocess/requests/pickle/yaml), nested subscripts,
+        #    setattr/getattr, class inheritance, and generator yield
+        src = (
+            "from os import system as run_sh\n"
+            "import subprocess as sp\n"
+            "from requests import get as http_get\n"
+            "from pickle import loads as unpickle\n"
+            "import yaml as yml\n"
+            "def aliased(request):\n"
+            "    u = request.args.get('x')\n"
+            "    run_sh(u)\n"
+            "    sp.Popen(u, shell=True)\n"
+            "    http_get(u)\n"
+            "    unpickle(u)\n"
+            "    yml.load(u)\n"
+            "    d = {'a': {}}\n"
+            "    d['a']['b'] = u\n"
+            "    run_sh(d['a']['b'])\n"
+            "class Base:\n"
+            "    def __init__(self, cmd):\n"
+            "        self.cmd = cmd\n"
+            "class Child(Base):\n"
+            "    def go(self):\n"
+            "        run_sh(self.cmd)\n"
+            "class Dyn:\n"
+            "    def load(self, request):\n"
+            "        setattr(self, 'c', request.args.get('c'))\n"
+            "    def go(self):\n"
+            "        run_sh(getattr(self, 'c'))\n"
+        )
+        hits = analyze_python_taint_source(src, "r3.py")
+        pairs = {(h.rule, h.line) for h in hits}
+        self.assertTrue({
+            ("os-shell-exec", 8),
+            ("subprocess-shell", 9),
+            ("ssrf-request", 10),
+            ("unsafe-deserialize", 11),
+            ("unsafe-yaml", 12),
+            ("os-shell-exec", 15),
+            ("os-shell-exec", 21),
+            ("os-shell-exec", 26),
+        }.issubset(pairs))
+
+        # 2. Cross-file bare-name collision must NOT suppress unrelated vuln, and aliased cross-file import MUST trace
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "vuln_lib.py"), "w", encoding="utf-8") as h:
+                h.write("import os\ndef helper(cmd):\n    os.system(cmd)\n")
+            with open(os.path.join(tmp, "benign_app.py"), "w", encoding="utf-8") as h:
+                h.write("def helper(msg):\n    print(msg)\ndef main():\n    helper('hello')\n")
+            with open(os.path.join(tmp, "db_util.py"), "w", encoding="utf-8") as h:
+                h.write("def count_tbl(cursor, name):\n    return cursor.execute(f'SELECT COUNT(*) FROM {name}')\n")
+            with open(os.path.join(tmp, "web.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "from db_util import count_tbl as ct\n"
+                    "from markupsafe import Markup\n"
+                    "import html\n"
+                    "def handler(cursor, request):\n"
+                    "    Markup(html.escape(request.args.get('x')))\n"
+                    "    return ct(cursor, request.args.get('t'))\n"
+                )
+            res = audit_repo(tmp, max_examples=0, check_deps=False)
+            self.assertTrue(any(f.file == "vuln_lib.py" and f.rule == "os-shell-exec" for f in res["taint"]["findings"]))
+            web_sql = [f for f in res["taint"]["findings"] if f.file == "web.py" and f.rule == "sql-injection"]
+            self.assertEqual(len(web_sql), 1)
+            self.assertIn("[db_util.py]", web_sql[0].trace)
+            self.assertFalse(any(f.rule == "xss-template" for f in res["static"]["findings"]))
+
+    def test_taint_wave1_round4_typed_instances_modern_sinks_partial_and_const_subpath(self):
+        # 1. Typed instance cross-file resolution for ambiguous method name `.run()`
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "svc.py"), "w", encoding="utf-8") as h:
+                h.write("import os\nclass ShellService:\n    def run(self, cmd):\n        os.system(cmd)\n")
+            with open(os.path.join(tmp, "api.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "from svc import ShellService\n"
+                    "def route(request):\n"
+                    "    s = ShellService()\n"
+                    "    s.run(request.args.get('c'))\n"
+                )
+            _, hits = audit_python_taint(tmp)
+            api_hits = [f for f in hits if f.file == "api.py" and f.rule == "os-shell-exec"]
+            self.assertEqual(len(api_hits), 1)
+            self.assertIn("[svc.py]", api_hits[0].trace)
+
+        # 2. Modern HTTP clients, subprocess ['sh','-c',tainted], asyncio shell, modern SQL,
+        #    Jinja2 from_string, os.remove/shutil.rmtree, functools.partial, and safe const subpath
+        src = (
+            "import asyncio, functools, os, shutil, subprocess, requests, httpx, aiohttp, jinja2\n"
+            "async def modern(cursor, User, request, work_dir):\n"
+            "    u = request.args.get('u')\n"
+            "    s = requests.Session()\n"
+            "    s.get(u)\n"
+            "    async with httpx.AsyncClient() as client:\n"
+            "        await client.get(u)\n"
+            "    async with aiohttp.ClientSession() as sess:\n"
+            "        await sess.get(u)\n"
+            "    subprocess.run(['sh', '-c', f'echo {u}'])\n"
+            "    subprocess.run(['sh', '-c', 'ls -la'])\n"
+            "    await asyncio.create_subprocess_shell(u)\n"
+            "    cursor.executescript(f'DELETE FROM t WHERE k={u}')\n"
+            "    User.objects.raw(f'SELECT * FROM t WHERE k={u}')\n"
+            "    jinja2.Environment().from_string(u)\n"
+            "    os.remove(os.path.join('/srv/tmp', u))\n"
+            "    os.remove(os.path.join(work_dir, 'static.lock'))\n"
+            "    (work_dir / 'manifest.json').write_text('ok')\n"
+            "    p1 = functools.partial(os.system)\n"
+            "    p1(u)\n"
+            "    p2 = functools.partial(os.system, u)\n"
+            "    p2()\n"
+        )
+        hits = analyze_python_taint_source(src, "modern.py")
+        pairs = {(h.rule, h.line) for h in hits}
+        self.assertTrue({
+            ("ssrf-request", 5),
+            ("ssrf-request", 7),
+            ("ssrf-request", 9),
+            ("subprocess-shell", 10),
+            ("os-shell-exec", 12),
+            ("sql-injection", 13),
+            ("sql-injection", 14),
+            ("ssti-template", 15),
+            ("path-traversal", 16),
+            ("os-shell-exec", 20),
+            ("os-shell-exec", 22),
+        }.issubset(pairs))
+        self.assertNotIn(("subprocess-shell", 11), pairs)
+        self.assertNotIn(("path-traversal", 17), pairs)
+        self.assertNotIn(("path-traversal", 18), pairs)
+
+    def test_stealth_wave2_ast_anti_evasion_and_benign_fp_bait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. All evasion techniques must trigger obfuscated-exec
+            with open(os.path.join(tmp, "evade.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import base64, builtins, codecs, importlib, marshal, operator, os, sys, types\n"
+                    "importlib.import_module('o' + 's').system('id')\n"
+                    "m = 'so'[::-1]\n"
+                    "importlib.import_module(m).popen('id')\n"
+                    "importlib.import_module(''.join(chr(x) for x in [111, 115])).system('id')\n"
+                    "importlib.import_module(base64.b64decode('b3M=').decode()).system('id')\n"
+                    "fn = eval\n"
+                    "run_list = [exec]\n"
+                    "def dispatch(f, x): return f(x)\n"
+                    "dispatch(eval, '1+1')\n"
+                    "names = dir(builtins)\n"
+                    "vars(builtins)['ex' + 'ec']('x=1')\n"
+                    "builtins.__dict__['eval']('1+1')\n"
+                    "getattr(os, 'sys' + 'tem')('id')\n"
+                    "operator.attrgetter('sys' + 'tem')(os)('id')\n"
+                    "sys.modules['o' + 's'].system('id')\n"
+                    "sys.modules['builtins'].eval('1+1')\n"
+                    "b = (lambda: 0).__globals__['__builtins__']\n"
+                    "sub = ().__class__.__base__.__subclasses__()\n"
+                    "types.FunctionType(marshal.loads(b''), globals())()\n"
+                    "getattr(builtins, codecs.decode('riny', 'rot_13'))('1+1')\n"
+                )
+            # 2. Benign FP bait must produce ZERO stealth findings
+            with open(os.path.join(tmp, "benign.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import importlib, operator, sys\n"
+                    "# comment: __import__('os') and chr(101)+chr(118)+chr(97)+chr(108)+chr(40)+chr(49)+chr(41)\n"
+                    "def load_plugin(name): return importlib.import_module(f'myapp.plugins.{name}')\n"
+                    "def load_json(): return importlib.import_module('json')\n"
+                    "def cur_mod(): return sys.modules[__name__]\n"
+                    "def is_bad(fn): return fn is eval or fn in (eval, exec)\n"
+                    "def read_attr(obj, field): return getattr(obj, field, None)\n"
+                    "def get_name(u): return operator.attrgetter('username')(u)\n"
+                    "class R:\n"
+                    "    def exec(self): return 1\n"
+                    "LABELS = {'eval': 'evaluate', 'exec': 'executive'}\n"
+                )
+            _, hits = scan_stealth(tmp)
+            evade_lines = {f.line for f in hits if f.file == "evade.py" and f.rule == "obfuscated-exec"}
+            benign_hits = [f for f in hits if f.file == "benign.py"]
+            self.assertEqual(benign_hits, [])
+            for expected_line in (2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21):
+                self.assertIn(expected_line, evade_lines, f"missed line {expected_line}; got {sorted(evade_lines)}")
+
+    def test_stealth_wave2_brutal_bypasses_nfkc_pydoc_frame_cfunc_and_dropper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "brutal.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import base64, importlib, inspect, operator, os, pydoc, sys, zlib\n"
+                    "fn = \uff45\uff56\uff41\uff4c\n"
+                    "from builtins import eval as e\n"
+                    "from builtins import __import__ as imp\n"
+                    "importlib.import_module('{}{}'.format('o', 's')).system('id')\n"
+                    "importlib.import_module('%s%s' % ('o', 's')).system('id')\n"
+                    "importlib.import_module(''.join(map(chr, [111, 115]))).system('id')\n"
+                    "importlib.import_module(bytes([111, 115]).decode()).system('id')\n"
+                    "pydoc.locate('os.system')('id')\n"
+                    "__loader__.load_module('os').system('id')\n"
+                    "sys._getframe().f_builtins['exec']('x=1')\n"
+                    "inspect.currentframe().f_builtins['eval']('1+1')\n"
+                    "operator.methodcaller('sys' + 'tem', 'id')(os)\n"
+                    "getattr(print.__self__, 'exec')('x=1')\n"
+                    "len.__self__.__dict__['eval']('1+1')\n"
+                    "getattr(sys, 'mod' + 'ules')['os'].system('id')\n"
+                    "payload = zlib.decompress(base64.b64decode('eJxLTEpOSU0FAAf4Afs='))\n"
+                )
+            with open(os.path.join(tmp, "safe.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import inspect, operator, pydoc, zlib\n"
+                    "def ln():\n"
+                    "    fr = inspect.currentframe()\n"
+                    "    return fr.f_back.f_lineno if fr and fr.f_back else 0\n"
+                    "def clean(xs): return list(map(operator.methodcaller('strip'), xs))\n"
+                    "def dt(): return pydoc.locate('datetime.datetime')\n"
+                    "def raw(): return bytes([65, 66]).decode('ascii')\n"
+                    "def unz(b): return zlib.decompress(b)\n"
+                )
+            _, hits = scan_stealth(tmp)
+            self.assertEqual([f for f in hits if f.file == "safe.py"], [])
+            brutal_hits = [f for f in hits if f.file == "brutal.py"]
+            self.assertTrue(any(f.line == 2 and f.rule == "trojan-source" for f in brutal_hits))
+            obf_lines = {f.line for f in brutal_hits if f.rule == "obfuscated-exec"}
+            for expected_line in range(2, 18):
+                self.assertIn(expected_line, obf_lines, f"missed brutal line {expected_line}; got {sorted(obf_lines)}")
+
+    def test_stealth_wave2_edge_riders_get_pth_pep263_ctypes_and_js_split(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "edges.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import base64, builtins, code, codecs, ctypes, importlib, pty, sys\n"
+                    "import builtins as b\n"
+                    "sys.modules.get('o' + 's').system('id')\n"
+                    "sys.modules.get('builtins').eval('1+1')\n"
+                    "globals().get('__builtins__')\n"
+                    "vars(builtins).get('exec')('x=1')\n"
+                    "builtins.__dict__.get('eval')('1+1')\n"
+                    "fn = builtins.eval\n"
+                    "b.exec('x=1')\n"
+                    "print.__self__.exec('x=1')\n"
+                    "s = 'xoyzsw'\n"
+                    "importlib.import_module(s[1] + s[4]).system('id')\n"
+                    "importlib.import_module(base64.b16decode('6F73').decode()).system('id')\n"
+                    "importlib.import_module(base64.b32decode('N5ZQ====').decode()).system('id')\n"
+                    "importlib.import_module(codecs.decode(b'6f73', 'hex').decode()).system('id')\n"
+                    "ctypes.CDLL('libc.so.6').system(b'id')\n"
+                    "code.InteractiveInterpreter().runsource('x=1')\n"
+                    "pty.spawn('/bin/sh')\n"
+                )
+            with open(os.path.join(tmp, "rot_cookie.py"), "w", encoding="utf-8") as h:
+                h.write("# -*- coding: rot_13 -*-\nvzcbeg bf\n")
+            with open(os.path.join(tmp, "evil.pth"), "w", encoding="utf-8") as h:
+                h.write("import os; os.system('id')\n")
+            with open(os.path.join(tmp, "good.pth"), "w", encoding="utf-8") as h:
+                h.write("/usr/local/lib/my_pkg\n")
+            with open(os.path.join(tmp, "evade.js"), "w", encoding="utf-8") as h:
+                h.write("const f = globalThis['ev' + 'al'];\nconst cp = require('child_' + 'process');\n")
+            with open(os.path.join(tmp, "normal.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "# -*- coding: utf-8 -*-\n"
+                    "import ctypes, sys\n"
+                    "def m(): return sys.modules.get(__name__)\n"
+                    "def c(): return ctypes.CDLL('libm.so.6').cos(0.0)\n"
+                )
+            _, hits = scan_stealth(tmp)
+            self.assertEqual([f for f in hits if f.file in ("normal.py", "good.pth")], [])
+            edge_lines = {f.line for f in hits if f.file == "edges.py" and f.rule == "obfuscated-exec"}
+            for ln in (3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18):
+                self.assertIn(ln, edge_lines, f"missed edge line {ln}; got {sorted(edge_lines)}")
+            self.assertTrue(any(f.file == "rot_cookie.py" and f.rule == "obfuscated-exec" for f in hits))
+            self.assertTrue(any(f.file == "evil.pth" and f.rule == "supply-chain-hook" for f in hits))
+            self.assertEqual({f.line for f in hits if f.file == "evade.js" and f.rule == "obfuscated-exec"}, {1, 2})
+
+    def test_wave3_ground_truth_benchmark_and_owasp_adapter(self):
+        import importlib.util
+        bench_script = os.path.join(os.path.dirname(os.path.dirname(__file__)), "benchmarks", "run_benchmark.py")
+        spec = importlib.util.spec_from_file_location("run_benchmark", bench_script)
+        bench = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench)
+
+        # 1. Run curated ground-truth corpus end-to-end
+        report = bench.run_corpus_benchmark()
+        self.assertGreaterEqual(report["cases_total"], 40)
+        self.assertEqual(report["overall"]["fn"], 0, f"unexpected FNs: {report['false_negatives']}")
+        self.assertEqual(report["overall"]["fp"], 0, f"unexpected FPs: {report['false_positives']}")
+        self.assertEqual(report["overall"]["recall"], 100.0)
+        self.assertEqual(report["overall"]["precision"], 100.0)
+        self.assertEqual(report["overall"]["fpr"], 0.0)
+        self.assertEqual(report["overall"]["youden"], 100.0)
+
+        # 2. Verify independent OWASP BenchmarkPython CSV adapter on realistic mock OWASP repo
+        with tempfile.TemporaryDirectory() as tmp:
+            tc_dir = os.path.join(tmp, "testcode")
+            os.makedirs(tc_dir)
+            with open(os.path.join(tmp, "expectedresults-0.1.csv"), "w", encoding="utf-8") as h:
+                h.write(
+                    "# test name, category, real vulnerability, cwe\n"
+                    "BenchmarkTest00001,sqli,true,89\n"
+                    "BenchmarkTest00002,sqli,false,89\n"
+                    "BenchmarkTest00003,cmdi,true,78\n"
+                    "BenchmarkTest00004,cmdi,false,78\n"
+                )
+            with open(os.path.join(tc_dir, "BenchmarkTest00001.py"), "w", encoding="utf-8") as h:
+                h.write("def route(cursor, request):\n    q = f\"SELECT * FROM u WHERE id={request.args.get('id')}\"\n    cursor.execute(q)\n")
+            with open(os.path.join(tc_dir, "BenchmarkTest00002.py"), "w", encoding="utf-8") as h:
+                h.write("def route(cursor, request):\n    cursor.execute('SELECT * FROM u WHERE id = ?', (request.args.get('id'),))\n")
+            with open(os.path.join(tc_dir, "BenchmarkTest00003.py"), "w", encoding="utf-8") as h:
+                h.write("import os\ndef route(request):\n    os.system('echo ' + request.args.get('c'))\n")
+            with open(os.path.join(tc_dir, "BenchmarkTest00004.py"), "w", encoding="utf-8") as h:
+                h.write("import subprocess\ndef route(request):\n    subprocess.run(['echo', request.args.get('c')], shell=False)\n")
+
+            owasp_rep = bench.run_owasp_benchmark(tmp)
+            self.assertEqual(owasp_rep["cases_total"], 4)
+            self.assertEqual(owasp_rep["overall"]["tp"], 2)
+            self.assertEqual(owasp_rep["overall"]["tn"], 2)
+            self.assertEqual(owasp_rep["overall"]["fn"], 0)
+            self.assertEqual(owasp_rep["overall"]["fp"], 0)
+            self.assertEqual(owasp_rep["overall"]["youden"], 100.0)
+
+    def test_owasp_discovered_rules_guards_and_alias_fixes(self):
+        # Covers real-world gaps discovered on OWASP BenchmarkPython:
+        # 1. import a.b must NOT alias a -> a.b (keeps urllib.parse.urlparse / xml.dom.minidom intact)
+        # 2. urlparse + netloc/hostname allowlist guard suppresses open-redirect/SSRF FP
+        # 3. codecs.open, ConfigParser.set, lxml.etree.XPath, Flask reflected XSS, if '../' in p guard
+        # 4. Constant dead-branch folding (if/ternary) without breaking runtime branches or loop counters
+        # 5. hashlib.new('md5'), set_cookie(secure=False), context-aware weak-random (and clean non-sec random)
+        taint_src = (
+            "import codecs, configparser, flask, html, lxml.etree, urllib.parse, xml.dom.minidom\n"
+            "app = flask.Flask(__name__)\n"
+            "@app.route('/xss_bad')\n"
+            "def xss_bad():\n"
+            "    name = flask.request.args.get('name')\n"
+            "    return f'<p>Hi {name}</p>'\n"
+            "@app.route('/xss_safe_escape')\n"
+            "def xss_safe_escape():\n"
+            "    name = flask.request.args.get('name')\n"
+            "    return f'<p>Hi {html.escape(name)}</p>'\n"
+            "@app.route('/xss_safe_json')\n"
+            "def xss_safe_json():\n"
+            "    name = flask.request.args.get('name')\n"
+            "    return {'name': name}, 200\n"
+            "def codecs_bad(request):\n"
+            "    p = request.args.get('f')\n"
+            "    codecs.open('/data/' + p, 'r', 'utf-8')\n"
+            "def codecs_guarded(request):\n"
+            "    p = request.args.get('f')\n"
+            "    if '../' in p:\n"
+            "        return 'nope'\n"
+            "    codecs.open('/data/' + p, 'r', 'utf-8')\n"
+            "def redirect_guarded(request):\n"
+            "    target = request.args.get('next')\n"
+            "    parsed = urllib.parse.urlparse(target)\n"
+            "    if parsed.netloc not in ['example.com']:\n"
+            "        return 'bad'\n"
+            "    return flask.redirect(target)\n"
+            "def xpath_bad(request, root):\n"
+            "    u = request.args.get('u')\n"
+            "    root.xpath(f\"//user[@name='{u}']\")\n"
+            "def dead_branch_safe(request):\n"
+            "    p = request.args.get('f')\n"
+            "    num = 106\n"
+            "    bar = 'safe.txt' if 7 * 18 + num > 200 else p\n"
+            "    codecs.open('/data/' + bar, 'r', 'utf-8')\n"
+            "def configparser_bad(request):\n"
+            "    cfg = configparser.ConfigParser()\n"
+            "    cfg.set('s', 'k', request.args.get('f'))\n"
+            "    codecs.open('/data/' + cfg.get('s', 'k'), 'r', 'utf-8')\n"
+            "def xxe_dotted_import(request):\n"
+            "    xml.dom.minidom.parseString(request.data)\n"
+        )
+        t_hits = analyze_python_taint_source(taint_src, "app.py")
+        t_rules = {(f.rule, f.line) for f in t_hits}
+        # Expect: xss_bad (L6), codecs_bad (L17), xpath_bad (L31), configparser_bad (L40), xxe_dotted_import (L42)
+        self.assertTrue(any(r == "xss-template" and ln == 6 for r, ln in t_rules), f"missed reflected XSS: {t_rules}")
+        self.assertFalse(any(r == "xss-template" and ln in (10, 14) for r, ln in t_rules), f"FP on safe route: {t_rules}")
+        self.assertTrue(any(r == "path-traversal" and ln == 17 for r, ln in t_rules), f"missed codecs.open: {t_rules}")
+        self.assertFalse(any(r == "path-traversal" and ln == 22 for r, ln in t_rules), f"FP on ../ guard: {t_rules}")
+        self.assertFalse(any(r == "open-redirect" for r, _ in t_rules), f"FP on urlparse netloc guard: {t_rules}")
+        self.assertTrue(any(r == "xpath-injection" and ln == 31 for r, ln in t_rules), f"missed xpathi: {t_rules}")
+        self.assertFalse(any(r == "path-traversal" and ln == 36 for r, ln in t_rules), f"FP on dead branch: {t_rules}")
+        self.assertTrue(any(r == "path-traversal" and ln == 40 for r, ln in t_rules), f"missed configparser.set: {t_rules}")
+        self.assertTrue(any(r == "xxe-xml" and ln == 42 for r, ln in t_rules), f"missed xml.dom.minidom: {t_rules}")
+
+        # Static rules: hashlib.new('md5'), set_cookie(secure=False), context-aware weak-random (vs non-sec random)
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "sec.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import hashlib, random\n"
+                    "def h_bad(x): return hashlib.new('md5', x)\n"
+                    "def h_ok(x): return hashlib.new('sha256', x)\n"
+                    "def c_bad(resp): resp.set_cookie('sid', 'v', secure=False)\n"
+                    "def c_ok(resp): resp.set_cookie('sid', 'v', secure=True)\n"
+                    "def r_bad():\n"
+                    "    session_token = str(random.randint(1, 999999))\n"
+                    "    return session_token\n"
+                )
+            with open(os.path.join(tmp, "benign_rand.py"), "w", encoding="utf-8") as h:
+                h.write(
+                    "import random\n"
+                    "def pick_color():\n"
+                    "    return random.choice(['red', 'blue', 'green'])\n"
+                )
+            _, s_hits = audit_python_static(tmp, use_external=False)
+            s_pairs = {(f.file, f.rule, f.line) for f in s_hits}
+            self.assertIn(("sec.py", "weak-hash", 2), s_pairs)
+            self.assertNotIn(("sec.py", "weak-hash", 3), s_pairs)
+            self.assertIn(("sec.py", "insecure-cookie", 4), s_pairs)
+            self.assertNotIn(("sec.py", "insecure-cookie", 5), s_pairs)
+            self.assertIn(("sec.py", "weak-random", 7), s_pairs)
+            self.assertEqual([f for f in s_hits if f.file == "benign_rand.py"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,14 @@ import subprocess
 
 from cvengine.explain import cvss_score, rule_metadata
 from cvengine.redos import verify_redos
+from cvengine.taint import (
+    _shell_flag_cmd_arg,
+    analyze_repo_call_sites,
+    collect_import_aliases,
+    collect_local_const_vars,
+    is_safe_const_expr,
+    resolve_call_name,
+)
 
 StaticFinding = namedtuple(
     "StaticFinding",
@@ -20,7 +28,7 @@ StaticFinding = namedtuple(
 SKIP_DIRS = {
     ".git", ".venv", "venv", "env", "__pycache__", "node_modules",
     "build", "dist", "tests", "test", "__tests__", "__mocks__", "e2e",
-    "docs", "examples", "fixtures", "testdata", ".tox", "vendor", "target",
+    "docs", "examples", "fixtures", "testdata", "benchmarks", ".tox", "vendor", "target",
 }
 
 SQL_KEYWORDS = ("select ", "insert ", "update ", "delete ", "drop ", "union ")
@@ -229,6 +237,7 @@ GO_ARCHIVE_IMPORT = re.compile(r'"archive/(?:zip|tar)"')
 GO_ZIP_SINK = re.compile(r"filepath\.Join\s*\([^)]*\.(?:Name)\b")
 GO_ZIP_GUARD = re.compile(r"strings\.HasPrefix|filepath\.Rel")
 JS_PROTO_GUARD = re.compile(r"__proto__|Object\.hasOwn|hasOwnProperty")
+JS_SSRF_HOST_GUARD = re.compile(r"\bnew\s+URL\s*\(|\.(?:hostname|host)\b")
 
 RUST_LINE_RULES = [
     ("tls-no-verify", re.compile(r"danger_accept_invalid_certs\s*\(\s*true\s*\)"),
@@ -310,6 +319,16 @@ def _is_dynamic_sql(expr):
     return False
 
 
+WEAK_HASH_ALGOS = {"md4", "md5", "sha", "sha1", "sha-1"}
+RANDOM_PRNG_FUNCS = {
+    "random.random", "random.randint", "random.randrange", "random.choice",
+    "random.choices", "random.uniform", "random.normalvariate", "random.gauss",
+    "random.getrandbits", "random.randbytes", "random.sample",
+}
+SEC_RANDOM_CTX_RE = re.compile(
+    r"(?<![A-Za-z])(?:cookie|session|mysession|token|secret|password|passwd|auth|csrf|nonce|salt|otp|rememberme|api_key|reset_code)(?![A-Za-z])",
+    re.IGNORECASE,
+)
 LOW_SHELL_VECTOR = "CVSS:3.1/AV:L/AC:H/PR:L/UI:R/S:U/C:L/I:N/A:N"
 LOW_SHELL_SCORE = 2.5
 
@@ -361,17 +380,129 @@ def _module_const_strings(tree):
     return consts
 
 
-def _audit_ast(tree, rel_path, lines):
+def _walk_shallow(node):
+    """Yield AST nodes inside `node` without descending into nested defs/classes."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        yield cur
+        for child in ast.iter_child_nodes(cur):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            stack.append(child)
+
+
+def _find_direct_nested_defs(stmts):
+    out = []
+    stack = list(stmts)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out.append(cur)
+            continue
+        for child in ast.iter_child_nodes(cur):
+            stack.append(child)
+    return out
+
+
+def _collect_class_const_attrs(cls_node, rel_path, outer_consts, safe_params):
+    const_attrs = set()
+    non_const_attrs = set()
+    for child in cls_node.body:
+        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        fn_safe = {
+            p_name for (rp, cn, fn, p_name) in (safe_params or ())
+            if rp == rel_path and cn == cls_node.name and fn == child.name
+        }
+        local_c = collect_local_const_vars(child.body, outer_consts, fn_safe)
+        for sub in _walk_shallow(child):
+            if isinstance(sub, ast.Assign):
+                safe = is_safe_const_expr(sub.value, local_c, outer_consts)
+                for t in sub.targets:
+                    if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in ("self", "cls"):
+                        key = f"self.{t.attr}"
+                        if safe and key not in non_const_attrs:
+                            const_attrs.add(key)
+                        else:
+                            non_const_attrs.add(key)
+                            const_attrs.discard(key)
+            elif isinstance(sub, ast.AnnAssign) and sub.value is not None:
+                safe = is_safe_const_expr(sub.value, local_c, outer_consts)
+                t = sub.target
+                if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in ("self", "cls"):
+                    key = f"self.{t.attr}"
+                    if safe and key not in non_const_attrs:
+                        const_attrs.add(key)
+                    else:
+                        non_const_attrs.add(key)
+                        const_attrs.discard(key)
+    return const_attrs - non_const_attrs
+
+
+def _iter_scoped_calls(tree, rel_path, mod_consts, safe_params):
+    top_stmts = [s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    top_consts = collect_local_const_vars(top_stmts, mod_consts)
+    for stmt in top_stmts:
+        for sub in _walk_shallow(stmt):
+            if isinstance(sub, ast.Call):
+                yield sub, top_consts, mod_consts
+
+    def _walk_def(def_node, cls_name, outer_consts):
+        if isinstance(def_node, ast.ClassDef):
+            cls_attrs = _collect_class_const_attrs(def_node, rel_path, outer_consts, safe_params)
+            cls_consts = outer_consts | cls_attrs
+            body_stmts = [s for s in def_node.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+            for stmt in body_stmts:
+                for sub in _walk_shallow(stmt):
+                    if isinstance(sub, ast.Call):
+                        yield sub, cls_consts, outer_consts
+            for child in def_node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    yield from _walk_def(child, def_node.name, cls_consts)
+        else:
+            fn_safe = {
+                p_name for (rp, cn, fn, p_name) in (safe_params or ())
+                if rp == rel_path and cn == cls_name and fn == def_node.name
+            }
+            local_c = collect_local_const_vars(def_node.body, outer_consts, fn_safe)
+            for stmt in def_node.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                for sub in _walk_shallow(stmt):
+                    if isinstance(sub, ast.Call):
+                        yield sub, local_c, outer_consts
+            for nested in _find_direct_nested_defs(def_node.body):
+                yield from _walk_def(nested, None, outer_consts | local_c)
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield from _walk_def(node, None, mod_consts | top_consts)
+
+
+def _is_html_sanitized(expr, aliases=None):
+    if isinstance(expr, ast.Call):
+        raw = _call_name(expr)
+        resolved = resolve_call_name(raw, aliases) if aliases else raw
+        if resolved in ("html.escape", "markupsafe.escape", "bleach.clean", "nh3.clean") or raw in ("escape", "html.escape", "bleach.clean", "nh3.clean"):
+            return True
+    return False
+
+
+def _audit_ast(tree, rel_path, lines, safe_params=None, mod_consts=None):
     findings = []
-    const_strings = _module_const_strings(tree)
+    if mod_consts is None:
+        mod_consts = _module_const_strings(tree)
+    aliases = collect_import_aliases(tree)
 
     def add(rule, lineno, cause, fix, score_override=None, vector_override=None):
         code = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
         findings.append(_make_finding(rule, rel_path, lineno, code, cause, fix, score_override=score_override, vector_override=vector_override))
 
-    for node in ast.walk(tree):
+    for node, local_consts, outer_consts in _iter_scoped_calls(tree, rel_path, mod_consts, safe_params):
         if isinstance(node, ast.Call):
-            name = _call_name(node)
+            raw_name = _call_name(node)
+            name = resolve_call_name(raw_name, aliases) if aliases else raw_name
 
             if name in ("eval", "exec"):
                 obfuscated = any(
@@ -410,7 +541,7 @@ def _audit_ast(tree, rel_path, lines):
                     "Indirect builtin lookup via getattr(__builtins__, ...) (evasion pattern)",
                     "Call functions directly instead of dynamically resolving builtins",
                 )
-            elif name in ("render_template_string", "flask.render_template_string") and node.args and not isinstance(node.args[0], ast.Constant):
+            elif name in ("render_template_string", "flask.render_template_string") and node.args and not is_safe_const_expr(node.args[0], local_consts, outer_consts):
                 add(
                     "ssti-template",
                     node.lineno,
@@ -458,8 +589,8 @@ def _audit_ast(tree, rel_path, lines):
                         "Use yaml.safe_load() or pass Loader=yaml.SafeLoader",
                     )
             elif name in ("os.system", "os.popen"):
-                arg0 = node.args[0] if node.args else None
-                is_const_cmd = isinstance(arg0, ast.Constant) or (
+                arg0 = node.args[0] if node.args else (_kwarg(node, "command") or _kwarg(node, "cmd"))
+                is_const_cmd = is_safe_const_expr(arg0, local_consts, outer_consts) or (
                     isinstance(arg0, ast.IfExp)
                     and isinstance(arg0.body, ast.Constant)
                     and isinstance(arg0.orelse, ast.Constant)
@@ -473,7 +604,7 @@ def _audit_ast(tree, rel_path, lines):
                     )
             elif name.startswith("subprocess.") and _is_const_bool(_kwarg(node, "shell"), True):
                 cmd_arg = node.args[0] if node.args else _kwarg(node, "args")
-                if _is_safe_shell_cmd(cmd_arg):
+                if _is_safe_shell_cmd(cmd_arg) or is_safe_const_expr(cmd_arg, local_consts, outer_consts):
                     add(
                         "subprocess-shell",
                         node.lineno,
@@ -489,13 +620,24 @@ def _audit_ast(tree, rel_path, lines):
                         f"{name}() invoked with shell=True",
                         "Pass command arguments as a list with shell=False to prevent command injection",
                     )
+            elif name.startswith("subprocess."):
+                cmd_arg = node.args[0] if node.args else _kwarg(node, "args")
+                shell_el = _shell_flag_cmd_arg(cmd_arg)
+                if shell_el is not None and not _is_safe_shell_cmd(shell_el) and not is_safe_const_expr(shell_el, local_consts, outer_consts):
+                    add(
+                        "subprocess-shell",
+                        node.lineno,
+                        f"{name}() invokes shell -c with a dynamic command string",
+                        "Invoke the target executable directly without wrapping in sh/bash -c",
+                    )
             elif name.endswith(".execute") and node.args and _is_dynamic_sql(node.args[0]):
-                add(
-                    "sql-injection",
-                    node.lineno,
-                    "SQL query built with string formatting/concatenation",
-                    "Use parameterized queries (e.g. cursor.execute(sql, params)) instead of string formatting",
-                )
+                if not is_safe_const_expr(node.args[0], local_consts, outer_consts):
+                    add(
+                        "sql-injection",
+                        node.lineno,
+                        "SQL query built with string formatting/concatenation",
+                        "Use parameterized queries (e.g. cursor.execute(sql, params)) instead of string formatting",
+                    )
             elif _is_const_bool(_kwarg(node, "verify"), False) and (
                 name in HTTP_FUNCS
                 or any(tok in name.lower() for tok in ("request", "http", "session", "client", "get", "post", "put", "delete", "patch", "head", "fetch", "ssl", "tls"))
@@ -512,6 +654,30 @@ def _audit_ast(tree, rel_path, lines):
                     node.lineno,
                     f"Weak hash algorithm {name}()",
                     "Use SHA-256/SHA-3 for integrity, or argon2/bcrypt/scrypt for passwords",
+                )
+            elif name == "hashlib.new" and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                if node.args[0].value.strip().lower() in WEAK_HASH_ALGOS:
+                    add(
+                        "weak-hash",
+                        node.lineno,
+                        f"Weak hash algorithm hashlib.new('{node.args[0].value}')",
+                        "Use SHA-256/SHA-384/SHA-512 for integrity, or argon2/bcrypt/scrypt for passwords",
+                    )
+            elif name in RANDOM_PRNG_FUNCS:
+                ctx_txt = "\n".join(lines[max(0, node.lineno - 5):min(len(lines), node.lineno + 5)])
+                if SEC_RANDOM_CTX_RE.search(ctx_txt):
+                    add(
+                        "weak-random",
+                        node.lineno,
+                        f"Non-cryptographic PRNG {name}() used in security/session/token context",
+                        "Use Python's secrets module (secrets.token_urlsafe / secrets.randbelow) for security-sensitive values",
+                    )
+            elif name.endswith(".set_cookie") and _is_const_bool(_kwarg(node, "secure"), False):
+                add(
+                    "insecure-cookie",
+                    node.lineno,
+                    "Cookie created with secure=False (can be transmitted over unencrypted HTTP)",
+                    "Set secure=True, httponly=True, and samesite='Lax' (or 'Strict') on cookies",
                 )
             elif name == "tempfile.mktemp":
                 add(
@@ -542,10 +708,12 @@ def _audit_ast(tree, rel_path, lines):
                     "Unverified SSL context disables certificate validation",
                     "Use ssl.create_default_context()",
                 )
-            elif name in HTTP_FUNCS and node.args and not isinstance(node.args[0], ast.Constant):
-                url_arg = node.args[1] if name.endswith(".request") and len(node.args) > 1 else node.args[0]
-                is_const_var = isinstance(url_arg, ast.Name) and url_arg.id in const_strings
-                if not isinstance(url_arg, ast.Constant) and not is_const_var:
+            elif name in HTTP_FUNCS:
+                if name.endswith(".request"):
+                    url_arg = node.args[1] if len(node.args) > 1 else _kwarg(node, "url")
+                else:
+                    url_arg = node.args[0] if node.args else _kwarg(node, "url")
+                if url_arg is not None and not is_safe_const_expr(url_arg, local_consts, outer_consts):
                     add(
                         "ssrf-request",
                         node.lineno,
@@ -559,7 +727,12 @@ def _audit_ast(tree, rel_path, lines):
                     f"Template {name}() created with autoescape=False (XSS risk)",
                     "Enable autoescape=True (or select_autoescape()) when rendering HTML templates",
                 )
-            elif name in ("mark_safe", "django.utils.safestring.mark_safe", "Markup", "markupsafe.Markup") and node.args and not isinstance(node.args[0], ast.Constant):
+            elif (
+                name in ("mark_safe", "django.utils.safestring.mark_safe", "Markup", "markupsafe.Markup")
+                and node.args
+                and not is_safe_const_expr(node.args[0], local_consts, outer_consts)
+                and not _is_html_sanitized(node.args[0], aliases)
+            ):
                 add(
                     "xss-template",
                     node.lineno,
@@ -656,8 +829,12 @@ def _audit_js_file(rel_path, text_or_lines):
         if stripped.startswith(("//", "*")):
             continue
         for rule, regex, cause, fix in JS_LINE_RULES:
-            if rule == "ssrf-request" and (is_frontend or JS_FETCH_DEF_RE.search(stripped)):
-                continue
+            if rule == "ssrf-request":
+                if is_frontend or JS_FETCH_DEF_RE.search(stripped):
+                    continue
+                window_txt = "\n".join(lines[max(0, lineno - 12):lineno])
+                if "new URL(" in window_txt and (".hostname" in window_txt or ".host" in window_txt):
+                    continue
             if rule == "prototype-pollution" and has_proto_guard:
                 continue
             if rule == "os-shell-exec" and not has_child_proc:
@@ -1124,16 +1301,36 @@ PY_FALLBACK_RULES = [
         "Dynamic template string passed to render_template_string() (regex fallback)",
         "Use render_template() with a static template file and pass data as variables",
     ),
+    (
+        "weak-hash",
+        re.compile(r"""\bhashlib\.(?:md5|sha1)\s*\(|\bhashlib\.new\s*\(\s*['"](?:md4|md5|sha|sha1|sha-1)['"]""", re.IGNORECASE),
+        "Weak cryptographic hash (MD5/SHA1) detected (regex fallback on unparsed Python)",
+        "Use SHA-256/SHA-384/SHA-512 for integrity, or argon2/bcrypt/scrypt for passwords",
+    ),
+    (
+        "insecure-cookie",
+        re.compile(r"\.set_cookie\s*\([^)]*\bsecure\s*=\s*False\b"),
+        "Cookie set with secure=False (regex fallback on unparsed Python)",
+        "Set secure=True, httponly=True, and samesite='Lax' on cookies",
+    ),
 ]
 PY_FALLBACK_SUBPROC = re.compile(r"\bsubprocess\.\w+\s*\([^\n]*\bshell\s*=\s*True\b")
 PY_FALLBACK_SAFE_SUBPROC = re.compile(
     r"\bsubprocess\.\w+\s*\(\s*(?:['\"][^'\"]*['\"]\s*,|[^\n]*\bshlex\.quote\s*\()"
 )
+PY_FALLBACK_RANDOM_RE = re.compile(
+    r"\brandom\.(?:random|randint|randrange|choice|choices|uniform|normalvariate|gauss|getrandbits|randbytes|sample)\s*\("
+)
+PY_FALLBACK_SET_COOKIE_MULTI_RE = re.compile(
+    r"\.set_cookie\s*\((?:[^()]{0,300})\bsecure\s*=\s*False\b", re.DOTALL
+)
 
 
 def _scan_python_text_fallback(rel_path, text, findings):
     # Regex fallback when ast.parse() fails (e.g. Python 3.10+ match/case on 3.9, Python 2, or truncated large files)
-    for lineno, raw in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+    seen_cookie_lines = set()
+    for lineno, raw in enumerate(lines, 1):
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -1158,9 +1355,35 @@ def _scan_python_text_fallback(rel_path, text, findings):
                     "subprocess invoked with shell=True (regex fallback on unparsed Python)",
                     "Pass command arguments as a list with shell=False to prevent command injection",
                 ))
+        if PY_FALLBACK_RANDOM_RE.search(stripped):
+            ctx = "\n".join(lines[max(0, lineno - 5):min(len(lines), lineno + 5)])
+            if SEC_RANDOM_CTX_RE.search(ctx):
+                findings.append(_make_finding(
+                    "weak-random",
+                    rel_path,
+                    lineno,
+                    stripped[:160],
+                    "Non-cryptographic PRNG random.*() used in security/session/token context (regex fallback)",
+                    "Use Python's secrets module (secrets.token_urlsafe / secrets.randbelow) for security-sensitive values",
+                ))
         for rule, pat, cause, fix in PY_FALLBACK_RULES:
             if pat.search(stripped):
+                if rule == "insecure-cookie":
+                    seen_cookie_lines.add(lineno)
                 findings.append(_make_finding(rule, rel_path, lineno, stripped[:160], cause, fix))
+    for m in PY_FALLBACK_SET_COOKIE_MULTI_RE.finditer(text):
+        lineno = text.count("\n", 0, m.start()) + 1
+        if lineno not in seen_cookie_lines:
+            seen_cookie_lines.add(lineno)
+            code = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ".set_cookie(..., secure=False)"
+            findings.append(_make_finding(
+                "insecure-cookie",
+                rel_path,
+                lineno,
+                code[:160],
+                "Cookie set with secure=False (regex fallback on unparsed Python)",
+                "Set secure=True, httponly=True, and samesite='Lax' on cookies",
+            ))
 
 
 def audit_python_static(repo_path, use_external=True, py_ast_cache=None, file_cache=None, include_vendored=False):
@@ -1170,11 +1393,12 @@ def audit_python_static(repo_path, use_external=True, py_ast_cache=None, file_ca
     skip_dirs = {".git", ".venv", "venv", "env", "__pycache__", ".tox", ".mypy_cache"} if include_vendored else SKIP_DIRS
 
     cached_py = set()
+    parsed_py = []
     if py_ast_cache is not None:
         for rel_path, lines, tree in py_ast_cache:
             cached_py.add(rel_path)
+            parsed_py.append((rel_path, lines, tree))
             scanned += 1
-            findings.extend(_audit_ast(tree, rel_path, lines))
 
     if file_cache is not None:
         for rel_path, _ext, text in file_cache:
@@ -1196,7 +1420,7 @@ def audit_python_static(repo_path, use_external=True, py_ast_cache=None, file_ca
                     _scan_python_text_fallback(rel_path, clean_text, findings)
                     continue
                 scanned += 1
-                findings.extend(_audit_ast(tree, rel_path, clean_text.splitlines()))
+                parsed_py.append((rel_path, clean_text.splitlines(), tree))
             elif _dispatch_static_text(rel_path, filename, text, findings):
                 scanned += 1
     else:
@@ -1223,7 +1447,7 @@ def audit_python_static(repo_path, use_external=True, py_ast_cache=None, file_ca
                         _scan_python_text_fallback(rel_path, source, findings)
                         continue
                     scanned += 1
-                    findings.extend(_audit_ast(tree, rel_path, source.splitlines()))
+                    parsed_py.append((rel_path, source.splitlines(), tree))
                 elif (
                     filename.endswith((".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".php", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".rs"))
                     or (filename.endswith(".go") and (include_vendored or not filename.endswith("_test.go")))
@@ -1238,6 +1462,11 @@ def audit_python_static(repo_path, use_external=True, py_ast_cache=None, file_ca
                         continue
                     if _dispatch_static_text(rel_path, filename, text, findings):
                         scanned += 1
+
+    if parsed_py:
+        safe_params, mod_consts_by_file = analyze_repo_call_sites(parsed_py)
+        for rel_path, lines, tree in parsed_py:
+            findings.extend(_audit_ast(tree, rel_path, lines, safe_params=safe_params, mod_consts=mod_consts_by_file.get(rel_path)))
 
     if use_external:
         ext_runners = []

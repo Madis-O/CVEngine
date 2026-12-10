@@ -1,0 +1,434 @@
+{
+  "schema_version": 1,
+  "name": "CVEngine Ground-Truth Benchmark Corpus",
+  "cases": [
+    {
+      "id": "py_tp_01_branch_cmdi",
+      "path": "corpus/py_tp_01_branch_cmdi",
+      "category": "py_taint",
+      "vulnerable": true,
+      "expected_cwe": "CWE-78",
+      "expected_rules": [
+        "os-shell-exec"
+      ],
+      "description": "Command injection surviving out of nested if/elif/else branch"
+    },
+    {
+      "id": "py_tp_02_loop_carried_cmdi",
+      "path": "corpus/py_tp_02_loop_carried_cmdi",
+      "category": "py_taint",
+      "vulnerable": true,
+      "expected_cwe": "CWE-78",
+      "expected_rules": [
+        "os-shell-exec"
+      ],
+      "description": "Loop-carried shell injection across for-loop accumulation"
+    },
+    {
+      "id": "py_tp_03_class_inherit_self",
+      "path": "corpus/py_tp_03_class_inherit_self",
+      "category": "py_taint",
+      "vulnerable": true,
+      "expected_cwe": "CWE-78",
+      "expected_rules": [
+        "os-shell-exec"
+      ],
+      "description": "Taint flowing through inherited self.cmd attribute from Base to Child"
+    },
+    {
+      "id": "py_tp_04_containers_walrus_lambda",
+      "path": "corpus/py_tp_04_containers_walrus_lambda",
+      "category": "py_taint",
+      "vulnerable": true,
+      "expected_cwe": "CWE-89",
+      "expected_rules": [
+        "sql-injection"
+      ],
+      "description": "SQL injection through dict, list.append, tuple unpacking, walrus, and lambda"
+    },
+    {
+      "id": "py_tp_05_five_hop_cross_file_sqli",
+      "path": "corpus/py_tp_05_five_hop_cross_file_sqli",
+      "category": "py_taint",
+      "vulnerable": true,
+      "expected_cwe": "CWE-89",
+      "expected_rules": [
+        "sql-injection"
+      ],
+      "description": "5-hop cross-file SQL injection chain (routes -> ctrl -> svc -> repo -> db)"
+    },
+    {
+      "id": "py_tp_06_async_httpx_ssrf",
+      "path": "corpus/py_tp_06_async_httpx_ssrf",
+      "category": "py_taint",
+      "vulnerable": true,
+      "expected_cwe": "CWE-918",
+      "expected_rules": [
+        "ssrf-request"
+      ],
+      "description": "SSRF via httpx.AsyncClient context manager on user URL"
+    },
+    {
+      "id": "py_tp_07_subprocess_sh_c_list",
+      "path": "corpus/py_tp_07_subprocess_sh_c_list",
+      "category": "py_taint",
+      "vulnerable": true,
+      "expected_cwe": "CWE-78",
+      "expected_rules": [
+        "subprocess-shell"
+      ],
+      "description": "Command injection via subprocess.run(['sh', '-c', tainted]) with shell=False"
+    },
+    {
+      "id": "py_tp_08_jinja_from_string_ssti",
+      "path": "corpus/py_tp_08_jinja_from_string_ssti",
+      "category": "py_taint",
+      "vulnerable": true,
+      "expected_cwe": "CWE-1336",
+      "expected_rules": [
+        "ssti-template"
+      ],
+      "description": "SSTI via jinja2.Environment().from_string(tainted)"
+    },
+    {
+      "id": "py_tp_09_path_traversal_aliased",
+      "path": "corpus/py_tp_09_path_traversal_aliased",
+      "category": "py_taint",
+      "vulnerable": true,
+      "expected_cwe": "CWE-22",
+      "expected_rules": [
+        "path-traversal"
+      ],
+      "description": "Path traversal via os.path.join into open() with keyword file= arg"
+    },
+    {
+      "id": "py_tp_10_partial_aliased_rce",
+      "path": "corpus/py_tp_10_partial_aliased_rce",
+      "category": "py_taint",
+      "vulnerable": true,
+      "expected_cwe": "CWE-78",
+      "expected_rules": [
+        "os-shell-exec"
+      ],
+      "description": "Command injection through aliased import + functools.partial"
+    },
+    {
+      "id": "py_tn_01_config_url_variants",
+      "path": "corpus/py_tn_01_config_url_variants",
+      "category": "py_taint",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign config URLs (config_url param, cfg attr, os.getenv, const concat, ApiClient)"
+    },
+    {
+      "id": "py_tn_02_hardcoded_table_loops",
+      "path": "corpus/py_tn_02_hardcoded_table_loops",
+      "category": "py_taint",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign SQL queries over hardcoded tuples, sorted lists, dict.items(), and enumerate()"
+    },
+    {
+      "id": "py_tn_03_constant_only_helpers",
+      "path": "corpus/py_tn_03_constant_only_helpers",
+      "category": "py_taint",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign multi-file internal helpers only ever called with string constants"
+    },
+    {
+      "id": "py_tn_04_parameterized_and_sqlalchemy",
+      "path": "corpus/py_tn_04_parameterized_and_sqlalchemy",
+      "category": "py_taint",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign parameterized SQLite/Postgres queries and SQLAlchemy Core expressions"
+    },
+    {
+      "id": "py_tn_05_safe_shell_and_shlex",
+      "path": "corpus/py_tn_05_safe_shell_and_shlex",
+      "category": "py_taint",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign subprocess list args (shell=False) and os.system with shlex.quote across helpers"
+    },
+    {
+      "id": "py_tn_06_guarded_paths_and_send_from_dir",
+      "path": "corpus/py_tn_06_guarded_paths_and_send_from_dir",
+      "category": "py_taint",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign commonpath guard, basename sanitizer, send_from_directory, and constant subpath"
+    },
+    {
+      "id": "py_tn_07_safe_xml_yaml_html_regex",
+      "path": "corpus/py_tn_07_safe_xml_yaml_html_regex",
+      "category": "py_taint",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign defusedxml, yaml.safe_load, Markup(html.escape), re.escape, int() cast"
+    },
+    {
+      "id": "py_tn_08_os_walk_directory_scanner",
+      "path": "corpus/py_tn_08_os_walk_directory_scanner",
+      "category": "py_taint",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign os.walk() / os.listdir() filesystem traversal reading discovered files"
+    },
+    {
+      "id": "st_tp_01_importlib_split",
+      "path": "corpus/st_tp_01_importlib_split",
+      "category": "stealth",
+      "vulnerable": true,
+      "expected_cwe": "CWE-506",
+      "expected_rules": [
+        "obfuscated-exec"
+      ],
+      "description": "Obfuscated importlib.import_module('o'+'s').system() evasion"
+    },
+    {
+      "id": "st_tp_02_first_class_eval",
+      "path": "corpus/st_tp_02_first_class_eval",
+      "category": "stealth",
+      "vulnerable": true,
+      "expected_cwe": "CWE-506",
+      "expected_rules": [
+        "obfuscated-exec"
+      ],
+      "description": "First-class eval/exec passed around via variable/container/dispatcher"
+    },
+    {
+      "id": "st_tp_03_dir_builtins_lookup",
+      "path": "corpus/st_tp_03_dir_builtins_lookup",
+      "category": "stealth",
+      "vulnerable": true,
+      "expected_cwe": "CWE-506",
+      "expected_rules": [
+        "obfuscated-exec"
+      ],
+      "description": "Exec resolved dynamically via dir(builtins) introspection"
+    },
+    {
+      "id": "st_tp_04_nfkc_and_pydoc_and_frame",
+      "path": "corpus/st_tp_04_nfkc_and_pydoc_and_frame",
+      "category": "stealth",
+      "vulnerable": true,
+      "expected_cwe": "CWE-506",
+      "expected_rules": [
+        "obfuscated-exec",
+        "trojan-source"
+      ],
+      "description": "PEP 3131 NFKC fullwidth eval + pydoc.locate + sys._getframe().f_builtins"
+    },
+    {
+      "id": "st_tp_05_pth_and_rot13_cookie",
+      "path": "corpus/st_tp_05_pth_and_rot13_cookie",
+      "category": "stealth",
+      "vulnerable": true,
+      "expected_cwe": "CWE-506",
+      "expected_rules": [
+        "supply-chain-hook",
+        "obfuscated-exec"
+      ],
+      "description": "Malicious .pth startup auto-exec hook + PEP 263 rot_13 encoding cookie"
+    },
+    {
+      "id": "st_tn_01_benign_plugin_loader",
+      "path": "corpus/st_tn_01_benign_plugin_loader",
+      "category": "stealth",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign importlib plugin loader + sys.modules[__name__] + json import"
+    },
+    {
+      "id": "st_tn_02_benign_introspection_and_ctypes",
+      "path": "corpus/st_tn_02_benign_introspection_and_ctypes",
+      "category": "stealth",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign inspect.currentframe().f_lineno, methodcaller('strip'), pydoc datetime, ctypes cos"
+    },
+    {
+      "id": "st_tn_03_comments_linter_and_method_exec",
+      "path": "corpus/st_tn_03_comments_linter_and_method_exec",
+      "category": "stealth",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign comments mentioning __import__/chr, linter comparison `is eval`, and class .exec()"
+    },
+    {
+      "id": "st_tn_04_benign_pth_and_emoji_locale",
+      "path": "corpus/st_tn_04_benign_pth_and_emoji_locale",
+      "category": "stealth",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign .pth directory paths, emoji ZWJ string, and Persian locale file"
+    },
+    {
+      "id": "web_tp_01_nextjs_ssrf_bearer_leak",
+      "path": "corpus/web_tp_01_nextjs_ssrf_bearer_leak",
+      "category": "js_ts_web",
+      "vulnerable": true,
+      "expected_cwe": "CWE-918",
+      "expected_rules": [
+        "ssrf-request",
+        "ssrf-token-leak"
+      ],
+      "description": "Next.js App Router await params -> cross-file fetch SSRF + Bearer token forwarding"
+    },
+    {
+      "id": "web_tp_02_express_path_traversal",
+      "path": "corpus/web_tp_02_express_path_traversal",
+      "category": "js_ts_web",
+      "vulnerable": true,
+      "expected_cwe": "CWE-22",
+      "expected_rules": [
+        "path-traversal"
+      ],
+      "description": "Express req.query path traversal into fs.readFile"
+    },
+    {
+      "id": "web_tp_03_express_auth_outlier_and_cors",
+      "path": "corpus/web_tp_03_express_auth_outlier_and_cors",
+      "category": "js_ts_web",
+      "vulnerable": true,
+      "expected_cwe": "CWE-862",
+      "expected_rules": [
+        "missing-auth-middleware",
+        "cors-credentials-wildcard"
+      ],
+      "description": "Express missing auth middleware on /admin/export + CORS wildcard with credentials"
+    },
+    {
+      "id": "web_tn_01_nextjs_allowlisted_bearer",
+      "path": "corpus/web_tn_01_nextjs_allowlisted_bearer",
+      "category": "js_ts_web",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign Next.js route with encodeURIComponent + hostname-allowlisted Bearer fetch"
+    },
+    {
+      "id": "web_tn_02_guarded_express_and_dompurify",
+      "path": "corpus/web_tn_02_guarded_express_and_dompurify",
+      "category": "js_ts_web",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign Express file download guarded with path.basename and frontend React fetch"
+    },
+    {
+      "id": "web_tn_03_router_auth_and_redis_eval",
+      "path": "corpus/web_tn_03_router_auth_and_redis_eval",
+      "category": "js_ts_web",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign router-level auth middleware + Redis client.eval() Lua call"
+    },
+    {
+      "id": "infra_tp_01_mcp_poisoning_and_rce",
+      "path": "corpus/infra_tp_01_mcp_poisoning_and_rce",
+      "category": "ai_mcp_iac_gha",
+      "vulnerable": true,
+      "expected_cwe": "CWE-78",
+      "expected_rules": [
+        "mcp-tool-poisoning",
+        "mcp-tool-rce"
+      ],
+      "description": "MCP tool poisoning docstring + MCP tool handler executing shell command"
+    },
+    {
+      "id": "infra_tp_02_k8s_privileged_and_gha_pwn",
+      "path": "corpus/infra_tp_02_k8s_privileged_and_gha_pwn",
+      "category": "ai_mcp_iac_gha",
+      "vulnerable": true,
+      "expected_cwe": "CWE-250",
+      "expected_rules": [
+        "k8s-privileged",
+        "gha-pwn-request"
+      ],
+      "description": "Kubernetes privileged pod + GitHub Actions pull_request_target untrusted checkout"
+    },
+    {
+      "id": "infra_tn_01_clean_mcp_server",
+      "path": "corpus/infra_tn_01_clean_mcp_server",
+      "category": "ai_mcp_iac_gha",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign MCP tool with clean docstring and safe read-only logic"
+    },
+    {
+      "id": "infra_tn_02_hardened_k8s_pod",
+      "path": "corpus/infra_tn_02_hardened_k8s_pod",
+      "category": "ai_mcp_iac_gha",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign hardened Kubernetes Deployment (non-root, drop ALL caps, readOnlyRootFilesystem)"
+    },
+    {
+      "id": "infra_tn_03_pinned_readonly_gha",
+      "path": "corpus/infra_tn_03_pinned_readonly_gha",
+      "category": "ai_mcp_iac_gha",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign GitHub Actions workflow with SHA-pinned third-party action and read-only perms"
+    },
+    {
+      "id": "sec_tp_01_aws_secret_access_key",
+      "path": "corpus/sec_tp_01_aws_secret_access_key",
+      "category": "secrets",
+      "vulnerable": true,
+      "expected_cwe": "CWE-798",
+      "expected_rules": [
+        "aws-secret-key"
+      ],
+      "description": "Hardcoded aws_secret_access_key literal"
+    },
+    {
+      "id": "sec_tp_02_high_entropy_token",
+      "path": "corpus/sec_tp_02_high_entropy_token",
+      "category": "secrets",
+      "vulnerable": true,
+      "expected_cwe": "CWE-798",
+      "expected_rules": [
+        "high-entropy-secret"
+      ],
+      "description": "High-entropy hardcoded API signing token"
+    },
+    {
+      "id": "sec_tn_01_placeholders_and_env",
+      "path": "corpus/sec_tn_01_placeholders_and_env",
+      "category": "secrets",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign placeholder strings and os.getenv() credential lookups"
+    },
+    {
+      "id": "sec_tn_02_pem_header_print_and_base64_alphabet",
+      "path": "corpus/sec_tn_02_pem_header_print_and_base64_alphabet",
+      "category": "secrets",
+      "vulnerable": false,
+      "expected_cwe": null,
+      "expected_rules": [],
+      "description": "Benign PEM header string literal and standard base64 alphabet table"
+    }
+  ]
+}

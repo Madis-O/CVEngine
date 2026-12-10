@@ -1,12 +1,16 @@
 #Stealth.py  Hidden, obfuscated, and supply-chain threat detector
 # Catches Trojan Source BiDi chars, malicious setup.py/package.json install hooks, GitHub Actions script injection, encoded payloads, and exfil webhooks.
 import ast
+import base64
+import codecs
 from collections import namedtuple
 import json
 import os
 import re
+import unicodedata
 
 from cvengine.explain import rule_metadata
+from cvengine.taint import collect_import_aliases, resolve_call_name
 
 StealthFinding = namedtuple(
     "StealthFinding",
@@ -15,11 +19,11 @@ StealthFinding = namedtuple(
 
 SKIP_DIRS = {
     ".git", ".venv", "venv", "env", "__pycache__", "node_modules",
-    "build", "dist", "vendor", "target", ".tox", ".mypy_cache",
+    "build", "dist", "vendor", "target", "benchmarks", ".tox", ".mypy_cache",
 }
 
 CODE_EXTS = {
-    ".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".go", ".php",
+    ".py", ".pth", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".go", ".php",
     ".java", ".rs", ".rb", ".sh", ".bash", ".zsh", ".ps1", ".yml", ".yaml", ".json",
     ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".sol", ".swift", ".kt", ".sql",
 }
@@ -66,10 +70,21 @@ BASE64_PIPE = re.compile(r"base64\s+(?:-d|--decode)[^\n|]*\|\s*(?:sh|bash|zsh|py
 PS_ENCODED = re.compile(r"\b(?:powershell|pwsh)(?:\.exe)?\s+[^\n]*(?:-e(?:nc(?:odedcommand)?)?\s+[A-Za-z0-9+/=]{20,}|DownloadString|Invoke-Expression|\bIEX\b)", re.IGNORECASE)
 EXFIL_WEBHOOK = re.compile(r"https://(?:discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+|hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+|api\.telegram\.org/bot[0-9]+:[A-Za-z0-9_-]+/)")
 PY_SUSPICIOUS_IMPORT = re.compile(r"""__import__\(\s*['"](?:os|subprocess|socket|urllib|urllib\.request|http\.client|pty|ctypes)['"]\s*\)""")
+JS_SPLIT_EVASION = re.compile(
+    r"""(?:\b(?:globalThis|global|window|this)\s*\[\s*['"][A-Za-z_]{1,8}['"]\s*\+\s*['"][A-Za-z_]{1,8}['"]\s*\]|"""
+    r"""\brequire\s*\(\s*['"]child_?['"]\s*\+\s*['"]_?process['"]\s*\))"""
+)
+PEP263_CODING_RE = re.compile(r"coding[:=]\s*([-\w.]+)", re.IGNORECASE)
+SAFE_PY_ENCODINGS = {
+    "utf-8", "utf8", "utf_8", "utf-8-sig", "ascii", "us-ascii",
+    "latin-1", "latin1", "latin_1", "iso-8859-1", "iso8859-1", "iso8859_1",
+    "cp1252", "utf-16", "utf-16-le", "utf-16-be", "utf-32",
+}
 STEALTH_PAYLOAD_HINTS = (
     "\\x", "chr(", "base64", "powershell", "pwsh",
     "discord.com/api/webhooks", "discordapp.com/api/webhooks",
     "hooks.slack.com/services", "api.telegram.org/bot", "__import__(",
+    "child_", "globalthis[", "window[", "global[",
 )
 EXFIL_SOURCE_HINTS = ("os.environ", "process.env.GITHUB_", "process.env.AWS_", "/.ssh/", "/.aws/credentials", "/etc/passwd")
 
@@ -112,6 +127,582 @@ SETUP_DANGEROUS_CALLS = {
     "urllib.request.urlopen", "urlopen", "requests.get", "requests.post",
     "socket.socket", "socket.create_connection", "base64.b64decode", "b64decode",
 }
+
+PY_AST_STEALTH_HINTS = (
+    "importlib", "import_module", "__import__", "eval", "exec", "builtins",
+    "getattr", "globals", "__globals__", "__subclasses__", "FunctionType", "marshal",
+    "rot_13", "rot13", "attrgetter", "methodcaller", "sys.modules", "modules[", "modules.get",
+    "pydoc", "locate", "load_module", "f_builtins", "f_globals", "_getframe",
+    "__self__", "decompress", "CDLL", "cdll", "InteractiveInterpreter", "InteractiveConsole",
+    "runsource", "runcode", "pty",
+)
+
+DANGEROUS_DYNAMIC_MODS = {
+    "os", "subprocess", "pty", "shutil", "socket", "ctypes", "builtins",
+    "sys", "posix", "nt", "marshal", "pickle", "urllib", "urllib.request",
+    "http.client", "code", "runpy", "webbrowser", "commands", "popen2",
+}
+
+DANGEROUS_DYNAMIC_ATTRS = {
+    "system", "popen", "eval", "exec", "Popen", "run", "call",
+    "check_output", "check_call", "__import__", "loads", "load",
+    "spawn", "spawnl", "spawnlp", "execv", "execve", "execl",
+    "create_subprocess_shell", "__dict__", "__builtins__", "__globals__",
+    "modules", "f_builtins", "f_globals",
+}
+
+BUILTIN_CFUNC_NAMES = frozenset({
+    "len", "print", "abs", "chr", "ord", "open", "id", "min", "max", "sum",
+    "repr", "hex", "oct", "bin", "dir", "vars", "type", "iter", "next",
+    "map", "zip", "any", "all", "isinstance", "issubclass", "getattr",
+    "setattr", "hasattr", "delattr", "callable", "hash", "input", "round",
+    "sorted", "pow", "divmod", "compile", "eval", "exec", "globals", "locals",
+})
+
+NFKC_IDENT_RE = re.compile(r"[^\x00-\x7f]+")
+FIRST_CLASS_DANGEROUS = {"eval", "exec", "__import__"}
+BUILTINS_NAMES = {"builtins", "__builtins__"}
+MAX_FOLD_LEN = 512
+
+
+def _fold_str(node, const_env=None, aliases=None, depth=0, const_lists=None):
+    """Pure-static constant string folder for detecting obfuscated Python strings."""
+    if node is None or depth > 12:
+        return None
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            return node.value if len(node.value) <= MAX_FOLD_LEN else None
+        if isinstance(node.value, bytes) and len(node.value) <= MAX_FOLD_LEN:
+            try:
+                return node.value.decode("utf-8", errors="ignore")
+            except Exception:
+                return None
+        return None
+    if isinstance(node, ast.Name) and const_env and node.id in const_env:
+        return const_env[node.id]
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Add):
+            left = _fold_str(node.left, const_env, aliases, depth + 1, const_lists)
+            right = _fold_str(node.right, const_env, aliases, depth + 1, const_lists)
+            if left is not None and right is not None and len(left) + len(right) <= MAX_FOLD_LEN:
+                return left + right
+        elif isinstance(node.op, ast.Mult):
+            left = _fold_str(node.left, const_env, aliases, depth + 1, const_lists)
+            if left is not None and isinstance(node.right, ast.Constant) and isinstance(node.right.value, int):
+                if 0 <= node.right.value <= 64 and len(left) * node.right.value <= MAX_FOLD_LEN:
+                    return left * node.right.value
+        elif isinstance(node.op, ast.Mod):
+            fmt = _fold_str(node.left, const_env, aliases, depth + 1, const_lists)
+            if fmt is not None:
+                if isinstance(node.right, ast.Tuple):
+                    vals = [_fold_str(e, const_env, aliases, depth + 1, const_lists) for e in node.right.elts]
+                    if all(v is not None for v in vals):
+                        try:
+                            out = fmt % tuple(vals)
+                            return out if len(out) <= MAX_FOLD_LEN else None
+                        except Exception:
+                            return None
+                else:
+                    v = _fold_str(node.right, const_env, aliases, depth + 1, const_lists)
+                    if v is not None:
+                        try:
+                            out = fmt % v
+                            return out if len(out) <= MAX_FOLD_LEN else None
+                        except Exception:
+                            return None
+        return None
+    if isinstance(node, ast.Subscript):
+        base = _fold_str(node.value, const_env, aliases, depth + 1, const_lists)
+        if base is None:
+            return None
+        if isinstance(node.slice, ast.Slice):
+            vals = []
+            for bound in (node.slice.lower, node.slice.upper, node.slice.step):
+                if bound is None:
+                    vals.append(None)
+                elif isinstance(bound, ast.Constant) and isinstance(bound.value, int):
+                    vals.append(bound.value)
+                elif isinstance(bound, ast.UnaryOp) and isinstance(bound.op, ast.USub) and isinstance(bound.operand, ast.Constant) and isinstance(bound.operand.value, int):
+                    vals.append(-bound.operand.value)
+                else:
+                    return None
+            try:
+                return base[slice(*vals)]
+            except Exception:
+                return None
+        idx_val = None
+        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
+            idx_val = node.slice.value
+        elif isinstance(node.slice, ast.UnaryOp) and isinstance(node.slice.op, ast.USub) and isinstance(node.slice.operand, ast.Constant) and isinstance(node.slice.operand.value, int):
+            idx_val = -node.slice.operand.value
+        if idx_val is not None:
+            try:
+                return base[idx_val]
+            except Exception:
+                return None
+        return None
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for v in node.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                parts.append(v.value)
+            elif isinstance(v, ast.FormattedValue):
+                fv = _fold_str(v.value, const_env, aliases, depth + 1, const_lists)
+                if fv is None:
+                    return None
+                parts.append(fv)
+            else:
+                return None
+        out = "".join(parts)
+        return out if len(out) <= MAX_FOLD_LEN else None
+    if isinstance(node, ast.Call):
+        raw = _call_name(node)
+        name = resolve_call_name(raw, aliases) if aliases else raw
+        if raw == "chr" and len(node.args) == 1 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, int):
+            if 0 <= node.args[0].value <= 0x10FFFF:
+                return chr(node.args[0].value)
+        if raw in ("bytes", "bytearray") and len(node.args) == 1 and isinstance(node.args[0], (ast.List, ast.Tuple)):
+            if all(isinstance(e, ast.Constant) and isinstance(e.value, int) and 0 <= e.value <= 255 for e in node.args[0].elts):
+                if len(node.args[0].elts) <= MAX_FOLD_LEN:
+                    return bytes(e.value for e in node.args[0].elts).decode("utf-8", errors="ignore")
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+            fmt = _fold_str(node.func.value, const_env, aliases, depth + 1, const_lists)
+            if fmt is not None:
+                fargs = [_fold_str(a, const_env, aliases, depth + 1, const_lists) for a in node.args]
+                fkwargs = {kw.arg: _fold_str(kw.value, const_env, aliases, depth + 1, const_lists) for kw in node.keywords if kw.arg}
+                if all(a is not None for a in fargs) and all(v is not None for v in fkwargs.values()):
+                    try:
+                        out = fmt.format(*fargs, **fkwargs)
+                        return out if len(out) <= MAX_FOLD_LEN else None
+                    except Exception:
+                        return None
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "join" and len(node.args) == 1:
+            sep = _fold_str(node.func.value, const_env, aliases, depth + 1, const_lists)
+            if sep is not None:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Name) and const_lists and arg0.id in const_lists:
+                    out = sep.join(const_lists[arg0.id])
+                    return out if len(out) <= MAX_FOLD_LEN else None
+                if isinstance(arg0, (ast.List, ast.Tuple)):
+                    items = [_fold_str(e, const_env, aliases, depth + 1, const_lists) for e in arg0.elts]
+                    if all(i is not None for i in items):
+                        out = sep.join(items)
+                        return out if len(out) <= MAX_FOLD_LEN else None
+                elif isinstance(arg0, ast.Call) and _call_name(arg0) == "reversed" and len(arg0.args) == 1:
+                    inner = _fold_str(arg0.args[0], const_env, aliases, depth + 1, const_lists)
+                    if inner is not None:
+                        return sep.join(reversed(inner))
+                elif isinstance(arg0, ast.Call) and _call_name(arg0) == "map" and len(arg0.args) == 2:
+                    if isinstance(arg0.args[0], ast.Name) and arg0.args[0].id == "chr" and isinstance(arg0.args[1], (ast.List, ast.Tuple)):
+                        if all(isinstance(e, ast.Constant) and isinstance(e.value, int) and 0 <= e.value <= 0x10FFFF for e in arg0.args[1].elts):
+                            out = sep.join(chr(e.value) for e in arg0.args[1].elts)
+                            return out if len(out) <= MAX_FOLD_LEN else None
+                elif isinstance(arg0, (ast.ListComp, ast.GeneratorExp)):
+                    if len(arg0.generators) == 1:
+                        gen = arg0.generators[0]
+                        if isinstance(gen.target, ast.Name) and isinstance(gen.iter, (ast.List, ast.Tuple)):
+                            if isinstance(arg0.elt, ast.Call) and _call_name(arg0.elt) == "chr" and len(arg0.elt.args) == 1:
+                                if isinstance(arg0.elt.args[0], ast.Name) and arg0.elt.args[0].id == gen.target.id:
+                                    if all(isinstance(e, ast.Constant) and isinstance(e.value, int) and 0 <= e.value <= 0x10FFFF for e in gen.iter.elts):
+                                        out = sep.join(chr(e.value) for e in gen.iter.elts)
+                                        return out if len(out) <= MAX_FOLD_LEN else None
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "decode":
+            inner = _fold_str(node.func.value, const_env, aliases, depth + 1, const_lists)
+            if inner is not None:
+                return inner
+        if name in ("bytes.fromhex", "bytearray.fromhex") and len(node.args) == 1:
+            hx = _fold_str(node.args[0], const_env, aliases, depth + 1, const_lists)
+            if hx is not None:
+                try:
+                    return bytes.fromhex(hx).decode("utf-8", errors="ignore")
+                except Exception:
+                    return None
+        if name in ("base64.b64decode", "b64decode", "base64.b32decode", "b32decode", "base64.b16decode", "b16decode", "base64.b85decode", "b85decode", "base64.a85decode", "a85decode") and len(node.args) == 1:
+            raw_enc = _fold_str(node.args[0], const_env, aliases, depth + 1, const_lists)
+            if raw_enc is not None:
+                dec_fn = {
+                    "b64decode": base64.b64decode,
+                    "b32decode": base64.b32decode,
+                    "b16decode": base64.b16decode,
+                    "b85decode": base64.b85decode,
+                    "a85decode": base64.a85decode,
+                }.get(name.rsplit(".", 1)[-1])
+                if dec_fn:
+                    try:
+                        return dec_fn(raw_enc).decode("utf-8", errors="ignore")
+                    except Exception:
+                        return None
+        if name in ("codecs.decode", "decode") and len(node.args) >= 2:
+            txt = _fold_str(node.args[0], const_env, aliases, depth + 1, const_lists)
+            enc = _fold_str(node.args[1], const_env, aliases, depth + 1, const_lists)
+            if txt is not None and enc:
+                el = enc.lower()
+                try:
+                    if el in ("rot_13", "rot13"):
+                        return codecs.decode(txt, "rot_13")
+                    if el in ("hex", "hex_codec"):
+                        return bytes.fromhex(txt).decode("utf-8", errors="ignore")
+                    if el in ("base64", "base64_codec"):
+                        return base64.b64decode(txt).decode("utf-8", errors="ignore")
+                except Exception:
+                    return None
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("lower", "upper", "strip", "replace"):
+            base = _fold_str(node.func.value, const_env, aliases, depth + 1, const_lists)
+            if base is not None:
+                if node.func.attr == "lower":
+                    return base.lower()
+                if node.func.attr == "upper":
+                    return base.upper()
+                if node.func.attr == "strip" and not node.args:
+                    return base.strip()
+                if node.func.attr == "replace" and len(node.args) == 2:
+                    a0 = _fold_str(node.args[0], const_env, aliases, depth + 1, const_lists)
+                    a1 = _fold_str(node.args[1], const_env, aliases, depth + 1, const_lists)
+                    if a0 is not None and a1 is not None:
+                        out = base.replace(a0, a1)
+                        return out if len(out) <= MAX_FOLD_LEN else None
+    return None
+
+
+def _is_obfuscated_str_expr(node, const_env=None):
+    """True if expr constructs a string via concat/slice/join/chr/decode rather than a plain literal."""
+    if isinstance(node, ast.Constant):
+        return False
+    if isinstance(node, ast.Name) and const_env and node.id in const_env:
+        return True
+    if isinstance(node, (ast.BinOp, ast.Subscript)):
+        return True
+    if isinstance(node, ast.Call):
+        raw = _call_name(node)
+        if raw in ("chr", "bytes", "bytearray", "bytes.fromhex", "bytearray.fromhex", "base64.b64decode", "b64decode", "codecs.decode"):
+            return True
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("join", "decode", "replace", "format"):
+            return True
+    return False
+
+
+def _is_builtins_ref(node, aliases=None, builtins_vars=None, const_env=None):
+    if isinstance(node, ast.Name):
+        if node.id in BUILTINS_NAMES:
+            return True
+        if aliases and aliases.get(node.id) in BUILTINS_NAMES:
+            return True
+        if builtins_vars and node.id in builtins_vars:
+            return True
+    if isinstance(node, ast.Attribute):
+        if node.attr in ("__builtins__", "f_builtins"):
+            return True
+        if node.attr == "__dict__":
+            return _is_builtins_ref(node.value, aliases, builtins_vars, const_env)
+        # CPython trick: print.__self__ / len.__self__ resolves directly to the `builtins` module
+        if node.attr == "__self__" and isinstance(node.value, ast.Name) and node.value.id in BUILTIN_CFUNC_NAMES:
+            return True
+    if isinstance(node, ast.Subscript):
+        if isinstance(node.value, ast.Call) and _call_name(node.value) in ("globals", "locals", "vars"):
+            folded = _fold_str(node.slice, const_env, aliases)
+            if folded == "__builtins__":
+                return True
+        if isinstance(node.value, ast.Attribute) and node.value.attr in ("__globals__", "f_globals"):
+            folded = _fold_str(node.slice, const_env, aliases)
+            if folded == "__builtins__":
+                return True
+        if isinstance(node.value, ast.Attribute) and node.value.attr == "modules":
+            base_mod = resolve_call_name(node.value.value.id, aliases) if isinstance(node.value.value, ast.Name) else ""
+            if base_mod == "sys" and _fold_str(node.slice, const_env, aliases) in BUILTINS_NAMES:
+                return True
+    if isinstance(node, ast.Call):
+        raw = _call_name(node)
+        resolved = resolve_call_name(raw, aliases) if aliases else raw
+        if resolved in ("__import__", "importlib.import_module") and node.args:
+            folded = _fold_str(node.args[0], const_env, aliases)
+            if folded in BUILTINS_NAMES:
+                return True
+        if raw == "vars" and node.args and _is_builtins_ref(node.args[0], aliases, builtins_vars, const_env):
+            return True
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args:
+            if isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "modules":
+                base_mod = resolve_call_name(node.func.value.value.id, aliases) if isinstance(node.func.value.value, ast.Name) else ""
+                if base_mod == "sys" and _fold_str(node.args[0], const_env, aliases) in BUILTINS_NAMES:
+                    return True
+            if isinstance(node.func.value, ast.Call) and _call_name(node.func.value) in ("globals", "locals", "vars"):
+                if _fold_str(node.args[0], const_env, aliases) == "__builtins__":
+                    return True
+    return False
+
+
+def _scan_python_ast_stealth(tree, rel_path, lines):
+    """AST-powered anti-evasion detector for Python dynamic imports, first-class eval/exec, and builtins introspection."""
+    findings = []
+    aliases = collect_import_aliases(tree)
+    const_env = {}
+    const_lists = {}
+    builtins_vars = set()
+
+    parent_map = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parent_map[child] = parent
+
+    for _ in range(2):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                folded = _fold_str(node.value, const_env, aliases, 0, const_lists)
+                is_bi = _is_builtins_ref(node.value, aliases, builtins_vars, const_env)
+                list_items = None
+                if isinstance(node.value, (ast.List, ast.Tuple)):
+                    els = [_fold_str(e, const_env, aliases, 0, const_lists) for e in node.value.elts]
+                    if els and all(e is not None for e in els):
+                        list_items = els
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        if folded is not None:
+                            const_env[t.id] = folded
+                        if list_items is not None:
+                            const_lists[t.id] = list_items
+                        if is_bi:
+                            builtins_vars.add(t.id)
+            elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add) and isinstance(node.target, ast.Name):
+                if node.target.id in const_env:
+                    rhs = _fold_str(node.value, const_env, aliases, 0, const_lists)
+                    if rhs is not None and len(const_env[node.target.id]) + len(rhs) <= MAX_FOLD_LEN:
+                        const_env[node.target.id] = const_env[node.target.id] + rhs
+
+    def add(lineno, cause, fix="Replace dynamic/obfuscated dispatch with explicit static imports and direct calls"):
+        code = lines[lineno - 1] if 1 <= lineno <= len(lines) else ""
+        findings.append(_make("obfuscated-exec", rel_path, lineno, code, cause, fix))
+
+    def _check_namespace_lookup(container, key_node, parent_node, lineno):
+        if _is_builtins_ref(container, aliases, builtins_vars, const_env):
+            add(
+                lineno,
+                "Direct lookup into builtins/__builtins__ namespace (eval/exec evasion technique)",
+            )
+            return True
+        if isinstance(container, ast.Call) and _call_name(container) in ("globals", "locals", "vars"):
+            folded_key = _fold_str(key_node, const_env, aliases, 0, const_lists)
+            if folded_key in ("__builtins__", "eval", "exec", "__import__"):
+                add(
+                    lineno,
+                    f"Dynamic lookup of '{folded_key}' via {_call_name(container)}() (evasion technique)",
+                )
+                return True
+        if isinstance(container, ast.Attribute) and container.attr in ("__globals__", "f_globals"):
+            folded_key = _fold_str(key_node, const_env, aliases, 0, const_lists)
+            if folded_key in ("__builtins__", "eval", "exec", "__import__") or _is_obfuscated_str_expr(key_node, const_env):
+                add(
+                    lineno,
+                    f"Indirect builtin/symbol lookup via .{container.attr}[{folded_key or '...'}!r] (sandbox escape / evasion)",
+                )
+                return True
+        if isinstance(container, ast.Attribute) and container.attr == "modules":
+            base_mod = resolve_call_name(container.value.id, aliases) if isinstance(container.value, ast.Name) else ""
+            if base_mod == "sys":
+                folded_key = _fold_str(key_node, const_env, aliases, 0, const_lists)
+                chained_danger = isinstance(parent_node, ast.Attribute) and parent_node.attr in DANGEROUS_DYNAMIC_ATTRS
+                if folded_key in BUILTINS_NAMES:
+                    add(
+                        lineno,
+                        f"Indirect builtins lookup via sys.modules['{folded_key}'] (evasion technique)",
+                    )
+                    return True
+                if folded_key in DANGEROUS_DYNAMIC_MODS and (not isinstance(key_node, ast.Constant) or chained_danger):
+                    add(
+                        lineno,
+                        f"Dynamic/obfuscated module access via sys.modules['{folded_key}'] (import evasion)",
+                    )
+                    return True
+                if _is_obfuscated_str_expr(key_node, const_env):
+                    add(
+                        lineno,
+                        "Obfuscated module lookup via sys.modules (import evasion)",
+                    )
+                    return True
+        return False
+
+    for node in ast.walk(tree):
+        # 0. `from builtins import eval as e` / `from builtins import __import__ as imp`
+        if isinstance(node, ast.ImportFrom) and node.module in BUILTINS_NAMES:
+            for a in node.names:
+                if a.name in FIRST_CLASS_DANGEROUS:
+                    alias_txt = f" as {a.asname}" if a.asname else ""
+                    add(
+                        node.lineno,
+                        f"Direct import of dangerous builtin 'from {node.module} import {a.name}{alias_txt}' (aliasing evasion)",
+                        f"Remove aliased import of '{a.name}' and avoid dynamic code execution",
+                    )
+
+        # 1. Dynamic / obfuscated importlib, __import__, pydoc.locate, __loader__.load_module
+        elif isinstance(node, ast.Call):
+            raw = _call_name(node)
+            name = resolve_call_name(raw, aliases) if aliases else raw
+
+            if name in ("importlib.import_module", "importlib.__import__", "__import__") and node.args:
+                arg0 = node.args[0]
+                folded = _fold_str(arg0, const_env, aliases, 0, const_lists)
+                parent = parent_map.get(node)
+                chained_danger = isinstance(parent, ast.Attribute) and parent.attr in DANGEROUS_DYNAMIC_ATTRS
+                if folded is not None and (folded in DANGEROUS_DYNAMIC_MODS or folded.split(".")[0] in DANGEROUS_DYNAMIC_MODS):
+                    if isinstance(arg0, ast.Constant):
+                        add(
+                            node.lineno,
+                            f"Dynamic {name}('{folded}') loads sensitive execution/OS module (static-scanner evasion)",
+                        )
+                    else:
+                        add(
+                            node.lineno,
+                            f"Obfuscated {name}() resolves at runtime to sensitive module '{folded}' (evasion technique)",
+                        )
+                elif _is_obfuscated_str_expr(arg0, const_env):
+                    add(
+                        node.lineno,
+                        f"Obfuscated module expression passed to {name}() (dynamic import evasion)",
+                    )
+                elif chained_danger:
+                    add(
+                        node.lineno,
+                        f"Dynamic {name}() chained directly into sensitive attribute '.{parent.attr}'",
+                    )
+            elif name in ("pydoc.locate", "pydoc.safeimport") and node.args:
+                arg0 = node.args[0]
+                folded = _fold_str(arg0, const_env, aliases, 0, const_lists)
+                root_mod = folded.split(".")[0] if folded else ""
+                if root_mod in DANGEROUS_DYNAMIC_MODS or (folded in DANGEROUS_DYNAMIC_ATTRS) or _is_obfuscated_str_expr(arg0, const_env):
+                    add(
+                        node.lineno,
+                        f"Dynamic symbol resolution via {name}('{folded or '...'}') (stealth import/execution bypass)",
+                    )
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "load_module" and node.args:
+                arg0 = node.args[0]
+                folded = _fold_str(arg0, const_env, aliases, 0, const_lists)
+                root_mod = folded.split(".")[0] if folded else ""
+                if root_mod in DANGEROUS_DYNAMIC_MODS or _is_obfuscated_str_expr(arg0, const_env):
+                    add(
+                        node.lineno,
+                        f"Loader-based module import via .load_module('{folded or '...'}') (import evasion)",
+                    )
+            elif name in ("zlib.decompress", "bz2.decompress", "lzma.decompress", "gzip.decompress") and node.args:
+                has_decoder = any(
+                    isinstance(sub, ast.Call)
+                    and resolve_call_name(_call_name(sub), aliases) in ("base64.b64decode", "b64decode", "bytes.fromhex", "bytearray.fromhex", "codecs.decode")
+                    for sub in ast.walk(node.args[0])
+                )
+                if has_decoder:
+                    add(
+                        node.lineno,
+                        f"Compressed + encoded payload decoded via {name}(b64decode/fromhex(...)) (common supply-chain dropper)",
+                        "Decode and inspect the compressed payload immediately; remove hidden blobs from source",
+                    )
+
+            # 2. builtins / __builtins__ introspection: dir(builtins), vars(builtins), getattr(builtins, ...)
+            elif raw == "dir" and node.args and _is_builtins_ref(node.args[0], aliases, builtins_vars, const_env):
+                add(
+                    node.lineno,
+                    "Introspection of builtins namespace via dir(builtins/__builtins__) (common eval/exec lookup evasion)",
+                )
+            elif raw == "vars" and node.args and _is_builtins_ref(node.args[0], aliases, builtins_vars, const_env):
+                add(
+                    node.lineno,
+                    "Dynamic lookup into builtins namespace via vars(builtins/__builtins__) (evasion technique)",
+                )
+            elif raw == "getattr" and len(node.args) >= 2:
+                obj_arg, attr_arg = node.args[0], node.args[1]
+                folded_attr = _fold_str(attr_arg, const_env, aliases, 0, const_lists)
+                if _is_builtins_ref(obj_arg, aliases, builtins_vars, const_env):
+                    label = f"'{folded_attr}'" if folded_attr else "dynamic attribute"
+                    add(
+                        node.lineno,
+                        f"Indirect builtin resolution via getattr(builtins/__builtins__, {label}) (evasion technique)",
+                    )
+                elif not isinstance(attr_arg, ast.Constant) and folded_attr in DANGEROUS_DYNAMIC_ATTRS:
+                    add(
+                        node.lineno,
+                        f"Obfuscated getattr() resolves at runtime to dangerous attribute '{folded_attr}' (evasion technique)",
+                    )
+                elif isinstance(obj_arg, ast.Call) and resolve_call_name(_call_name(obj_arg), aliases) in ("importlib.import_module", "__import__"):
+                    add(
+                        node.lineno,
+                        "Dynamic attribute lookup on dynamically imported module via getattr(import_module(...), ...)",
+                    )
+            elif name in ("operator.attrgetter", "attrgetter", "operator.methodcaller", "methodcaller") and node.args:
+                folded_attr = _fold_str(node.args[0], const_env, aliases, 0, const_lists)
+                if folded_attr in DANGEROUS_DYNAMIC_ATTRS and (
+                    not isinstance(node.args[0], ast.Constant)
+                    or folded_attr in ("eval", "exec", "system", "popen", "__import__", "Popen")
+                ):
+                    add(
+                        node.lineno,
+                        f"Dynamic callable resolution via {name}('{folded_attr}') (evasion technique)",
+                    )
+            elif name in ("types.FunctionType", "FunctionType") and node.args:
+                if any(isinstance(sub, ast.Call) and resolve_call_name(_call_name(sub), aliases) in ("marshal.loads", "compile") for sub in ast.walk(node.args[0])):
+                    add(
+                        node.lineno,
+                        "Dynamic bytecode execution via types.FunctionType(marshal.loads/compile(...)) (stealth payload)",
+                    )
+            elif name in ("codecs.decode", "decode") and len(node.args) >= 2:
+                enc = _fold_str(node.args[1], const_env, aliases, 0, const_lists)
+                if enc and enc.lower() in ("rot_13", "rot13"):
+                    folded = _fold_str(node, const_env, aliases, 0, const_lists)
+                    if folded and (folded in DANGEROUS_DYNAMIC_ATTRS or folded in DANGEROUS_DYNAMIC_MODS or any(k in folded for k in ("import ", "os.system", "eval(", "exec("))):
+                        add(
+                            node.lineno,
+                            f"ROT13-obfuscated string decodes to sensitive symbol/payload '{folded[:40]}'",
+                        )
+            elif name == "pty.spawn":
+                add(
+                    node.lineno,
+                    "Direct shell/PTY spawn via pty.spawn() (common reverse-shell / stealth exec technique)",
+                )
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in ("system", "popen", "execve") and isinstance(node.func.value, ast.Call):
+                ctor = resolve_call_name(_call_name(node.func.value), aliases)
+                if ctor in ("ctypes.CDLL", "ctypes.cdll.LoadLibrary", "CDLL"):
+                    add(
+                        node.lineno,
+                        f"C-library shell execution via {ctor}(...).{node.func.attr}() (bypasses os/subprocess checks)",
+                    )
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in ("runsource", "runcode") and isinstance(node.func.value, ast.Call):
+                ctor = resolve_call_name(_call_name(node.func.value), aliases)
+                if ctor in ("code.InteractiveInterpreter", "code.InteractiveConsole", "InteractiveInterpreter", "InteractiveConsole"):
+                    add(
+                        node.lineno,
+                        f"Dynamic Python execution via {ctor}().{node.func.attr}() (eval/exec bypass)",
+                    )
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args:
+                _check_namespace_lookup(node.func.value, node.args[0], parent_map.get(node), node.lineno)
+
+        # 3. Direct builtins / globals / sys.modules subscript access
+        elif isinstance(node, ast.Subscript):
+            _check_namespace_lookup(node.value, node.slice, parent_map.get(node), node.lineno)
+
+        # 4. MRO / __subclasses__() sandbox escape & direct builtins.eval / b.exec / print.__self__.exec
+        elif isinstance(node, ast.Attribute):
+            if node.attr == "__subclasses__":
+                add(
+                    node.lineno,
+                    "Class hierarchy traversal via __subclasses__() (Python sandbox escape / stealth payload pattern)",
+                )
+            elif node.attr in FIRST_CLASS_DANGEROUS and _is_builtins_ref(node.value, aliases, builtins_vars, const_env):
+                add(
+                    node.lineno,
+                    f"Indirect dangerous builtin access '.{node.attr}' on builtins namespace (aliasing / evasion)",
+                )
+
+        # 5. First-class eval / exec / __import__ passed around as a value
+        elif isinstance(node, ast.Name) and node.id in FIRST_CLASS_DANGEROUS and isinstance(node.ctx, ast.Load):
+            parent = parent_map.get(node)
+            if isinstance(parent, ast.Call) and parent.func is node:
+                continue
+            if isinstance(parent, ast.Compare):
+                continue
+            if isinstance(parent, (ast.Tuple, ast.List, ast.Set)) and isinstance(parent_map.get(parent), ast.Compare):
+                continue
+            add(
+                node.lineno,
+                f"Dangerous builtin '{node.id}' referenced/passed as a first-class value (aliasing / higher-order evasion)",
+                f"Do not alias, store, or pass '{node.id}' as a value; remove dynamic code execution",
+            )
+
+    return findings
 
 
 def _make(rule, rel_path, lineno, code, cause, fix):
@@ -355,7 +946,7 @@ def _scan_github_workflow(rel_path, lines):
     return findings
 
 
-def _scan_stealth_file(full_path, rel_path, ext, text, findings):
+def _scan_stealth_file(full_path, rel_path, ext, text, findings, py_tree=None):
     filename = os.path.basename(rel_path)
     norm_rel = rel_path.replace("\\", "/")
     lines = None
@@ -368,6 +959,20 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings):
 
     if filename == "setup.py":
         findings.extend(_scan_setup_py(full_path, rel_path, text, get_lines()))
+    elif ext == ".pth":
+        # Python executes any line in a .pth file starting with `import ` automatically on startup!
+        for lineno, raw_line in enumerate(get_lines(), 1):
+            stripped = raw_line.strip()
+            if stripped.startswith(("import ", "import\t")):
+                findings.append(_make(
+                    "supply-chain-hook",
+                    rel_path,
+                    lineno,
+                    stripped,
+                    "Malicious/startup .pth persistence: Python auto-executes lines starting with 'import' on interpreter startup",
+                    "Remove executable 'import' lines from .pth files; .pth files should only list plain directory paths",
+                ))
+        return
     elif filename == "package.json":
         findings.extend(_scan_package_json_hooks(full_path, rel_path, text))
     elif norm_rel.startswith(".github/workflows/") and ext in (".yml", ".yaml"):
@@ -381,6 +986,52 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings):
         or low_name.endswith(("_test.py", "_test.go", ".spec.ts", ".spec.js", ".spec.tsx", ".test.ts", ".test.js", ".test.tsx"))
         or any(d in low_rel for d in ("/tests/", "/__tests__/", "/e2e/"))
     )
+
+    # Python AST anti-evasion pass (reuses py_ast_cache when available; normalizes NFKC for PEP 3131 evasion)
+    if not is_test and ext == ".py":
+        # Check PEP 263 exotic encoding cookie on lines 1-2 (e.g. `# coding: rot_13` / `raw_unicode_escape`)
+        py_lines = get_lines()
+        for lineno, hdr in enumerate(py_lines[:2], 1):
+            cm = PEP263_CODING_RE.search(hdr)
+            if cm:
+                enc_name = cm.group(1).strip().lower()
+                if enc_name not in SAFE_PY_ENCODINGS:
+                    findings.append(_make(
+                        "obfuscated-exec",
+                        rel_path,
+                        lineno,
+                        hdr,
+                        f"Exotic PEP 263 Python source encoding cookie '{enc_name}' (hides entire file payload from scanners)",
+                        "Use standard UTF-8 encoding and inspect the decoded file contents immediately",
+                    ))
+        hint_text = text if text.isascii() else unicodedata.normalize("NFKC", text)
+        if any(h in hint_text for h in PY_AST_STEALTH_HINTS):
+            tree = py_tree
+            if tree is None:
+                try:
+                    tree = ast.parse(text.lstrip("\ufeff"), filename=full_path)
+                except SyntaxError:
+                    tree = None
+            if tree is not None:
+                findings.extend(_scan_python_ast_stealth(tree, rel_path, get_lines()))
+        if not text.isascii():
+            # Catch PEP 3131 NFKC-spoofed Unicode identifiers (e.g. fullwidth `ｅｖａｌ` -> `eval`)
+            for lineno, line in enumerate(get_lines(), 1):
+                if line.isascii() or line.lstrip().startswith("#"):
+                    continue
+                for m in NFKC_IDENT_RE.finditer(line):
+                    raw_tok = m.group(0)
+                    norm_tok = unicodedata.normalize("NFKC", raw_tok)
+                    if norm_tok != raw_tok and norm_tok.isascii() and norm_tok.isidentifier():
+                        findings.append(_make(
+                            "trojan-source",
+                            rel_path,
+                            lineno,
+                            repr(line.strip()),
+                            f"PEP 3131 NFKC Unicode identifier spoofing: {raw_tok!r} normalizes to ASCII identifier '{norm_tok}'",
+                            "Replace non-ASCII NFKC-normalized characters with plain ASCII identifiers and audit for hidden execution",
+                        ))
+                        break
 
     # GuardDog-style behavioral correlation: sensitive env/cred access + encoding + outbound network in same file
     if not is_test and ext in (".py", ".js", ".ts", ".mjs", ".cjs") and any(h in text for h in EXFIL_SOURCE_HINTS):
@@ -445,6 +1096,10 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings):
         if not needs_payload:
             continue
 
+        # Skip pure Python comment lines for regex payload checks (Trojan Source BiDi still runs above!)
+        if ext == ".py" and line.lstrip().startswith("#"):
+            continue
+
         if ext in SCRIPT_HEX_EXTS:
             hex_m = HEX_ESCAPE_CHAIN.search(line)
             if hex_m and _is_printable_hex_payload(hex_m.group(0)):
@@ -501,19 +1156,29 @@ def _scan_stealth_file(full_path, rel_path, ext, text, findings):
                 "Inline __import__() of OS/network/execution module (common static-scanner evasion)",
                 "Use normal top-level imports and audit why the call was obscured",
             ))
+        if ext in (".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs") and JS_SPLIT_EVASION.search(line):
+            findings.append(_make(
+                "obfuscated-exec",
+                rel_path,
+                lineno,
+                line,
+                "Split-string JavaScript/Node.js evasion (bracket eval or split child_process require)",
+                "Replace obfuscated property/require concatenation with explicit static imports and audit for backdoors",
+            ))
 
 
-def scan_stealth(repo_path, file_cache=None):
+def scan_stealth(repo_path, file_cache=None, py_ast_cache=None):
     repo_path = os.path.abspath(repo_path)
     findings = []
     scanned = 0
+    ast_by_rel = {rel: tree for rel, _lines, tree in py_ast_cache} if py_ast_cache else {}
 
     if file_cache is not None:
         for rel_path, ext, text in file_cache:
             if ext not in CODE_EXTS:
                 continue
             scanned += 1
-            _scan_stealth_file(os.path.join(repo_path, rel_path), rel_path, ext, text, findings)
+            _scan_stealth_file(os.path.join(repo_path, rel_path), rel_path, ext, text, findings, py_tree=ast_by_rel.get(rel_path))
     else:
         for dirpath, dirnames, filenames in os.walk(repo_path):
             # Allow .github/workflows while skipping other dot-dirs like .git/.venv
@@ -532,7 +1197,8 @@ def scan_stealth(repo_path, file_cache=None):
                 except OSError:
                     continue
                 scanned += 1
-                _scan_stealth_file(full_path, os.path.relpath(full_path, repo_path), ext, text, findings)
+                rel_path = os.path.relpath(full_path, repo_path)
+                _scan_stealth_file(full_path, rel_path, ext, text, findings, py_tree=ast_by_rel.get(rel_path))
 
     # Dedupe by (rule, file, line)
     seen = set()

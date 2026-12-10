@@ -1,0 +1,10 @@
+on: [push]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: thirdparty/lint@0123456789abcdef0123456789abcdef01234567
+      - run: pytest
