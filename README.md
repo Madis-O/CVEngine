@@ -44,7 +44,7 @@ git clone https://github.com/Madis-O/CVEngine.git
 cd CVEngine
 python3 install.py        # Windows: python install.py
 ```
-This creates an isolated venv in `~/.cvengine` (no PEP 668 headaches) and links `cvng` + `cvengine` so you can run `cvng` from anywhere. Remove it cleanly later with `python3 install.py --uninstall`.
+This creates an isolated venv in `~/.cvengine` (no PEP 668 headaches), precompiles bytecode, and asks if you want to add `cvng` to your user `PATH` automatically (works on Windows, macOS, and Linux; pass `--add-path` or `--no-path` to skip the prompt). Open a fresh terminal and run `cvng`. Remove it cleanly later with `python3 install.py --uninstall`.
 
 **For development (editable inside your own venv):**
 ```bash

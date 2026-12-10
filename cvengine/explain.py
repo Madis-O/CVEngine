@@ -1,7 +1,6 @@
 #Explain.py  Offline root-cause, CWE, CVSS 3.1 vector, and fix hints
 # Maps crash types and static/secret rule IDs to real CWE IDs, computed CVSS 3.1 scores/vectors, why it happened, and how to fix it.
 from functools import lru_cache
-from cvss import CVSS3
 
 CRASH_RULES = {
     "SIGSEGV": (
@@ -167,6 +166,7 @@ RULE_CVSS = {
 @lru_cache(maxsize=64)
 def cvss_score(vector):
     try:
+        from cvss import CVSS3
         return float(CVSS3(vector).base_score)
     except Exception:
         return 5.0

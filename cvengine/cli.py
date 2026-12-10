@@ -7,27 +7,7 @@ import warnings
 
 warnings.filterwarnings("ignore", message=".*urllib3 v2 only supports OpenSSL.*")
 
-from cvengine import __version__ as VERSION, report
-from cvengine.audit import audit_repo, exceeds_threshold
-from cvengine.config import load_config
-from cvengine.discover import DISCOVERERS, DiscoverError
-from cvengine.display import set_theme
-from cvengine.export import export_advisory, export_report, export_sarif
-from cvengine.hunt import HuntError, detect_sandbox, hunt_repo
-from cvengine.menu import (
-    choose_audit_export,
-    choose_folder,
-    choose_package,
-    choose_repo,
-    choose_scan,
-    choose_settings,
-    confirm_unsafe_hunt,
-    show_banner,
-)
-from cvengine.osv import OSVError, check_reachable, query_many, query_package
-from cvengine.project import read_project
-from cvengine.scoring import top_score
-from cvengine.versions import fix_version
+from cvengine import __version__ as VERSION
 
 HELP_EXAMPLES = """examples:
   cvng                                      interactive menu
@@ -41,11 +21,34 @@ HELP_EXAMPLES = """examples:
   cvng django 3.0.0                         check one PyPI package via OSV
 """
 
-os.system("")
-sys.stdout.reconfigure(encoding="utf-8")
+
+def _enable_vt100():
+    # Enable ANSI colors on Windows via Win32 API directly — avoids spawning a slow cmd.exe via os.system("")
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    except Exception:
+        pass
+
+
+_enable_vt100()
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
 
 
 def run_hunt(target, max_examples=50, allow_unsafe=False):
+    from cvengine import report
+    from cvengine.hunt import HuntError, hunt_repo
+
     try:
         tested, findings, skipped = hunt_repo(
             target,
@@ -63,6 +66,11 @@ def run_hunt(target, max_examples=50, allow_unsafe=False):
 
 
 def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_path=None, sarif_path=None, fail_on=None, allow_unsafe=False, diff_ref=None, history_commits=0, baseline_path=None):
+    from cvengine import report
+    from cvengine.audit import audit_repo, exceeds_threshold
+    from cvengine.export import export_advisory, export_report, export_sarif
+    from cvengine.hunt import HuntError
+
     try:
         result = audit_repo(
             target,
@@ -89,7 +97,6 @@ def run_audit(target, max_examples=50, check_deps=True, out_path=None, advisory_
 
 
 def run():
-    cfg = load_config()
     parser = argparse.ArgumentParser(
         prog="cvng",
         description="CVEngine — dependency, taint, static, ReDoS, and crash security CLI",
@@ -111,6 +118,10 @@ def run():
     parser.add_argument("-V", "--version", action="version", version=f"CVEngine {VERSION}")
     args = parser.parse_args()
 
+    from cvengine.config import load_config
+    from cvengine.display import set_theme
+
+    cfg = load_config()
     set_theme(args.theme if args.theme is not None else cfg["theme"])
     examples = args.examples if args.examples is not None else cfg["examples"]
     check_deps = False if args.no_deps else cfg["check_deps"]
@@ -142,6 +153,17 @@ def run():
         raise SystemExit
 
     if args.package is None:
+        from cvengine.menu import (
+            choose_audit_export,
+            choose_folder,
+            choose_package,
+            choose_repo,
+            choose_scan,
+            choose_settings,
+            confirm_unsafe_hunt,
+            show_banner,
+        )
+
         show_banner(VERSION)
         while True:
             source = choose_scan()
@@ -158,6 +180,8 @@ def run():
                 pkg, ver = choose_package()
                 if not pkg or not ver:
                     continue
+                from cvengine import report
+                from cvengine.osv import OSVError, query_package
                 try:
                     vulns = query_package(pkg, ver, "PyPI")
                 except OSVError as error:
@@ -172,6 +196,7 @@ def run():
                 target = choose_repo()
                 if not target:
                     continue
+                from cvengine.hunt import detect_sandbox
                 unsafe_ok = allow_unsafe or os.environ.get("CVENGINE_UNSAFE_HUNT") == "1"
                 if not unsafe_ok and detect_sandbox() is None:
                     if not confirm_unsafe_hunt():
@@ -201,6 +226,14 @@ def run():
             if source == "folder" and not folder:
                 continue
             break
+
+        from cvengine import report
+        from cvengine.discover import DISCOVERERS, DiscoverError
+        from cvengine.osv import OSVError, check_reachable, query_many
+        from cvengine.project import read_project
+        from cvengine.scoring import top_score
+        from cvengine.versions import fix_version
+
         if source in DISCOVERERS or folder:
             report.finding()
             skipped = []
@@ -252,6 +285,9 @@ def run():
     if args.version is None:
         parser.error("version is required with a package")
 
+    from cvengine import report
+    from cvengine.osv import OSVError, query_package
+
     try:
         vulns = query_package(args.package, args.version, "PyPI")
     except OSVError as error:
@@ -272,6 +308,7 @@ def main():
         os.dup2(devnull, sys.stdout.fileno())
         raise SystemExit(0)
     except KeyboardInterrupt:
+        from cvengine import report
         report.clear_status()
         report.interrupted()
         raise SystemExit(130)

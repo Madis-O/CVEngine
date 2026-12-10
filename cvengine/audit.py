@@ -9,18 +9,13 @@ import re
 import shutil
 import subprocess
 
-from cvengine.discover import DiscoverError
 from cvengine.git_audit import changed_files_for_diff, scan_git_history
 from cvengine.hunt import HuntError, _rmtree_force, hunt_python, resolve_target
 from cvengine.js_taint import audit_js_taint
-from cvengine.osv import OSVError, check_reachable, query_many
-from cvengine.project import read_project
-from cvengine.scoring import top_score
 from cvengine.secrets_scan import MAX_FILE_BYTES, SKIP_DIRS as SECRET_SKIP_DIRS, SKIP_EXTS as SECRET_SKIP_EXTS, scan_secrets
 from cvengine.static_audit import SKIP_DIRS as STATIC_SKIP_DIRS, audit_python_static
 from cvengine.stealth import scan_stealth
 from cvengine.taint import audit_python_taint
-from cvengine.versions import fix_version
 from cvengine.web_audit import audit_web_security
 
 FAIL_THRESHOLDS = {"low": 0.1, "medium": 4.0, "high": 7.0, "critical": 9.0}
@@ -44,6 +39,12 @@ def exceeds_threshold(result, level):
 
 
 def _audit_deps(repo_path):
+    from cvengine.discover import DiscoverError
+    from cvengine.osv import OSVError, check_reachable, query_many
+    from cvengine.project import read_project
+    from cvengine.scoring import top_score
+    from cvengine.versions import fix_version
+
     try:
         packages, skipped = read_project(repo_path)
     except DiscoverError:

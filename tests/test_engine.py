@@ -1507,6 +1507,38 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
             self.assertNotIn(("meta.ts", "ssrf-request", 11), static_pairs)
             self.assertEqual(res["secrets"]["findings"], [])
 
+    def test_installer_path_helpers_windows_and_posix(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "cvengine_install",
+            os.path.join(os.path.dirname(os.path.dirname(__file__)), "install.py"),
+        )
+        inst = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inst)
+
+        # Windows user PATH add, idempotent dedupe, and clean uninstall removal
+        target = r"C:\Users\madis\.cvengine\Scripts"
+        updated, changed = inst._merge_path_entries(r"C:\Tools;C:\Bin", target, remove=False)
+        self.assertTrue(changed)
+        self.assertTrue(updated.endswith(target))
+        same, changed2 = inst._merge_path_entries(updated, target, remove=False)
+        self.assertFalse(changed2)
+        self.assertEqual(same, updated)
+        removed, changed3 = inst._merge_path_entries(updated, target, remove=True)
+        self.assertTrue(changed3)
+        self.assertNotIn(".cvengine", removed)
+
+        # POSIX rc append + idempotency
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = os.path.join(tmp, ".zshrc")
+            _, added = inst._add_to_posix_rc("/tmp/custom_cvng_bin", rc_path=rc)
+            self.assertTrue(added)
+            _, added_again = inst._add_to_posix_rc("/tmp/custom_cvng_bin", rc_path=rc)
+            self.assertFalse(added_again)
+            with open(rc, encoding="utf-8") as handle:
+                body = handle.read()
+            self.assertIn('export PATH="/tmp/custom_cvng_bin:$PATH"', body)
+
 
 if __name__ == "__main__":
     unittest.main()
