@@ -157,10 +157,17 @@ def enrich_package_vulns(vulns_lists, timeout=6):
     return enriched
 
 
+def _ordinal(n):
+    n = int(n)
+    if 11 <= (n % 100) <= 13:
+        return f"{n}th"
+    return f"{n}{({1: 'st', 2: 'nd', 3: 'rd'}).get(n % 10, 'th')}"
+
+
 def format_epss_badge(epss, percentile=None, kev=False):
     parts = []
     if epss is not None:
-        pct_str = f" ({round(percentile * 100)}th pct)" if percentile is not None else ""
+        pct_str = f" ({_ordinal(round(percentile * 100))} pct)" if percentile is not None else ""
         parts.append(f"EPSS {epss * 100:.1f}%{pct_str}")
     if kev:
         parts.append("[CISA KEV]")

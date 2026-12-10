@@ -240,24 +240,19 @@ def scan_report(scanned, results):
         print(f"{name} {version} → fix: {fix}" if fix else f"{name} {version}")
 
 
-def package_report(name, version, vulns, epss_info=None):
-    scored = [(vuln, vuln_score(vuln)) for vuln in vulns]
-    known = [score for _, score in scored if score is not None]
-    top = max(known) if known else None
-    if top is not None:
-        print(paint(message_for(top), top))
-        top_epss = ""
-        if isinstance(epss_info, dict):
-            txt = format_epss_badge(epss_info.get("epss"), epss_info.get("epss_percentile"), epss_info.get("kev", False))
-            if txt:
-                top_epss = f"  |  {txt}"
-        print(f"{paint(f'CVSS {top}', top)}{top_epss}")
-    print(f"Found {len(vulns)} problems in {name} {version}")
-    by_cve = (epss_info or {}).get("by_cve", {}) if isinstance(epss_info, dict) else {}
-    for vuln, score in scored:
-        label = paint(f"{severity_tag(score):<6} {score:>4}", score) if score is not None else "[N/A]   n/a"
+def _dedupe_and_rank_vulns(vulns, by_cve):
+    # Collapse duplicate GHSA/PYSEC records sharing the same CVE, keeping the richest score + summary
+    grouped = {}
+    order = []
+    for vuln in vulns:
+        score = vuln_score(vuln)
         cves = extract_cves([vuln])
-        epss_tag = ""
+        key = cves[0] if cves else vuln.get("id", "")
+        display_id = cves[0] if cves else vuln.get("id", "unknown")
+        summary = " ".join((vuln.get("summary") or "").split())
+
+        epss_val = None
+        kev = False
         if cves and by_cve:
             best = max(
                 (by_cve[c] for c in cves if c in by_cve),
@@ -265,10 +260,87 @@ def package_report(name, version, vulns, epss_info=None):
                 default=None,
             )
             if best:
-                txt = format_epss_badge(best.get("epss"), best.get("percentile"), best.get("kev", False))
-                if txt:
-                    epss_tag = f" [{txt}]"
-        print(f"{label} - {vuln['id']}{epss_tag} - {vuln.get('summary', 'no summary')}")
+                epss_val = best.get("epss")
+                kev = bool(best.get("kev"))
+
+        if key not in grouped:
+            grouped[key] = {
+                "id": display_id,
+                "score": score,
+                "epss": epss_val,
+                "kev": kev,
+                "summary": summary,
+            }
+            order.append(key)
+        else:
+            cur = grouped[key]
+            if score is not None and (cur["score"] is None or score > cur["score"]):
+                cur["score"] = score
+            if epss_val is not None and (cur["epss"] is None or epss_val > cur["epss"]):
+                cur["epss"] = epss_val
+            if kev:
+                cur["kev"] = True
+            if summary and (not cur["summary"] or len(summary) > len(cur["summary"])):
+                cur["summary"] = summary
+
+    rows = [grouped[k] for k in order]
+    rows.sort(
+        key=lambda r: (
+            0 if r["kev"] else 1,
+            -(r["score"] if r["score"] is not None else -1.0),
+            -(r["epss"] if r["epss"] is not None else -1.0),
+            r["id"],
+        )
+    )
+    return rows
+
+
+def package_report(name, version, vulns, epss_info=None, fix=None):
+    by_cve = (epss_info or {}).get("by_cve", {}) if isinstance(epss_info, dict) else {}
+    rows = _dedupe_and_rank_vulns(vulns, by_cve)
+    known = [r["score"] for r in rows if r["score"] is not None]
+    top = max(known) if known else None
+
+    fix_part = f"  {fix_marker()} {fix}" if fix else ""
+    print(f"{name} {version}{fix_part}")
+    if top is not None:
+        header_parts = [paint(message_for(top), top), paint(f"CVSS {top:.1f}", top)]
+        if isinstance(epss_info, dict):
+            txt = format_epss_badge(epss_info.get("epss"), epss_info.get("epss_percentile"), epss_info.get("kev", False))
+            if txt:
+                header_parts.append(txt)
+        print("  |  ".join(header_parts))
+
+    counts = {"[CRIT]": 0, "[HIGH]": 0, "[MED]": 0, "[LOW]": 0, "[N/A]": 0}
+    for r in rows:
+        t = severity_tag(r["score"])
+        counts[t] = counts.get(t, 0) + 1
+    breakdown = " · ".join(f"{counts[k]} {k.strip('[]')}" for k in ("[CRIT]", "[HIGH]", "[MED]", "[LOW]", "[N/A]") if counts.get(k))
+    noun = "advisory" if len(rows) == 1 else "unique advisories"
+    print(f"{len(rows)} {noun}" + (f" ({breakdown})" if breakdown else ""))
+    print()
+
+    has_epss = any(r["epss"] is not None or r["kev"] for r in rows)
+    id_w = max(14, max((len(r["id"]) for r in rows), default=14))
+    if has_epss:
+        print(f"{'SEV':<6} {'CVSS':>4}  {'EPSS':>6}  {'ID':<{id_w}}  SUMMARY")
+    else:
+        print(f"{'SEV':<6} {'CVSS':>4}  {'ID':<{id_w}}  SUMMARY")
+
+    for r in rows:
+        score = r["score"]
+        sev = severity_tag(score)
+        score_str = f"{score:>4.1f}" if score is not None else " n/a"
+        label = paint(f"{sev:<6} {score_str}", score) if score is not None else f"{sev:<6} {score_str}"
+        summary = r["summary"] or "no summary"
+        if len(summary) > 84:
+            summary = summary[:81].rstrip() + "..."
+        kev_prefix = "[KEV] " if r["kev"] else ""
+        if has_epss:
+            epss_col = f"{r['epss'] * 100:>5.1f}%" if r["epss"] is not None else "   n/a"
+            print(f"{label}  {epss_col}  {r['id']:<{id_w}}  {kev_prefix}{summary}")
+        else:
+            print(f"{label}  {r['id']:<{id_w}}  {kev_prefix}{summary}")
 
 
 # got a headache rn fuck me, or blood pressure from the redbull. idk could be both/

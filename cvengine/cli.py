@@ -250,7 +250,9 @@ def run():
                     report.clean()
                 else:
                     from cvengine.epss import enrich_package_vulns
-                    report.package_report(pkg, ver, vulns, epss_info=enrich_package_vulns([vulns])[0])
+                    from cvengine.versions import fix_version
+                    fix = fix_version(vulns, ver, pkg, "PyPI")
+                    report.package_report(pkg, ver, vulns, epss_info=enrich_package_vulns([vulns])[0], fix=fix)
                 raise SystemExit
             if source == "hunt":
                 target = choose_repo()
@@ -364,8 +366,10 @@ def run():
         report.clean()
     else:
         from cvengine.epss import enrich_package_vulns
+        from cvengine.versions import fix_version
         epss_info = enrich_package_vulns([vulns])[0]
-        report.package_report(args.package, args.version, vulns, epss_info=epss_info)
+        fix = fix_version(vulns, args.version, args.package, "PyPI")
+        report.package_report(args.package, args.version, vulns, epss_info=epss_info, fix=fix)
 
 
 def main():

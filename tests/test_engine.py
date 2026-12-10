@@ -2221,12 +2221,21 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
         reachability.annotate_dep_reachability(deps, file_cache=[], py_ast_cache=[])
         self.assertEqual(deps[0]["name"], "log4j")
 
-        # package_report prints EPSS + CISA KEV cleanly
+        # package_report collapses duplicate GHSA + PYSEC for same CVE, sorts worst-first, and prints EPSS + [KEV]
+        dup_pysec = {"id": "PYSEC-2021-999", "aliases": ["CVE-2021-44228"], "summary": ""}
         buf = io.StringIO()
         with redirect_stdout(buf):
-            report.package_report("log4j", "2.14.1", vulns_a, epss_info=enriched[0])
-        self.assertIn("EPSS 97.6%", buf.getvalue())
-        self.assertIn("[CISA KEV]", buf.getvalue())
+            report.package_report("log4j", "2.14.1", vulns_a + [dup_pysec], epss_info=enriched[0], fix="2.17.1")
+        out_txt = buf.getvalue()
+        self.assertIn("1 advisory", out_txt)
+        self.assertIn("CVE-2021-44228", out_txt)
+        self.assertIn("97.6%", out_txt)
+        self.assertIn("[KEV]", out_txt)
+        self.assertIn("2.17.1", out_txt)
+        self.assertEqual(epss._ordinal(21), "21st")
+        self.assertEqual(epss._ordinal(32), "32nd")
+        self.assertEqual(epss._ordinal(93), "93rd")
+        self.assertEqual(epss._ordinal(11), "11th")
 
         # CycloneDX SBOM carries EPSS rating & CISA KEV property
         bom = export.build_cyclonedx_sbom({"target": "app", "commit": "abc", "timestamp": "2026-12-10", "deps": {"components": [], "findings": deps}})
