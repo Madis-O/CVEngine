@@ -14,7 +14,7 @@ from cvengine.js_taint import audit_js_taint
 from cvengine.osv import OSVError, check_reachable, query_many
 from cvengine.project import read_project
 from cvengine.scoring import top_score
-from cvengine.secrets_scan import scan_secrets
+from cvengine.secrets_scan import MAX_FILE_BYTES, SKIP_DIRS as SECRET_SKIP_DIRS, SKIP_EXTS as SECRET_SKIP_EXTS, scan_secrets
 from cvengine.static_audit import SKIP_DIRS as STATIC_SKIP_DIRS, audit_python_static
 from cvengine.stealth import scan_stealth
 from cvengine.taint import audit_python_taint
@@ -95,23 +95,40 @@ def _repo_meta(repo_path):
     return meta
 
 
-def _parse_python_files(repo_path):
+def _collect_repo_cache(repo_path):
+    # Single filesystem walk + single read per file shared across secrets, stealth, js_taint, py_taint, and static
     repo_path = os.path.abspath(repo_path)
-    parsed = []
+    file_cache = []
+    py_ast_cache = []
     for dirpath, dirnames, filenames in os.walk(repo_path):
-        dirnames[:] = [d for d in dirnames if d not in STATIC_SKIP_DIRS and not d.startswith(".")]
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in SECRET_SKIP_DIRS and (not d.startswith(".") or d == ".github")
+        ]
         for filename in sorted(filenames):
-            if not filename.endswith(".py") or filename.startswith("test_") or filename.endswith("_test.py"):
+            ext = os.path.splitext(filename)[1].lower()
+            if ext in SECRET_SKIP_EXTS:
                 continue
             full_path = os.path.join(dirpath, filename)
             try:
+                if os.path.getsize(full_path) > MAX_FILE_BYTES:
+                    continue
                 with open(full_path, encoding="utf-8", errors="replace") as handle:
-                    source = handle.read()
-                tree = ast.parse(source, filename=full_path)
-            except (OSError, SyntaxError):
+                    text = handle.read()
+            except OSError:
                 continue
-            parsed.append((os.path.relpath(full_path, repo_path), source.splitlines(), tree))
-    return parsed
+            rel_path = os.path.relpath(full_path, repo_path)
+            file_cache.append((rel_path, ext, text))
+
+            if ext == ".py" and not filename.startswith("test_") and not filename.endswith("_test.py"):
+                parts = rel_path.replace("\\", "/").split("/")
+                if not any(p in STATIC_SKIP_DIRS or p.startswith(".") for p in parts[:-1]):
+                    try:
+                        tree = ast.parse(text, filename=full_path)
+                        py_ast_cache.append((rel_path, text.splitlines(), tree))
+                    except SyntaxError:
+                        pass
+    return file_cache, py_ast_cache
 
 
 def _norm_rel(path):
@@ -134,15 +151,15 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
                 extra_notes.append(diff_note)
 
         notify("CVEngine ][ scanning secrets, stealth, taint, static, and deps ...")
-        py_ast_cache = _parse_python_files(repo_path)
+        file_cache, py_ast_cache = _collect_repo_cache(repo_path)
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             meta_fut = pool.submit(_repo_meta, repo_path)
-            secrets_fut = pool.submit(scan_secrets, repo_path)
-            stealth_fut = pool.submit(scan_stealth, repo_path)
+            secrets_fut = pool.submit(scan_secrets, repo_path, file_cache)
+            stealth_fut = pool.submit(scan_stealth, repo_path, file_cache)
             py_taint_fut = pool.submit(audit_python_taint, repo_path, py_ast_cache)
-            js_taint_fut = pool.submit(audit_js_taint, repo_path, only_files)
-            static_fut = pool.submit(audit_python_static, repo_path, True, py_ast_cache)
+            js_taint_fut = pool.submit(audit_js_taint, repo_path, only_files, file_cache)
+            static_fut = pool.submit(audit_python_static, repo_path, True, py_ast_cache, file_cache)
             deps_fut = pool.submit(_audit_deps, repo_path) if check_deps else None
             hist_fut = pool.submit(scan_git_history, repo_path, history_commits) if history_commits else None
 

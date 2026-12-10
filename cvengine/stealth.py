@@ -44,6 +44,12 @@ BASE64_PIPE = re.compile(r"base64\s+(?:-d|--decode)[^\n|]*\|\s*(?:sh|bash|zsh|py
 PS_ENCODED = re.compile(r"\b(?:powershell|pwsh)(?:\.exe)?\s+[^\n]*(?:-e(?:nc(?:odedcommand)?)?\s+[A-Za-z0-9+/=]{20,}|DownloadString|Invoke-Expression|\bIEX\b)", re.IGNORECASE)
 EXFIL_WEBHOOK = re.compile(r"https://(?:discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+|hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+|api\.telegram\.org/bot[0-9]+:[A-Za-z0-9_-]+/)")
 PY_SUSPICIOUS_IMPORT = re.compile(r"""__import__\(\s*['"](?:os|subprocess|socket|urllib|urllib\.request|http\.client|pty|ctypes)['"]\s*\)""")
+STEALTH_PAYLOAD_HINTS = (
+    "\\x", "chr(", "base64", "powershell", "pwsh",
+    "discord.com/api/webhooks", "discordapp.com/api/webhooks",
+    "hooks.slack.com/services", "api.telegram.org/bot", "__import__(",
+)
+EXFIL_SOURCE_HINTS = ("os.environ", "process.env.GITHUB_", "process.env.AWS_", "/.ssh/", "/.aws/credentials", "/etc/passwd")
 
 # Malicious npm lifecycle hooks (inline commands + referenced local scripts)
 NPM_HOOKS = ("preinstall", "install", "postinstall", "prepare", "preuninstall")
@@ -271,82 +277,77 @@ def _scan_github_workflow(rel_path, lines):
     return findings
 
 
-def scan_stealth(repo_path):
-    repo_path = os.path.abspath(repo_path)
-    findings = []
-    scanned = 0
+def _scan_stealth_file(full_path, rel_path, ext, text, findings):
+    filename = os.path.basename(rel_path)
+    norm_rel = rel_path.replace("\\", "/")
+    lines = None
 
-    for dirpath, dirnames, filenames in os.walk(repo_path):
-        # Allow .github/workflows while skipping other dot-dirs like .git/.venv
-        dirnames[:] = [
-            d for d in dirnames
-            if d not in SKIP_DIRS and (not d.startswith(".") or d == ".github")
-        ]
-        for filename in sorted(filenames):
-            ext = os.path.splitext(filename)[1].lower()
-            if ext not in CODE_EXTS:
-                continue
-            full_path = os.path.join(dirpath, filename)
-            try:
-                if os.path.getsize(full_path) > MAX_FILE_BYTES:
-                    continue
-                with open(full_path, encoding="utf-8", errors="ignore") as handle:
-                    text = handle.read()
-            except OSError:
-                continue
-
-            scanned += 1
-            rel_path = os.path.relpath(full_path, repo_path)
-            norm_rel = rel_path.replace("\\", "/")
+    def get_lines():
+        nonlocal lines
+        if lines is None:
             lines = text.splitlines()
+        return lines
 
-            if filename == "setup.py":
-                findings.extend(_scan_setup_py(full_path, rel_path, text, lines))
-            elif filename == "package.json":
-                findings.extend(_scan_package_json_hooks(full_path, rel_path, text))
-            elif norm_rel.startswith(".github/workflows/") and ext in (".yml", ".yaml"):
-                findings.extend(_scan_github_workflow(rel_path, lines))
+    if filename == "setup.py":
+        findings.extend(_scan_setup_py(full_path, rel_path, text, get_lines()))
+    elif filename == "package.json":
+        findings.extend(_scan_package_json_hooks(full_path, rel_path, text))
+    elif norm_rel.startswith(".github/workflows/") and ext in (".yml", ".yaml"):
+        findings.extend(_scan_github_workflow(rel_path, get_lines()))
 
-            # Skip self-tests when checking pattern signatures
-            is_test = filename.startswith("test_") or filename.endswith("_test.py") or "/tests/" in f"/{norm_rel}"
+    # Skip self-tests when checking pattern signatures
+    is_test = filename.startswith("test_") or filename.endswith("_test.py") or "/tests/" in f"/{norm_rel}"
 
-            # GuardDog-style behavioral correlation: sensitive env/cred access + encoding + outbound network in same file
-            if not is_test and ext in (".py", ".js", ".ts", ".mjs", ".cjs"):
-                if EXFIL_SOURCE_RE.search(text) and EXFIL_ENCODE_RE.search(text) and EXFIL_NETWORK_RE.search(text):
-                    src_m = EXFIL_SOURCE_RE.search(text)
-                    net_m = EXFIL_NETWORK_RE.search(text)
-                    line_no = text[:net_m.start()].count("\n") + 1
-                    findings.append(_make(
-                        "supply-chain-exfil",
-                        rel_path,
-                        line_no,
-                        lines[line_no - 1] if 1 <= line_no <= len(lines) else "",
-                        f"Behavioral exfiltration combo: file accesses sensitive data ({src_m.group(0)}), encodes it, and sends outbound traffic ({net_m.group(0)})",
-                        "Inspect this file for credential/environment exfiltration or supply-chain malware",
-                    ))
+    # GuardDog-style behavioral correlation: sensitive env/cred access + encoding + outbound network in same file
+    if not is_test and ext in (".py", ".js", ".ts", ".mjs", ".cjs") and any(h in text for h in EXFIL_SOURCE_HINTS):
+        src_m = EXFIL_SOURCE_RE.search(text)
+        if src_m and EXFIL_ENCODE_RE.search(text):
+            net_m = EXFIL_NETWORK_RE.search(text)
+            if net_m:
+                line_no = text[:net_m.start()].count("\n") + 1
+                ls = get_lines()
+                findings.append(_make(
+                    "supply-chain-exfil",
+                    rel_path,
+                    line_no,
+                    ls[line_no - 1] if 1 <= line_no <= len(ls) else "",
+                    f"Behavioral exfiltration combo: file accesses sensitive data ({src_m.group(0)}), encodes it, and sends outbound traffic ({net_m.group(0)})",
+                    "Inspect this file for credential/environment exfiltration or supply-chain malware",
+                ))
 
-            for lineno, line in enumerate(lines, 1):
-                bidi_match = BIDI_OVERRIDE_RE.search(line) if ext == ".json" else BIDI_RE.search(line)
-                if bidi_match:
-                    findings.append(_make(
-                        "trojan-source",
-                        rel_path,
-                        lineno,
-                        repr(line.strip()),
-                        "Hidden Unicode BiDi override character detected (Trojan Source CVE-2021-42574)",
-                        "Remove all invisible bidirectional control characters and inspect the true execution order",
-                    ))
-                elif ZERO_WIDTH_RE.search(line) and ext not in (".yml", ".yaml", ".json") and not EMOJI_ZWJ_RE.search(line):
-                    findings.append(_make(
-                        "trojan-source",
-                        rel_path,
-                        lineno,
-                        repr(line.strip()),
-                        "Invisible zero-width Unicode character embedded in source code",
-                        "Strip zero-width characters and verify identifiers/strings weren't spoofing another symbol",
-                    ))
-                elif HOMOGLYPH_IDENT_RE.search(line) and ext not in (".yml", ".yaml", ".json"):
-                    match = HOMOGLYPH_IDENT_RE.search(line)
+    # Fast C-level bypass: plain ASCII files never have Unicode BiDi/zero-width/homoglyph attacks
+    needs_unicode = not text.isascii()
+    needs_payload = False
+    if not is_test:
+        low = text.lower()
+        needs_payload = any(h in low for h in STEALTH_PAYLOAD_HINTS)
+    if not needs_unicode and not needs_payload:
+        return
+
+    for lineno, line in enumerate(get_lines(), 1):
+        if needs_unicode and not line.isascii():
+            bidi_match = BIDI_OVERRIDE_RE.search(line) if ext == ".json" else BIDI_RE.search(line)
+            if bidi_match:
+                findings.append(_make(
+                    "trojan-source",
+                    rel_path,
+                    lineno,
+                    repr(line.strip()),
+                    "Hidden Unicode BiDi override character detected (Trojan Source CVE-2021-42574)",
+                    "Remove all invisible bidirectional control characters and inspect the true execution order",
+                ))
+            elif ZERO_WIDTH_RE.search(line) and ext not in (".yml", ".yaml", ".json") and not EMOJI_ZWJ_RE.search(line):
+                findings.append(_make(
+                    "trojan-source",
+                    rel_path,
+                    lineno,
+                    repr(line.strip()),
+                    "Invisible zero-width Unicode character embedded in source code",
+                    "Strip zero-width characters and verify identifiers/strings weren't spoofing another symbol",
+                ))
+            elif ext not in (".yml", ".yaml", ".json"):
+                match = HOMOGLYPH_IDENT_RE.search(line)
+                if match:
                     findings.append(_make(
                         "trojan-source",
                         rel_path,
@@ -356,63 +357,97 @@ def scan_stealth(repo_path):
                         "Replace confusable non-ASCII characters with plain ASCII identifiers and audit for shadowed functions",
                     ))
 
-                if is_test:
-                    continue
+        if not needs_payload:
+            continue
 
-                if ext in SCRIPT_HEX_EXTS and HEX_ESCAPE_CHAIN.search(line):
-                    findings.append(_make(
-                        "obfuscated-exec",
-                        rel_path,
-                        lineno,
-                        line,
-                        "Long hex-escaped byte/string sequence (common payload obfuscation technique)",
-                        "Decode and inspect the literal contents; replace obfuscated strings with plain readable code",
-                    ))
-                if CHR_CHAIN.search(line):
-                    findings.append(_make(
-                        "obfuscated-exec",
-                        rel_path,
-                        lineno,
-                        line,
-                        "chr() concatenation chain used to hide strings or function names",
-                        "Decode the constructed string and verify it is not hiding eval/exec/shell commands",
-                    ))
-                if BASE64_PIPE.search(line):
-                    findings.append(_make(
-                        "obfuscated-exec",
-                        rel_path,
-                        lineno,
-                        line,
-                        "Base64-decoded payload piped directly into an interpreter/shell",
-                        "Decode and inspect the payload immediately; remove obfuscated shell execution",
-                    ))
-                if PS_ENCODED.search(line):
-                    findings.append(_make(
-                        "obfuscated-exec",
-                        rel_path,
-                        lineno,
-                        line,
-                        "Encoded or download-and-execute PowerShell command detected",
-                        "Decode the PowerShell payload and verify legitimacy; never run encoded commands in build scripts",
-                    ))
-                if EXFIL_WEBHOOK.search(line):
-                    findings.append(_make(
-                        "exfil-webhook",
-                        rel_path,
-                        lineno,
-                        line,
-                        "Hardcoded Discord/Slack/Telegram webhook URL (credential leak or data exfiltration channel)",
-                        "Rotate/revoke the webhook URL and verify no sensitive host/env data is being sent to it",
-                    ))
-                if ext == ".py" and PY_SUSPICIOUS_IMPORT.search(line):
-                    findings.append(_make(
-                        "obfuscated-exec",
-                        rel_path,
-                        lineno,
-                        line,
-                        "Inline __import__() of OS/network/execution module (common static-scanner evasion)",
-                        "Use normal top-level imports and audit why the call was obscured",
-                    ))
+        if ext in SCRIPT_HEX_EXTS and HEX_ESCAPE_CHAIN.search(line):
+            findings.append(_make(
+                "obfuscated-exec",
+                rel_path,
+                lineno,
+                line,
+                "Long hex-escaped byte/string sequence (common payload obfuscation technique)",
+                "Decode and inspect the literal contents; replace obfuscated strings with plain readable code",
+            ))
+        if CHR_CHAIN.search(line):
+            findings.append(_make(
+                "obfuscated-exec",
+                rel_path,
+                lineno,
+                line,
+                "chr() concatenation chain used to hide strings or function names",
+                "Decode the constructed string and verify it is not hiding eval/exec/shell commands",
+            ))
+        if BASE64_PIPE.search(line):
+            findings.append(_make(
+                "obfuscated-exec",
+                rel_path,
+                lineno,
+                line,
+                "Base64-decoded payload piped directly into an interpreter/shell",
+                "Decode and inspect the payload immediately; remove obfuscated shell execution",
+            ))
+        if PS_ENCODED.search(line):
+            findings.append(_make(
+                "obfuscated-exec",
+                rel_path,
+                lineno,
+                line,
+                "Encoded or download-and-execute PowerShell command detected",
+                "Decode the PowerShell payload and verify legitimacy; never run encoded commands in build scripts",
+            ))
+        if EXFIL_WEBHOOK.search(line):
+            findings.append(_make(
+                "exfil-webhook",
+                rel_path,
+                lineno,
+                line,
+                "Hardcoded Discord/Slack/Telegram webhook URL (credential leak or data exfiltration channel)",
+                "Rotate/revoke the webhook URL and verify no sensitive host/env data is being sent to it",
+            ))
+        if ext == ".py" and PY_SUSPICIOUS_IMPORT.search(line):
+            findings.append(_make(
+                "obfuscated-exec",
+                rel_path,
+                lineno,
+                line,
+                "Inline __import__() of OS/network/execution module (common static-scanner evasion)",
+                "Use normal top-level imports and audit why the call was obscured",
+            ))
+
+
+def scan_stealth(repo_path, file_cache=None):
+    repo_path = os.path.abspath(repo_path)
+    findings = []
+    scanned = 0
+
+    if file_cache is not None:
+        for rel_path, ext, text in file_cache:
+            if ext not in CODE_EXTS:
+                continue
+            scanned += 1
+            _scan_stealth_file(os.path.join(repo_path, rel_path), rel_path, ext, text, findings)
+    else:
+        for dirpath, dirnames, filenames in os.walk(repo_path):
+            # Allow .github/workflows while skipping other dot-dirs like .git/.venv
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in SKIP_DIRS and (not d.startswith(".") or d == ".github")
+            ]
+            for filename in sorted(filenames):
+                ext = os.path.splitext(filename)[1].lower()
+                if ext not in CODE_EXTS:
+                    continue
+                full_path = os.path.join(dirpath, filename)
+                try:
+                    if os.path.getsize(full_path) > MAX_FILE_BYTES:
+                        continue
+                    with open(full_path, encoding="utf-8", errors="ignore") as handle:
+                        text = handle.read()
+                except OSError:
+                    continue
+                scanned += 1
+                _scan_stealth_file(full_path, os.path.relpath(full_path, repo_path), ext, text, findings)
 
     # Dedupe by (rule, file, line)
     seen = set()

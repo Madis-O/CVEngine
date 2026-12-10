@@ -128,6 +128,14 @@ PREFILTER = re.compile(
     r"password|passwd|pwd|api_key|apikey|secret_key|access_token|auth_token|private_key|"
     r"cookiesecret|cryptokey|jwtsecret|jwt_secret|signing_key|client_secret|token|secret|bearer|credential"
 )
+SECRET_HINTS = (
+    "private key", "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+    "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "sk_live_", "sk-ant-api",
+    "sk-proj-", "npm_", "pypi-agei", "aiza", "eyj", "password", "passwd",
+    "pwd", "api_key", "apikey", "secret_key", "access_token", "auth_token",
+    "private_key", "cookiesecret", "cryptokey", "jwtsecret", "jwt_secret",
+    "signing_key", "client_secret", "token", "secret", "bearer", "credential",
+)
 ENTROPY_ASSIGN = re.compile(
     r"""(?i)\b[A-Za-z0-9_]*(?:token|secret|key|auth|bearer|credential)[A-Za-z0-9_]*\b\s*[:=]\s*['"]([A-Za-z0-9+/=_\-]{20,120})['"]"""
 )
@@ -187,79 +195,100 @@ def _is_doc_or_test_path(rel_path):
     )
 
 
-def scan_secrets(repo_path):
-    repo_path = os.path.abspath(repo_path)
-    findings = []
-    scanned = 0
-
-    for dirpath, dirnames, filenames in os.walk(repo_path):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
-        for filename in sorted(filenames):
-            ext = os.path.splitext(filename)[1].lower()
-            if ext in SKIP_EXTS:
+def _scan_secret_text(rel_path, text, findings):
+    if len(text) < 10:
+        return
+    lower_text = text.lower()
+    if not any(h in lower_text for h in SECRET_HINTS):
+        return
+    is_doc_or_test = _is_doc_or_test_path(rel_path)
+    lines = text.splitlines()
+    for line_no, line in enumerate(lines, 1):
+        if len(line) < 10:
+            continue
+        low_line = line.lower()
+        if not any(h in low_line for h in SECRET_HINTS):
+            continue
+        matched = False
+        for rule, regex, score, cause, fix in PATTERNS:
+            match = regex.search(line)
+            if not match:
                 continue
-            full_path = os.path.join(dirpath, filename)
-            try:
-                if os.path.getsize(full_path) > MAX_FILE_BYTES:
-                    continue
-                with open(full_path, encoding="utf-8", errors="ignore") as handle:
-                    lines = handle.readlines()
-            except OSError:
+            raw = match.group(1) if match.lastindex else match.group(0)
+            if rule == "private-key" and not _has_pem_body(lines, line_no, line):
                 continue
-
-            scanned += 1
-            rel_path = os.path.relpath(full_path, repo_path)
-            is_doc_or_test = _is_doc_or_test_path(rel_path)
-            for line_no, line in enumerate(lines, 1):
-                if len(line) < 10 or not PREFILTER.search(line):
-                    continue
-                matched = False
-                for rule, regex, score, cause, fix in PATTERNS:
-                    match = regex.search(line)
-                    if not match:
-                        continue
-                    raw = match.group(1) if match.lastindex else match.group(0)
-                    if rule == "private-key" and not _has_pem_body(lines, line_no, line):
-                        continue
-                    if rule == "generic-secret-assign" and (is_doc_or_test or _looks_placeholder(raw)):
-                        continue
-                    if rule == "aws-access-key" and _looks_placeholder(raw):
-                        continue
-                    cwe, vector, cvss = rule_metadata(rule)
+            if rule == "generic-secret-assign" and (is_doc_or_test or _looks_placeholder(raw)):
+                continue
+            if rule == "aws-access-key" and _looks_placeholder(raw):
+                continue
+            cwe, vector, cvss = rule_metadata(rule)
+            findings.append(
+                SecretFinding(
+                    rule=rule,
+                    cwe=cwe,
+                    vector=vector,
+                    file=rel_path,
+                    line=line_no,
+                    match=_mask(raw),
+                    score=cvss,
+                    cause=cause,
+                    fix=fix,
+                )
+            )
+            matched = True
+            break
+        if not matched and not is_doc_or_test:
+            ent_m = ENTROPY_ASSIGN.search(line)
+            if ent_m:
+                val = ent_m.group(1)
+                if not _looks_placeholder(val) and not val.startswith("http") and _shannon_entropy(val) >= 4.2:
+                    cwe, vector, cvss = rule_metadata("high-entropy-secret")
                     findings.append(
                         SecretFinding(
-                            rule=rule,
+                            rule="high-entropy-secret",
                             cwe=cwe,
                             vector=vector,
                             file=rel_path,
                             line=line_no,
-                            match=_mask(raw),
+                            match=_mask(val),
                             score=cvss,
-                            cause=cause,
-                            fix=fix,
+                            cause=f"High-entropy credential/token literal (Shannon entropy {_shannon_entropy(val):.2f})",
+                            fix="Verify whether this high-entropy value is a live secret; rotate and move to environment variables",
                         )
                     )
-                    matched = True
-                    break
-                if not matched and not is_doc_or_test:
-                    ent_m = ENTROPY_ASSIGN.search(line)
-                    if ent_m:
-                        val = ent_m.group(1)
-                        if not _looks_placeholder(val) and not val.startswith("http") and _shannon_entropy(val) >= 4.2:
-                            cwe, vector, cvss = rule_metadata("high-entropy-secret")
-                            findings.append(
-                                SecretFinding(
-                                    rule="high-entropy-secret",
-                                    cwe=cwe,
-                                    vector=vector,
-                                    file=rel_path,
-                                    line=line_no,
-                                    match=_mask(val),
-                                    score=cvss,
-                                    cause=f"High-entropy credential/token literal (Shannon entropy {_shannon_entropy(val):.2f})",
-                                    fix="Verify whether this high-entropy value is a live secret; rotate and move to environment variables",
-                                )
-                            )
+
+
+def scan_secrets(repo_path, file_cache=None):
+    repo_path = os.path.abspath(repo_path)
+    findings = []
+    scanned = 0
+
+    if file_cache is not None:
+        for rel_path, ext, text in file_cache:
+            if ext in SKIP_EXTS:
+                continue
+            parts = rel_path.replace("\\", "/").split("/")
+            if any(p.startswith(".") for p in parts[:-1]):
+                continue
+            scanned += 1
+            _scan_secret_text(rel_path, text, findings)
+    else:
+        for dirpath, dirnames, filenames in os.walk(repo_path):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+            for filename in sorted(filenames):
+                ext = os.path.splitext(filename)[1].lower()
+                if ext in SKIP_EXTS:
+                    continue
+                full_path = os.path.join(dirpath, filename)
+                try:
+                    if os.path.getsize(full_path) > MAX_FILE_BYTES:
+                        continue
+                    with open(full_path, encoding="utf-8", errors="ignore") as handle:
+                        text = handle.read()
+                except OSError:
+                    continue
+                scanned += 1
+                _scan_secret_text(os.path.relpath(full_path, repo_path), text, findings)
 
     findings.sort(key=lambda f: (-f.score, f.file, f.line))
     return scanned, findings

@@ -673,6 +673,7 @@ def _build_interprocedural_summaries(parsed_files, sink_summaries=None, return_s
     raw_returns = defaultdict(list)
     bare_sink_files = defaultdict(set)
     bare_ret_files = defaultdict(set)
+    all_findings = []
 
     for rel_path, lines, tree in parsed_files:
         mod_stem = os.path.splitext(os.path.basename(rel_path))[0]
@@ -685,6 +686,7 @@ def _build_interprocedural_summaries(parsed_files, sink_summaries=None, return_s
                 func.body, env, rel_path, lines, local_findings,
                 sink_summaries, return_summaries, ret_collector,
             )
+            all_findings.extend(local_findings)
 
             keys = [f"{mod_stem}.{func.name}"]
             if cls_name:
@@ -729,7 +731,7 @@ def _build_interprocedural_summaries(parsed_files, sink_summaries=None, return_s
         k: v for k, v in raw_returns.items()
         if "." in k or len(bare_ret_files.get(k, ())) <= 1
     }
-    return clean_sinks, clean_returns
+    return clean_sinks, clean_returns, all_findings
 
 
 def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summaries=None):
@@ -749,7 +751,17 @@ def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summar
 
 def analyze_python_taint_tree(tree, lines, rel_path):
     parsed = [(rel_path, lines, tree)]
-    sinks, rets = _build_interprocedural_summaries(parsed)
+    sinks, rets, pass1_findings = _build_interprocedural_summaries(parsed)
+    if not sinks and not rets:
+        # Also catch nested function defs not yielded by top-level _iter_functions
+        has_nested = any(
+            isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+            for _, fn in _iter_functions(tree)
+            for sub in ast.walk(fn)
+            if sub is not fn
+        )
+        if not has_nested:
+            return pass1_findings
     return _analyze_tree_pass(tree, lines, rel_path, sinks, rets)
 
 
@@ -783,18 +795,25 @@ def audit_python_taint(repo_path, py_ast_cache=None):
                 parsed.append((os.path.relpath(full_path, repo_path), source.splitlines(), tree))
 
     # 2 summary rounds resolve 2-hop cross-file chains (e.g. route -> service -> db)
-    sinks, rets = _build_interprocedural_summaries(parsed)
-    sinks2, rets2 = _build_interprocedural_summaries(parsed, sinks, rets)
-    for k, v in sinks2.items():
-        if k not in sinks:
-            sinks[k] = v
-    for k, v in rets2.items():
-        if k not in rets:
-            rets[k] = v
+    sinks, rets, pass1_findings = _build_interprocedural_summaries(parsed)
+    if sinks:
+        sinks2, rets2, _ = _build_interprocedural_summaries(parsed, sinks, rets)
+        for k, v in sinks2.items():
+            if k not in sinks:
+                sinks[k] = v
+        for k, v in rets2.items():
+            if k not in rets:
+                rets[k] = v
 
-    findings = []
-    for rel_path, lines, tree in parsed:
-        findings.extend(_analyze_tree_pass(tree, lines, rel_path, sinks, rets))
+    if not sinks and not rets:
+        findings = pass1_findings
+    else:
+        # Only re-walk files that actually contain a Call node (skips pure-arithmetic/data files fast)
+        findings = []
+        for rel_path, lines, tree in parsed:
+            has_calls = any(isinstance(n, ast.Call) for n in ast.walk(tree))
+            if has_calls:
+                findings.extend(_analyze_tree_pass(tree, lines, rel_path, sinks, rets))
 
     # Dedupe by (rule, file, line)
     seen = set()

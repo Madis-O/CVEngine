@@ -193,6 +193,38 @@ JAVA_SQL_ASSIGN = re.compile(r"^\s*(?:(?:final\s+)?(?:String|var)\s+)?([A-Za-z_]
 JAVA_SQL_DYNAMIC = re.compile(r'(?i)"[^"]*(?:SELECT|INSERT|UPDATE|DELETE)[^"]*"\s*\+\s*[A-Za-z_]|String\.format\s*\(\s*"[^"]*(?:SELECT|INSERT|UPDATE|DELETE)')
 JAVA_SQL_EXEC_VAR = re.compile(r"\.(?:executeQuery|executeUpdate|execute)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)")
 JS_CHILD_PROC_RE = re.compile(r"\bchild_process\b")
+
+# Fast C-level substring prefilters (much faster than multi-branch regex alternation in Python)
+JS_HINTS = (
+    "eval", "Function", "$where", "redirect", "merge", "defaultsDeep", "extend",
+    "needle", "axios", "got", "superagent", "request", "http", "fetch",
+    "child_process", "dangerouslySetInnerHTML", "innerHTML", "outerHTML",
+    "document.write", "rejectUnauthorized", "NODE_TLS_REJECT_UNAUTHORIZED", "RegExp",
+)
+GO_HINTS = (
+    "InsecureSkipVerify", "exec.Command", "Query", "Exec", "http.", "template.",
+    "md5.", "sha1.", "archive/", "r.URL.Query", "r.FormValue", "mux.Vars", "c.Param", "c.Query",
+)
+C_HINTS = (
+    "gets(", "strcpy(", "strcat(", "sprintf(", "vsprintf(", "scanf(", "sscanf(", "fscanf(",
+    "printf(", "fprintf(", "dprintf(", "syslog(", "snprintf(", "system(", "popen(",
+    "mktemp(", "tmpnam(", "tempnam(", "gets ", "strcpy ", "printf ", "system ",
+)
+PHP_HINTS = (
+    "eval", "assert", "create_function", "unserialize", "shell_exec", "exec", "system",
+    "passthru", "popen", "proc_open", "libxml_noent", "include", "require", "select",
+    "insert", "update", "delete", "curlopt_", "md5", "sha1", "$_get", "$_post",
+    "$_request", "$_cookie", "php://input", "mysqli_query", "mysql_query", "pg_query",
+    "readfile", "file_get_contents", "fopen", "header", "echo", "print",
+)
+JAVA_HINTS = (
+    "readObject", "Runtime.getRuntime", "executeQuery", "executeUpdate", "execute",
+    "DocumentBuilderFactory", "SAXParserFactory", "XMLInputFactory", "getName",
+    "rest", "restTemplate", "httpClient", "openConnection", "openStream",
+    "FileReader", "FileInputStream",
+)
+RUST_HINTS = ("danger_accept_invalid_certs", "Command::new")
+DOCKER_HINTS = ("privileged", "curl", "wget", "chmod")
 GO_ARCHIVE_IMPORT = re.compile(r'"archive/(?:zip|tar)"')
 GO_ZIP_SINK = re.compile(r"filepath\.Join\s*\([^)]*\.(?:Name)\b")
 GO_ZIP_GUARD = re.compile(r"strings\.HasPrefix|filepath\.Rel")
@@ -535,9 +567,12 @@ def _audit_ast(tree, rel_path, lines):
     return findings
 
 
-def _audit_js_file(rel_path, lines):
+def _audit_js_file(rel_path, text_or_lines):
+    full_text = text_or_lines if isinstance(text_or_lines, str) else "".join(text_or_lines)
+    if not any(h in full_text for h in JS_HINTS) and not JS_REGEX_LIT.search(full_text):
+        return []
+    lines = full_text.splitlines() if isinstance(text_or_lines, str) else text_or_lines
     findings = []
-    full_text = "".join(lines)
     has_proto_guard = bool(JS_PROTO_GUARD.search(full_text))
     has_child_proc = bool(JS_CHILD_PROC_RE.search(full_text))
     in_block = False
@@ -593,10 +628,13 @@ def _audit_line_rules(rel_path, lines, rules, comment_prefixes=("//",)):
     return findings
 
 
-def _audit_go_file(rel_path, lines):
+def _audit_go_file(rel_path, text_or_lines):
+    full_text = text_or_lines if isinstance(text_or_lines, str) else "".join(text_or_lines)
+    if not any(h in full_text for h in GO_HINTS):
+        return []
+    lines = full_text.splitlines() if isinstance(text_or_lines, str) else text_or_lines
     findings = _audit_line_rules(rel_path, lines, GO_LINE_RULES, ("//",))
     seen = {(f.rule, f.line) for f in findings}
-    full_text = "".join(lines)
     check_zip = bool(GO_ARCHIVE_IMPORT.search(full_text) and not GO_ZIP_GUARD.search(full_text))
     check_http = bool(GO_HTTP_SOURCE.search(full_text))
     check_http_path = bool(check_http and not GO_PATH_GUARD.search(full_text))
@@ -658,7 +696,11 @@ def _audit_go_file(rel_path, lines):
     return findings
 
 
-def _audit_c_file(rel_path, lines):
+def _audit_c_file(rel_path, text_or_lines):
+    full_text = text_or_lines if isinstance(text_or_lines, str) else "".join(text_or_lines)
+    if not any(h in full_text for h in C_HINTS):
+        return []
+    lines = full_text.splitlines() if isinstance(text_or_lines, str) else text_or_lines
     findings = []
     in_block = False
     for lineno, line in enumerate(lines, 1):
@@ -679,7 +721,12 @@ def _audit_c_file(rel_path, lines):
     return findings
 
 
-def _audit_php_file(rel_path, lines):
+def _audit_php_file(rel_path, text_or_lines):
+    full_text = text_or_lines if isinstance(text_or_lines, str) else "".join(text_or_lines)
+    low = full_text.lower()
+    if not any(h in low for h in PHP_HINTS):
+        return []
+    lines = full_text.splitlines() if isinstance(text_or_lines, str) else text_or_lines
     findings = []
     seen = set()
     tainted = {}  # $var -> set of active kinds
@@ -787,10 +834,13 @@ def _is_java_literal_concat(lines, idx, line):
     return False
 
 
-def _audit_java_file(rel_path, lines):
+def _audit_java_file(rel_path, text_or_lines):
+    full_text = text_or_lines if isinstance(text_or_lines, str) else "".join(text_or_lines)
+    if not any(h in full_text for h in JAVA_HINTS):
+        return []
+    lines = full_text.splitlines() if isinstance(text_or_lines, str) else text_or_lines
     findings = []
     seen = set()
-    full_text = "".join(lines)
     has_xxe_guard = bool(JAVA_XXE_GUARD.search(full_text))
     is_zip_file = bool(JAVA_ZIP_ENTRY.search(full_text))
     has_zip_guard = bool(JAVA_ZIP_GUARD.search(full_text))
@@ -941,95 +991,102 @@ def _run_semgrep(repo_path):
     return findings
 
 
-def audit_python_static(repo_path, use_external=True, py_ast_cache=None):
+def _dispatch_static_text(rel_path, filename, text, findings):
+    if filename.endswith((".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs")):
+        findings.extend(_audit_js_file(rel_path, text))
+        return True
+    if filename.endswith(".go") and not filename.endswith("_test.go"):
+        findings.extend(_audit_go_file(rel_path, text))
+        return True
+    if filename.endswith(".php"):
+        findings.extend(_audit_php_file(rel_path, text))
+        return True
+    if filename.endswith((".c", ".h", ".cc", ".cpp", ".cxx", ".hpp")):
+        findings.extend(_audit_c_file(rel_path, text))
+        return True
+    if filename.endswith(".java") and not filename.endswith("Test.java"):
+        findings.extend(_audit_java_file(rel_path, text))
+        return True
+    if filename.endswith(".rs"):
+        if any(h in text for h in RUST_HINTS):
+            findings.extend(_audit_line_rules(rel_path, text.splitlines(), RUST_LINE_RULES, ("//",)))
+        return True
+    if filename.startswith("Dockerfile") or (
+        filename.startswith("docker-compose") and filename.endswith((".yml", ".yaml"))
+    ):
+        low = text.lower()
+        if any(h in low for h in DOCKER_HINTS):
+            findings.extend(_audit_line_rules(rel_path, text.splitlines(), DOCKER_LINE_RULES, ("#",)))
+        return True
+    return False
+
+
+def audit_python_static(repo_path, use_external=True, py_ast_cache=None, file_cache=None):
     repo_path = os.path.abspath(repo_path)
     findings = []
     scanned = 0
 
-    cached_py = {}
+    cached_py = set()
     if py_ast_cache is not None:
         for rel_path, lines, tree in py_ast_cache:
-            cached_py[rel_path] = (lines, tree)
+            cached_py.add(rel_path)
             scanned += 1
             findings.extend(_audit_ast(tree, rel_path, lines))
 
-    for dirpath, dirnames, filenames in os.walk(repo_path):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
-        for filename in sorted(filenames):
+    if file_cache is not None:
+        for rel_path, _ext, text in file_cache:
+            norm = rel_path.replace("\\", "/")
+            parts = norm.split("/")
+            filename = parts[-1]
+            if any(p in SKIP_DIRS or p.startswith(".") for p in parts[:-1]):
+                continue
             if filename.startswith("test_") or filename.endswith("_test.py"):
                 continue
-            full_path = os.path.join(dirpath, filename)
-            rel_path = os.path.relpath(full_path, repo_path)
-
             if filename.endswith(".py"):
                 if rel_path in cached_py:
                     continue
                 try:
-                    with open(full_path, encoding="utf-8", errors="replace") as handle:
-                        source = handle.read()
-                    tree = ast.parse(source, filename=full_path)
-                except (OSError, SyntaxError):
+                    tree = ast.parse(text, filename=os.path.join(repo_path, rel_path))
+                except SyntaxError:
                     continue
                 scanned += 1
-                findings.extend(_audit_ast(tree, rel_path, source.splitlines()))
-            elif filename.endswith((".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs")):
-                try:
-                    with open(full_path, encoding="utf-8", errors="replace") as handle:
-                        lines = handle.readlines()
-                except OSError:
-                    continue
+                findings.extend(_audit_ast(tree, rel_path, text.splitlines()))
+            elif _dispatch_static_text(rel_path, filename, text, findings):
                 scanned += 1
-                findings.extend(_audit_js_file(rel_path, lines))
-            elif filename.endswith(".go") and not filename.endswith("_test.go"):
-                try:
-                    with open(full_path, encoding="utf-8", errors="replace") as handle:
-                        lines = handle.readlines()
-                except OSError:
+    else:
+        for dirpath, dirnames, filenames in os.walk(repo_path):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+            for filename in sorted(filenames):
+                if filename.startswith("test_") or filename.endswith("_test.py"):
                     continue
-                scanned += 1
-                findings.extend(_audit_go_file(rel_path, lines))
-            elif filename.endswith(".php"):
-                try:
-                    with open(full_path, encoding="utf-8", errors="replace") as handle:
-                        lines = handle.readlines()
-                except OSError:
-                    continue
-                scanned += 1
-                findings.extend(_audit_php_file(rel_path, lines))
-            elif filename.endswith((".c", ".h", ".cc", ".cpp", ".cxx", ".hpp")):
-                try:
-                    with open(full_path, encoding="utf-8", errors="replace") as handle:
-                        lines = handle.readlines()
-                except OSError:
-                    continue
-                scanned += 1
-                findings.extend(_audit_c_file(rel_path, lines))
-            elif filename.endswith(".java") and not filename.endswith("Test.java"):
-                try:
-                    with open(full_path, encoding="utf-8", errors="replace") as handle:
-                        lines = handle.readlines()
-                except OSError:
-                    continue
-                scanned += 1
-                findings.extend(_audit_java_file(rel_path, lines))
-            elif filename.endswith(".rs"):
-                try:
-                    with open(full_path, encoding="utf-8", errors="replace") as handle:
-                        lines = handle.readlines()
-                except OSError:
-                    continue
-                scanned += 1
-                findings.extend(_audit_line_rules(rel_path, lines, RUST_LINE_RULES, ("//",)))
-            elif filename.startswith("Dockerfile") or (
-                filename.startswith("docker-compose") and filename.endswith((".yml", ".yaml"))
-            ):
-                try:
-                    with open(full_path, encoding="utf-8", errors="replace") as handle:
-                        lines = handle.readlines()
-                except OSError:
-                    continue
-                scanned += 1
-                findings.extend(_audit_line_rules(rel_path, lines, DOCKER_LINE_RULES, ("#",)))
+                full_path = os.path.join(dirpath, filename)
+                rel_path = os.path.relpath(full_path, repo_path)
+
+                if filename.endswith(".py"):
+                    if rel_path in cached_py:
+                        continue
+                    try:
+                        with open(full_path, encoding="utf-8", errors="replace") as handle:
+                            source = handle.read()
+                        tree = ast.parse(source, filename=full_path)
+                    except (OSError, SyntaxError):
+                        continue
+                    scanned += 1
+                    findings.extend(_audit_ast(tree, rel_path, source.splitlines()))
+                elif (
+                    filename.endswith((".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".php", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".rs"))
+                    or (filename.endswith(".go") and not filename.endswith("_test.go"))
+                    or (filename.endswith(".java") and not filename.endswith("Test.java"))
+                    or filename.startswith("Dockerfile")
+                    or (filename.startswith("docker-compose") and filename.endswith((".yml", ".yaml")))
+                ):
+                    try:
+                        with open(full_path, encoding="utf-8", errors="replace") as handle:
+                            text = handle.read()
+                    except OSError:
+                        continue
+                    if _dispatch_static_text(rel_path, filename, text, findings):
+                        scanned += 1
 
     if use_external:
         ext_runners = []

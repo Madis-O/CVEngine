@@ -262,6 +262,9 @@ def _split_line_stmts(line):
 
 
 def analyze_js_taint_source(source, rel_path):
+    # Fast C-level skip: files with no HTTP/CLI untrusted sources cannot have source->sink taint
+    if not SOURCE_RE.search(source):
+        return []
     raw_lines = source.splitlines()
     cleaned = _strip_comments_preserve_lines(source)
     lines = cleaned.splitlines()
@@ -379,31 +382,47 @@ def analyze_js_taint_source(source, rel_path):
     return unique
 
 
-def audit_js_taint(repo_path, only_files=None):
+def audit_js_taint(repo_path, only_files=None, file_cache=None):
     repo_path = os.path.abspath(repo_path)
     findings = []
     scanned = 0
 
-    for dirpath, dirnames, filenames in os.walk(repo_path):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
-        for filename in sorted(filenames):
-            if not filename.endswith(JS_EXTS):
+    if file_cache is not None:
+        for rel_path, ext, text in file_cache:
+            if ext not in JS_EXTS:
                 continue
-            if filename.endswith((".min.js", ".d.ts", ".test.js", ".spec.js", ".test.ts", ".spec.ts")):
+            norm = rel_path.replace("\\", "/")
+            parts = norm.split("/")
+            fname = parts[-1]
+            if any(p in SKIP_DIRS or p.startswith(".") for p in parts[:-1]):
                 continue
-            full_path = os.path.join(dirpath, filename)
-            rel_path = os.path.relpath(full_path, repo_path)
-            if only_files is not None and rel_path.replace("\\", "/") not in only_files:
+            if fname.endswith((".min.js", ".d.ts", ".test.js", ".spec.js", ".test.ts", ".spec.ts")):
                 continue
-            try:
-                if os.path.getsize(full_path) > MAX_FILE_BYTES:
-                    continue
-                with open(full_path, encoding="utf-8", errors="replace") as handle:
-                    source = handle.read()
-            except OSError:
+            if only_files is not None and norm not in only_files:
                 continue
             scanned += 1
-            findings.extend(analyze_js_taint_source(source, rel_path))
+            findings.extend(analyze_js_taint_source(text, rel_path))
+    else:
+        for dirpath, dirnames, filenames in os.walk(repo_path):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+            for filename in sorted(filenames):
+                if not filename.endswith(JS_EXTS):
+                    continue
+                if filename.endswith((".min.js", ".d.ts", ".test.js", ".spec.js", ".test.ts", ".spec.ts")):
+                    continue
+                full_path = os.path.join(dirpath, filename)
+                rel_path = os.path.relpath(full_path, repo_path)
+                if only_files is not None and rel_path.replace("\\", "/") not in only_files:
+                    continue
+                try:
+                    if os.path.getsize(full_path) > MAX_FILE_BYTES:
+                        continue
+                    with open(full_path, encoding="utf-8", errors="replace") as handle:
+                        source = handle.read()
+                except OSError:
+                    continue
+                scanned += 1
+                findings.extend(analyze_js_taint_source(source, rel_path))
 
     findings.sort(key=lambda f: (-f.score, f.file, f.line))
     return scanned, findings
