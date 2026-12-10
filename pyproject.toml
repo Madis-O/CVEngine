@@ -14,4 +14,4 @@ cvng = "cvengine.cli:main"
 cvengine = "cvengine.cli:main"
 
 [tool.setuptools]
-packages = ["cvengine"]
+packages = ["cvengine", "cvengine.taint"]
