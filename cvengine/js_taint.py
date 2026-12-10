@@ -81,59 +81,59 @@ PROTO_GUARD_RE = re.compile(r"__proto__|Object\.hasOwn|hasOwnProperty")
 PATH_GUARD_RE = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\.startsWith\s*\(")
 PATH_CANON_RE = re.compile(r"\bpath\.(?:resolve|normalize)\s*\(")
 
-# Sinks: (rule, kind, regex capturing argument expression, label, cause, fix)
+# Sinks: (rule, kind, regex capturing sink label up to '(', cause, fix)
 SINKS = [
     (
         "code-exec", "code",
-        re.compile(r"\b(eval|new\s+Function|vm\.runIn(?:New|This)?Context)\s*\((.+)\)"),
+        re.compile(r"\b(eval|new\s+Function|vm\.runIn(?:New|This)?Context)\s*\("),
         "Tainted input reaches JS dynamic code execution sink",
         "Never pass untrusted data to eval/Function/vm; use JSON.parse or explicit logic",
     ),
     (
         "os-shell-exec", "shell",
-        re.compile(r"((?:\b(?:child_process|cp)\.exec(?:Sync)?|(?<![.\w])exec(?:Sync)?))\s*\((.+)\)"),
+        re.compile(r"((?:\b(?:child_process|cp)\.exec(?:Sync)?|(?<![.\w])exec(?:Sync)?))\s*\("),
         "Tainted input flows into Node.js shell command execution",
         "Use execFile/spawn with an explicit argument array and shell: false",
     ),
     (
         "ssti-template", "ssti",
-        re.compile(r"\b(ejs\.render|pug\.render|nunjucks\.renderString|handlebars\.compile)\s*\((.+)\)"),
+        re.compile(r"\b(ejs\.render|pug\.render|nunjucks\.renderString|handlebars\.compile)\s*\("),
         "Tainted template string flows into server-side template compiler/renderer (SSTI -> RCE)",
         "Render static template files and pass user data strictly as template context variables",
     ),
     (
         "sql-injection", "sql",
-        re.compile(r"\b((?:sequelize|db|pool|conn|connection|client|knex|mysql|pg)\.(?:query|execute|raw))\s*\((.+)\)"),
+        re.compile(r"\b((?:sequelize|db|pool|conn|connection|client|knex|mysql|pg)\.(?:query|execute|raw))\s*\("),
         "Tainted input interpolated into SQL query string passed to database driver",
         "Use parameterized placeholders ($1 / ?) and pass user values in the params array",
     ),
     (
         "path-traversal", "path",
-        re.compile(r"\b(fs\.(?:promises\.)?(?:readFile|writeFile|readFileSync|writeFileSync|createReadStream|createWriteStream|unlink|unlinkSync)|res\.(?:sendFile|download))\s*\((.+)\)"),
+        re.compile(r"\b(fs\.(?:promises\.)?(?:readFile|writeFile|readFileSync|writeFileSync|createReadStream|createWriteStream|unlink|unlinkSync)|res\.(?:sendFile|download))\s*\("),
         "Tainted path flows into filesystem/download sink without canonical containment check",
         "Resolve with path.resolve() and verify target.startsWith(baseDir + path.sep) or use path.basename()",
     ),
     (
         "ssrf-request", "ssrf",
-        re.compile(r"(?<!this\.)\b(fetch|axios(?:\.(?:get|post|put|delete|request))?|got(?:\.(?:get|post))?|needle\.(?:get|post)|https?\.get)\s*\((.+)\)"),
+        re.compile(r"(?<!this\.)\b(fetch|axios(?:\.(?:get|post|put|delete|request))?|got(?:\.(?:get|post))?|needle\.(?:get|post)|https?\.get)\s*\("),
         "Tainted URL flows into outbound server-side HTTP request (SSRF risk)",
         "Allowlist target hosts/schemes and block resolved loopback, private, and cloud metadata IPs",
     ),
     (
         "open-redirect", "redirect",
-        re.compile(r"\b(res\.redirect)\s*\((.+)\)"),
+        re.compile(r"\b(res\.redirect)\s*\("),
         "Tainted request URL flows into res.redirect() (Open Redirect)",
         "Restrict redirects to relative paths starting with '/' (not '//') or an allowlisted host",
     ),
     (
         "nosql-injection", "nosql",
-        re.compile(r"\b(\w+\.(?:findOne|find|deleteOne|updateOne))\s*\((.+)\)"),
+        re.compile(r"\b(\w+\.(?:findOne|find|deleteOne|updateOne))\s*\("),
         "Raw tainted request object/query flows directly into NoSQL query filter",
         "Extract and type-check explicit scalar fields (String(val)) instead of passing req.body/req.query directly",
     ),
     (
         "prototype-pollution", "proto",
-        re.compile(r"\b((?:_|lodash)\.merge|deepmerge|extend)\s*\((.+)\)"),
+        re.compile(r"\b((?:_|lodash)\.merge|deepmerge|extend)\s*\("),
         "Tainted request object passed into recursive merge (Prototype Pollution risk)",
         "Strip __proto__, constructor, and prototype keys or validate against an explicit schema first",
     ),
@@ -441,7 +441,10 @@ def _walk_js_lines(raw_lines, lines, rel_path, initial_env=None, base_lineno=1, 
                 m = regex.search(stripped)
                 if not m:
                     continue
-                sink_label, arg_expr = m.group(1), m.group(2)
+                sink_label = m.group(1)
+                arg_expr = _extract_balanced_parens(stripped, m.end() - 1)
+                if not arg_expr.strip():
+                    continue
                 if rule == "sql-injection" and not _is_dynamic_sql_arg(arg_expr):
                     continue
                 if rule == "nosql-injection" and not _is_raw_nosql_arg(arg_expr, env):

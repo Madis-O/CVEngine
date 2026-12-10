@@ -1463,11 +1463,15 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
                     "  args: GetMediaUrlArgs\n"
                     "): Promise<{ url: string; mimeType: string }> {\n"
                     "  const { mediaId, accessToken } = args;\n"
-                    "  const res = await fetch(`${META_API_BASE}/${mediaId}`, { headers: { Authorization: `Bearer ${accessToken}` } });\n"
+                    "  const res = await fetch(`${META_API_BASE}/${mediaId}`, {\n"
+                    "    headers: { Authorization: `Bearer ${accessToken}` },\n"
+                    "  });\n"
                     "  return res.json();\n"
                     "}\n"
                     "export async function downloadMedia(downloadUrl: string, accessToken: string) {\n"
-                    "  return fetch(downloadUrl, { headers: { Authorization: `Bearer ${accessToken}` } });\n"
+                    "  return fetch(downloadUrl, {\n"
+                    "    headers: { Authorization: `Bearer ${accessToken}` },\n"
+                    "  });\n"
                     "}\n"
                 )
             with open(os.path.join(tmp, "route.ts"), "w", encoding="utf-8") as h:
@@ -1498,9 +1502,9 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
 
             static_pairs = [(f.file, f.rule, f.line) for f in res["static"]["findings"]]
             self.assertNotIn(("cli_util.py", "os-shell-exec", 3), static_pairs)
-            # ssrf-token-leak must supersede generic ssrf-request on meta.ts:9
-            self.assertIn(("meta.ts", "ssrf-token-leak", 9), static_pairs)
-            self.assertNotIn(("meta.ts", "ssrf-request", 9), static_pairs)
+            # ssrf-token-leak must supersede generic ssrf-request on meta.ts:11
+            self.assertIn(("meta.ts", "ssrf-token-leak", 11), static_pairs)
+            self.assertNotIn(("meta.ts", "ssrf-request", 11), static_pairs)
             self.assertEqual(res["secrets"]["findings"], [])
 
 
