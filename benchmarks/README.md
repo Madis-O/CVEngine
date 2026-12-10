@@ -43,17 +43,26 @@ Use Python 3.12+. Older Pythons can't parse some of the OWASP files and quietly 
 
 ## 3. CVEngine vs Bandit vs Semgrep
 
-Same cases, same scorer, for all three tools. Each tool's rules get mapped to the bug class they actually look for, not the CWE they print. Bandit tags `eval` as CWE-78 and XML parsing as CWE-20, and trusting those labels would punish it for bookkeeping. A finding CVEngine itself marks as low risk doesn't count as a hit.
+Same cases, same scorer, for all three tools. Each tool's rules get mapped to the bug class they actually look for, not the CWE they print. Bandit tags `eval` as CWE-78 and XML parsing as CWE-20, and trusting those labels would punish it for bookkeeping.
+
+Every tool gets scored two ways, same rule for all:
+- **strict**: each tool's own low/info notes don't count (Bandit `LOW`, Semgrep `INFO`, CVEngine findings it downgraded itself)
+- **all**: every finding counts
 
 ### Results (holdout, 556 cases)
 
-| Tool | Youden | Category avg | TP / FN / FP / TN |
-|---|---|---|---|
-| **CVEngine 0.4.0** | **94.9%** | **90.0%** | 201 / 4 / 11 / 340 |
-| Bandit 1.9.4 | 37.3% | 17.2% | 98 / 107 / 37 / 314 |
-| Semgrep OSS 1.189.0 | 17.3% | 6.9% | 60 / 145 / 42 / 309 |
+| Tool | View | Youden | Category avg | TP / FN / FP / TN |
+|---|---|---|---|---|
+| **CVEngine 0.4.0** | strict | **94.9%** | **90.0%** | 201 / 4 / 11 / 340 |
+| CVEngine 0.4.0 | all | 89.5% | 78.8% | 201 / 4 / 30 / 321 |
+| Bandit 1.9.4 | strict | 18.2% | 8.0% | 59 / 146 / 37 / 314 |
+| Bandit 1.9.4 | all | 37.3% | 17.2% | 98 / 107 / 37 / 314 |
+| Semgrep OSS 1.189.0 | strict | 17.3% | 6.9% | 60 / 145 / 42 / 309 |
+| Semgrep OSS 1.189.0 | all | 17.3% | 6.9% | 60 / 145 / 42 / 309 |
 
-| Category | CVEngine | Bandit | Semgrep |
+Bandit does better with everything counted, because its weak-random rule is a `LOW`. Dropping its import-only notices alone changes nothing. The per-category table below uses each tool's best view.
+
+| Category | CVEngine (strict) | Bandit (all) | Semgrep |
 |---|---|---|---|
 | cmdi | 33.3% | 0.0% | -50.0% |
 | codeinj | 86.7% | 0.0% | 0.0% |
@@ -70,7 +79,9 @@ Same cases, same scorer, for all three tools. Each tool's rules get mapped to th
 | xss | 88.9% | 0.0% | 0.0% |
 | xxe | 77.8% | 0.0% | 0.0% |
 
-Full run (all 1,230 cases): CVEngine 94.9%, Bandit 36.2%, Semgrep 18.3%.
+Full run (all 1,230 cases), best view each: CVEngine 94.9%, Bandit 36.2%, Semgrep 18.3%.
+
+CVEngine scans the whole OWASP repo here, same input the other tools get. `run_benchmark.py` scans each case on its own; both give the same holdout numbers.
 
 Speed on the full OWASP repo (M-series Mac): Bandit 2.6s, Semgrep 8.0s, CVEngine 8.8s. CVEngine runs every engine (secrets, stealth, taint, static) in that time.
 

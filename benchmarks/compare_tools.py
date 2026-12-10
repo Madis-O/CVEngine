@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 #Compare_tools.py  CVEngine vs Bandit vs Semgrep on OWASP BenchmarkPython
 # Runs all three on the same cases and scores them with one table: rule -> bug class by what the rule detects.
+# Two views per tool, same rule for everyone: "strict" drops each tool's own low/info notes
+# (Bandit LOW, Semgrep INFO, CVEngine downgraded), "all" counts every finding.
 """Usage:
     python benchmarks/compare_tools.py --owasp-dir /tmp/BenchmarkPython
     python benchmarks/compare_tools.py --owasp-dir /tmp/BenchmarkPython --split all --tools cvengine,bandit
@@ -72,47 +74,62 @@ def _tool_version(binary):
     return m.group(0) if m else "?"
 
 
-def flags_cvengine(owasp_dir):
+def flags_cvengine(owasp_dir, strict):
+    # Whole repo in one go, same input the other tools get. run_benchmark.py scans each case alone instead;
+    # the two agree today, if they ever drift that's cross-file bleed worth looking at.
     res = audit_repo(owasp_dir, max_examples=0, check_deps=False)
     out = defaultdict(set)
     for sec in ("taint", "static", "stealth", "secrets"):
         for f in (res.get(sec) or {}).get("findings", []):
-            if f.score < rule_metadata(f.rule)[2]:
-                continue  # CVEngine itself called it low risk, so it's not a claim
+            if strict and f.score < rule_metadata(f.rule)[2]:
+                continue  # CVEngine itself called it low risk
             case, cat = _case(f.file), _cwe_cat(f.cwe)
             if case and cat:
                 out[case].add(cat)
-    return out, f"CVEngine {CVENGINE_VERSION}"
+    return out
 
 
-def flags_bandit(owasp_dir, binary):
-    data = _run_json([binary, "-r", owasp_dir, "-f", "json", "-q"], "bandit")
-    if data.get("errors"):
-        sys.exit(f"bandit failed on {len(data['errors'])} file(s), score would be unfair: {data['errors'][:3]}")
+def flags_bandit(data, strict):
     out = defaultdict(set)
     for r in data.get("results", []):
+        if strict and r.get("issue_severity") == "LOW":
+            continue  # import notices (B403/B404/B405...) and other "heads up" items
         case, cat = _case(r["filename"]), BANDIT_CAT.get(r["test_id"])
         if case and cat:
             out[case].add(cat)
-    return out, f"Bandit {_tool_version(binary)}"
+    return out
 
 
-def flags_semgrep(owasp_dir, binary):
+def run_bandit(owasp_dir, binary):
+    data = _run_json([binary, "-r", owasp_dir, "-f", "json", "-q"], "bandit")
+    if data.get("errors"):
+        sys.exit(f"bandit failed on {len(data['errors'])} file(s), score would be unfair: {data['errors'][:3]}")
+    return data, f"Bandit {_tool_version(binary)}"
+
+
+def run_semgrep(owasp_dir, binary):
     cmd = [binary, "scan", "--metrics=off", "--json", "-q"]
     for cfg in SEMGREP_CONFIGS:
         cmd += ["--config", cfg]
     data = _run_json(cmd + [owasp_dir], "semgrep")
     if data.get("errors"):
         sys.exit(f"semgrep failed on {len(data['errors'])} item(s), score would be unfair: {data['errors'][:3]}")
+    return data, f"Semgrep OSS {_tool_version(binary)}"
+
+
+def flags_semgrep(data, strict):
     out = defaultdict(set)
     for r in data.get("results", []):
+        if strict and r["extra"].get("severity") == "INFO":
+            continue
         cat = SEMGREP_RULE_CAT.get(r["check_id"].split(".")[-1])
-        for cwe in (r["extra"].get("metadata") or {}).get("cwe") or []:
+        cwes = (r["extra"].get("metadata") or {}).get("cwe") or []
+        for cwe in [cwes] if isinstance(cwes, str) else cwes:  # sometimes a bare string, not a list
             cat = cat or _cwe_cat(cwe)
         case = _case(r["path"])
         if case and cat:
             out[case].add(cat)
-    return out, f"Semgrep OSS {_tool_version(binary)} ({', '.join(SEMGREP_CONFIGS)})"
+    return out
 
 
 def _youden(tp, fn, fp, tn):
@@ -155,22 +172,27 @@ def main():
     results = {}
     for tool in wanted:
         if tool == "cvengine":
-            flags, label = flags_cvengine(owasp_dir)
-        elif tool in ("bandit", "semgrep"):
-            binary = getattr(args, tool)
-            if not binary or not os.path.exists(binary):
-                sys.exit(f"{tool} not found. Install it (see benchmarks/README.md) or pass --{tool} /path/to/{tool}")
-            flags, label = (flags_bandit if tool == "bandit" else flags_semgrep)(owasp_dir, binary)
-        else:
+            label = f"CVEngine {CVENGINE_VERSION}"
+            for view in ("strict", "all"):
+                results[f"{label} [{view}]"] = score(flags_cvengine(owasp_dir, view == "strict"), cases)
+            continue
+        if tool not in ("bandit", "semgrep"):
             sys.exit(f"unknown tool '{tool}'")
-        results[label] = score(flags, cases)
+        binary = getattr(args, tool)
+        if not binary or not os.path.exists(binary):
+            sys.exit(f"{tool} not found. Install it (see benchmarks/README.md) or pass --{tool} /path/to/{tool}")
+        data, label = (run_bandit if tool == "bandit" else run_semgrep)(owasp_dir, binary)
+        flagger = flags_bandit if tool == "bandit" else flags_semgrep
+        for view in ("strict", "all"):
+            results[f"{label} [{view}]"] = score(flagger(data, view == "strict"), cases)
 
     print(f"OWASP BenchmarkPython ({os.path.basename(csv_path)}), split={args.split}, {len(cases)} cases, py{sys.version.split()[0]}\n")
-    print(f"{'Tool':60s}{'Youden':>9s}{'Cat avg':>9s}   TP / FN / FP / TN")
+    print(f"Semgrep rule packs: {', '.join(SEMGREP_CONFIGS)}\n")
+    print(f"{'Tool':34s}{'Youden':>9s}{'Cat avg':>9s}   TP / FN / FP / TN")
     for label, r in results.items():
-        print(f"{label:60s}{r['pooled'] * 100:8.1f}%{r['category_avg'] * 100:8.1f}%   {' / '.join(map(str, r['counts']))}")
+        print(f"{label:34s}{r['pooled'] * 100:8.1f}%{r['category_avg'] * 100:8.1f}%   {' / '.join(map(str, r['counts']))}")
     labels = list(results)
-    print(f"\n{'Category':16s}" + "".join(f"{lbl.split()[0]:>11s}" for lbl in labels))
+    print(f"\n{'Category':16s}" + "".join(f"{lbl.split()[0][:8] + ('/s' if 'strict' in lbl else '/a'):>11s}" for lbl in labels))
     for cat in sorted({c for _, c, _, _ in cases}):
         print(f"{cat:16s}" + "".join(f"{results[lbl]['categories'].get(cat, 0.0) * 100:10.1f}%" for lbl in labels))
     if args.json_out:
