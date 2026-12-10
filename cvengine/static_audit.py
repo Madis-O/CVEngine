@@ -70,9 +70,9 @@ GO_LINE_RULES = [
     ("tls-no-verify", re.compile(r"InsecureSkipVerify\s*:\s*true"),
      "TLS certificate verification disabled in Go (InsecureSkipVerify: true)",
      "Set InsecureSkipVerify: false or configure a proper RootCAs pool"),
-    ("os-shell-exec", re.compile(r"""exec\.Command\(\s*["'](?:sh|bash|/bin/sh|cmd)["']\s*,\s*["']-c["']"""),
-     "Shell invocation via exec.Command with -c (command injection risk)",
-     "Invoke the target binary directly with exec.Command(bin, arg1, arg2) without a shell"),
+    ("os-shell-exec", re.compile(r"""exec\.Command\(\s*["'](?:sh|bash|/bin/sh|cmd)["']\s*,\s*["']-c["']|\bexec\.Command\(\s*(?!["'`])[A-Za-z_][A-Za-z0-9_.\[\]]*\s*(?:,|\))|\bexec\.CommandContext\(\s*[^,]+,\s*(?!["'`])[A-Za-z_][A-Za-z0-9_.\[\]]*\s*(?:,|\))"""),
+     "Shell or dynamic-binary command execution via exec.Command/CommandContext (command injection risk)",
+     "Pass a constant executable literal (e.g. exec.Command(\"/usr/bin/tool\", arg)) instead of a shell or user-controlled command"),
     ("sql-injection", re.compile(r'(?i)\.(?:Query|QueryRow|Exec)(?:Context)?\s*\([^)\n]*(?:fmt\.Sprintf\s*\(\s*["`][^"`]*(?:SELECT|INSERT|UPDATE|DELETE)|["`][^"`]*(?:SELECT|INSERT|UPDATE|DELETE)[^"`]*["`]\s*\+\s*[A-Za-z_])'),
      "Go SQL query built via fmt.Sprintf() or string concatenation",
      "Use parameterized placeholders ($1 / ?) and pass values as separate arguments to Query/Exec"),
@@ -89,7 +89,11 @@ GO_LINE_RULES = [
 
 GO_HTTP_SOURCE = re.compile(r"\b(?:r\.URL\.Query|r\.FormValue|mux\.Vars|c\.Param|c\.Query)\s*\(")
 GO_FILE_SINK = re.compile(r'\b(?:os\.ReadFile|ioutil\.ReadFile|os\.Open|http\.ServeFile)\s*\(\s*(?!")')
+GO_REDIRECT_SINK = re.compile(r'\bhttp\.Redirect\s*\([^,]+,[^,]+,\s*(?!")')
 GO_PATH_GUARD = re.compile(r"strings\.HasPrefix|filepath\.Rel|filepath\.Base")
+GO_SQL_ASSIGN = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(.+)$")
+GO_SQL_DYNAMIC = re.compile(r'(?i)(?:fmt\.Sprintf\s*\(\s*["`][^"`]*(?:SELECT|INSERT|UPDATE|DELETE)|["`][^"`]*(?:SELECT|INSERT|UPDATE|DELETE)[^"`]*["`]\s*\+\s*[A-Za-z_])')
+GO_SQL_EXEC_VAR = re.compile(r"\.(?:Query|QueryRow|Exec)(?:Context)?\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_.]*\s*,\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:,|\))")
 
 C_LINE_RULES = [
     ("buffer-overflow", re.compile(r'\b(?:gets|strcpy|strcat|sprintf|vsprintf)\s*\(|\b(?:scanf|sscanf|fscanf)\s*\([^;\n]*"[^"]*%s'),
@@ -584,32 +588,66 @@ def _audit_line_rules(rel_path, lines, rules, comment_prefixes=("//",)):
 
 def _audit_go_file(rel_path, lines):
     findings = _audit_line_rules(rel_path, lines, GO_LINE_RULES, ("//",))
+    seen = {(f.rule, f.line) for f in findings}
     full_text = "".join(lines)
     check_zip = bool(GO_ARCHIVE_IMPORT.search(full_text) and not GO_ZIP_GUARD.search(full_text))
-    check_http_path = bool(GO_HTTP_SOURCE.search(full_text) and not GO_PATH_GUARD.search(full_text))
-    if check_zip or check_http_path:
-        for lineno, line in enumerate(lines, 1):
-            stripped = line.strip()
-            if stripped.startswith("//"):
-                continue
-            if check_zip and GO_ZIP_SINK.search(line):
-                findings.append(_make_finding(
-                    "archive-extractall",
-                    rel_path,
-                    lineno,
-                    stripped,
-                    "Go archive member name joined via filepath.Join() without prefix/Rel traversal check (Zip/Tar Slip)",
-                    "Clean the joined path and verify strings.HasPrefix(dest, filepath.Clean(base)+string(os.PathSeparator))",
-                ))
-            elif check_http_path and GO_FILE_SINK.search(line):
-                findings.append(_make_finding(
-                    "path-traversal",
-                    rel_path,
-                    lineno,
-                    stripped,
-                    "Go HTTP handler reads file path without filepath.Base/HasPrefix/Rel traversal guard",
-                    "Use filepath.Base() or clean and verify strings.HasPrefix(dest, baseDir + string(os.PathSeparator))",
-                ))
+    check_http = bool(GO_HTTP_SOURCE.search(full_text))
+    check_http_path = bool(check_http and not GO_PATH_GUARD.search(full_text))
+    tainted_sql_vars = set()
+
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+
+        # Track multi-line dynamic SQL variables (e.g. query := fmt.Sprintf("SELECT ...", in) -> db.Exec(query))
+        am = GO_SQL_ASSIGN.match(stripped)
+        if am:
+            var, rhs = am.group(1), am.group(2).strip()
+            if GO_SQL_DYNAMIC.search(rhs):
+                tainted_sql_vars.add(var)
+            elif rhs.startswith(('"', "`")) and "+" not in rhs:
+                tainted_sql_vars.discard(var)
+
+        em = GO_SQL_EXEC_VAR.search(stripped)
+        if em and em.group(1) in tainted_sql_vars and ("sql-injection", lineno) not in seen:
+            seen.add(("sql-injection", lineno))
+            findings.append(_make_finding(
+                "sql-injection",
+                rel_path,
+                lineno,
+                stripped,
+                f"Go SQL query variable '{em.group(1)}' built via fmt.Sprintf/concatenation passed to Query/Exec",
+                "Use parameterized placeholders ($1 / ?) and pass values as separate arguments to Query/Exec",
+            ))
+
+        if check_zip and GO_ZIP_SINK.search(line):
+            findings.append(_make_finding(
+                "archive-extractall",
+                rel_path,
+                lineno,
+                stripped,
+                "Go archive member name joined via filepath.Join() without prefix/Rel traversal check (Zip/Tar Slip)",
+                "Clean the joined path and verify strings.HasPrefix(dest, filepath.Clean(base)+string(os.PathSeparator))",
+            ))
+        elif check_http_path and GO_FILE_SINK.search(line):
+            findings.append(_make_finding(
+                "path-traversal",
+                rel_path,
+                lineno,
+                stripped,
+                "Go HTTP handler reads file path without filepath.Base/HasPrefix/Rel traversal guard",
+                "Use filepath.Base() or clean and verify strings.HasPrefix(dest, baseDir + string(os.PathSeparator))",
+            ))
+        elif check_http and GO_REDIRECT_SINK.search(line):
+            findings.append(_make_finding(
+                "open-redirect",
+                rel_path,
+                lineno,
+                stripped,
+                "Go http.Redirect() uses dynamic target URL in HTTP handler (Open Redirect risk)",
+                "Validate redirect URLs against a host allowlist or restrict to relative paths",
+            ))
     return findings
 
 
@@ -640,6 +678,7 @@ def _audit_php_file(rel_path, lines):
     tainted = {}  # $var -> set of active kinds
     all_kinds = {"sql", "path", "shell", "ssrf", "redirect", "html"}
     in_block = False
+    numeric_guarded_vars = set()
 
     def emit(rule, lineno, code, cause, fix):
         key = (rule, lineno)
@@ -660,10 +699,20 @@ def _audit_php_file(rel_path, lines):
         if not stripped or stripped.startswith(("//", "#", "*")):
             continue
 
-        # Direct line rules (skip os-shell-exec if escapeshellarg/escapeshellcmd is used on this line)
+        # Recognize is_numeric($x) / ctype_digit($x) guards (e.g. validated IP octets)
+        for nm in re.finditer(r"\b(?:is_numeric|ctype_digit)\s*\(\s*(\$[A-Za-z_][A-Za-z0-9_]*)", stripped):
+            numeric_guarded_vars.add(nm.group(1))
+            tainted.pop(nm.group(1), None)
+
+        # Direct line rules (skip os-shell-exec if escapeshellarg or numeric-validated var is used)
         for rule, regex, cause, fix in PHP_LINE_RULES:
-            if rule == "os-shell-exec" and PHP_SHELL_SAN_RE.search(stripped):
-                continue
+            if rule == "os-shell-exec":
+                if PHP_SHELL_SAN_RE.search(stripped):
+                    continue
+                rhs_part = stripped.split("=", 1)[-1] if "=" in stripped else stripped
+                used_vars = set(PHP_VAR_RE.findall(rhs_part))
+                if used_vars and used_vars.issubset(numeric_guarded_vars):
+                    continue
             if regex.search(line):
                 emit(rule, lineno, stripped, cause, fix)
 
@@ -690,7 +739,14 @@ def _audit_php_file(rel_path, lines):
             var, op, rhs = am.group(1), am.group(2), am.group(3)
             if PHP_FULL_SAN_RE.search(rhs):
                 tainted.pop(var, None)
+                numeric_guarded_vars.add(var)
                 continue
+            rhs_vars = set(PHP_VAR_RE.findall(rhs))
+            if rhs_vars and rhs_vars.issubset(numeric_guarded_vars) and not PHP_SOURCE_RE.search(rhs):
+                tainted.pop(var, None)
+                numeric_guarded_vars.add(var)
+                continue
+            numeric_guarded_vars.discard(var)
             kinds = set(tainted.get(var, ())) if op == ".=" else set()
             if PHP_SOURCE_RE.search(rhs):
                 kinds |= all_kinds

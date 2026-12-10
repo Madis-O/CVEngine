@@ -865,7 +865,7 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
 
             # Commit 2: leak an AWS key + PEM key
             with open(os.path.join(tmp, "leaked.py"), "w", encoding="utf-8") as h:
-                h.write('KEY = "' + "AKIA" + "IOSFODNN7EXAMPLE"\
+                h.write('KEY = "' + "AKIA" + "9Z8Y7X6W5V4U3T2S"\
                         + '"\n')
             with open(os.path.join(tmp, "old.key"), "w", encoding="utf-8") as h:
                 h.write(
@@ -913,13 +913,18 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
                     "  char *t = mktemp(buf);\n"
                     "}\n"
                 )
-            # Go: SQLi, SSRF, HTTP path traversal without guard vs guarded Go file
+            # Go: SQLi (inline + multiline var), SSRF, HTTP path traversal, dynamic exec.Command vs safe literals
             with open(os.path.join(tmp, "handler.go"), "w", encoding="utf-8") as h:
                 h.write(
                     "package main\n"
                     "func h(w http.ResponseWriter, r *http.Request) {\n"
                     "  id := r.URL.Query().Get(\"id\")\n"
-                    '  db.Query(fmt.Sprintf("SELECT * FROM u WHERE id=%s", id))\n'
+                    '  q := fmt.Sprintf("SELECT * FROM u WHERE id=%s", id)\n'
+                    "  db.Exec(q)\n"
+                    '  q = "SELECT ?"\n'
+                    "  db.Exec(q, id)\n"
+                    "  exec.Command(args[0], args[1:]...)\n"
+                    '  exec.Command("echo", id)\n'
                     "  http.Get(id)\n"
                     "  os.ReadFile(filepath.Join(\"/srv\", id))\n"
                     "}\n"
@@ -964,12 +969,21 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
                 set(by_file.get("parser.c", [])),
                 {(4, "buffer-overflow"), (5, "format-string"), (7, "os-shell-exec"), (9, "insecure-temp")},
             )
-            # Go assertions
+            # Go assertions: multiline SQLi (L5), dynamic exec.Command (L8), SSRF (L10), traversal (L11); L7 & L9 clean
             self.assertEqual(
-                {r for _, r in by_file.get("handler.go", [])},
-                {"sql-injection", "ssrf-request", "path-traversal"},
+                set(by_file.get("handler.go", [])),
+                {(5, "sql-injection"), (8, "os-shell-exec"), (10, "ssrf-request"), (11, "path-traversal")},
             )
             self.assertEqual(by_file.get("safe.go", []), [])
+            # C hex OIDs must not trigger stealth obfuscated-exec, and AWS doc example key must not trigger secrets
+            with open(os.path.join(tmp, "oid.c"), "w", encoding="utf-8") as h:
+                h.write('const char *oid = "\\x2a\\x86\\x48\\x86\\xf7\\x12\\x01\\x02\\x02";\n')
+            with open(os.path.join(tmp, "doc.txt"), "w", encoding="utf-8") as h:
+                h.write("example = " + "AKIA" + "IOSFODNN7EXAMPLE\n")
+            _, st_hits = scan_stealth(tmp)
+            self.assertFalse(any(f.file == "oid.c" for f in st_hits))
+            _, sec_hits = scan_secrets(tmp)
+            self.assertFalse(any(f.file == "doc.txt" for f in sec_hits))
             # PHP assertions: vuln lines 5..10 caught; sanitized lines 12, 14, 15, 16 clean
             php_hits = set(by_file.get("vuln.php", []))
             self.assertEqual(

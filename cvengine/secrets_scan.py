@@ -198,7 +198,7 @@ def scan_secrets(repo_path):
                     raw = match.group(1) if match.lastindex else match.group(0)
                     if rule == "private-key" and not _has_pem_body(lines, line_no, line):
                         continue
-                    if rule == "generic-secret-assign" and _looks_placeholder(raw):
+                    if rule in ("generic-secret-assign", "aws-access-key") and _looks_placeholder(raw):
                         continue
                     cwe, vector, cvss = rule_metadata(rule)
                     findings.append(

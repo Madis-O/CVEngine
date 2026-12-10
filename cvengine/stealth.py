@@ -25,6 +25,7 @@ CODE_EXTS = {
 }
 
 MAX_FILE_BYTES = 512 * 1024
+SCRIPT_HEX_EXTS = {".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".php", ".rb", ".sh", ".bash", ".zsh", ".ps1"}
 
 # Trojan Source Unicode BiDi overrides (CVE-2021-42574), zero-width & mixed-script homoglyph spoofing
 BIDI_OVERRIDE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
@@ -358,7 +359,7 @@ def scan_stealth(repo_path):
                 if is_test:
                     continue
 
-                if HEX_ESCAPE_CHAIN.search(line):
+                if ext in SCRIPT_HEX_EXTS and HEX_ESCAPE_CHAIN.search(line):
                     findings.append(_make(
                         "obfuscated-exec",
                         rel_path,

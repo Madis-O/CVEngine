@@ -182,7 +182,7 @@ def scan_git_history(repo_path, max_commits=50):
                         pending_pem = (current_commit, current_file, cur_ln, raw)
                         matched = True
                         break
-                if rule == "generic-secret-assign" and secrets_scan._looks_placeholder(raw):
+                if rule in ("generic-secret-assign", "aws-access-key") and secrets_scan._looks_placeholder(raw):
                     continue
                 masked = secrets_scan._mask(raw)
                 key = (rule, current_file, masked)
