@@ -1,6 +1,7 @@
 #Sources.py  Where untrusted input comes from
 # Request objects, web route handlers, entry points, and config-looking params we trust.
 import ast
+import re
 
 from cvengine.taint.common import (
     ALL_KINDS,
@@ -53,6 +54,51 @@ def _is_web_route_func(func_node):
             if tail in WEB_ROUTE_DECORATORS:
                 return True
     return False
+
+
+# Route params the framework only ever hands over as numbers: nothing to inject, nothing to reflect.
+NUMERIC_ANNOTATIONS = {"int", "float", "bool"}
+FLASK_NUMERIC_PARAM = re.compile(r"<(?:int|float)(?:\([^)]*\))?:(\w+)>")  # <int:id>, <int(signed=True):id>
+STARLETTE_NUMERIC_PARAM = re.compile(r"\{(\w+):(?:int|float)\}")  # {id:int}
+# Return values that send a file, not markup we built. A bad path there is path-traversal, its own rule.
+FILE_RESPONSE_CALLS = {"send_file", "send_from_directory", "FileResponse"}
+
+
+def _is_numeric_annotation(ann):
+    if isinstance(ann, ast.Name):
+        return ann.id in NUMERIC_ANNOTATIONS
+    if isinstance(ann, ast.Subscript) and isinstance(ann.value, (ast.Name, ast.Attribute)):
+        wrapper = ann.value.id if isinstance(ann.value, ast.Name) else ann.value.attr
+        first = ann.slice.elts[0] if isinstance(ann.slice, ast.Tuple) and ann.slice.elts else ann.slice
+        return wrapper in ("Annotated", "Optional") and _is_numeric_annotation(first)  # Annotated[int, Path()]
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):  # int | None
+        sides = (ann.left, ann.right)
+        return any(_is_numeric_annotation(x) for x in sides) and all(
+            _is_numeric_annotation(x) or (isinstance(x, ast.Constant) and x.value is None) for x in sides
+        )
+    return False
+
+
+def _numeric_route_params(func_node, typed_framework):
+    """Params of a route handler that can only arrive as numbers.
+    Flask <int:id>/<float:x> and Starlette {id:int} converters 404 anything else before we're called.
+    Annotations count only in FastAPI/Starlette files (typed_framework), they validate them. Flask ignores them."""
+    out = set()
+    for dec in getattr(func_node, "decorator_list", ()):
+        if not isinstance(dec, ast.Call) or _call_name(dec).lower().rsplit(".", 1)[-1] not in WEB_ROUTE_DECORATORS:
+            continue
+        rule = dec.args[0] if dec.args else (_kwarg(dec, "rule") or _kwarg(dec, "path"))
+        if isinstance(rule, ast.Constant) and isinstance(rule.value, str):
+            out.update(FLASK_NUMERIC_PARAM.findall(rule.value))
+            out.update(STARLETTE_NUMERIC_PARAM.findall(rule.value))
+    if typed_framework:
+        args = func_node.args.posonlyargs + func_node.args.args + func_node.args.kwonlyargs
+        out.update(a.arg for a in args if a.annotation is not None and _is_numeric_annotation(a.annotation))
+    return out
+
+
+def _is_file_response_expr(expr, aliases=None):
+    return isinstance(expr, ast.Call) and _call_name(expr, aliases).rsplit(".", 1)[-1] in FILE_RESPONSE_CALLS
 
 
 def _is_json_return_expr(expr):

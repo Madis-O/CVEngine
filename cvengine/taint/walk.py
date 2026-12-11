@@ -6,6 +6,7 @@ from cvengine.explain import rule_metadata
 from cvengine.taint.common import ALL_KINDS, IGNORED_PARAMS, TaintFinding, _attr_key, _merge_taint, _node_cached
 from cvengine.taint.sources import (
     _is_entry_point_func,
+    _is_file_response_expr,
     _is_json_return_expr,
     _is_web_route_func,
     _static_route,
@@ -151,6 +152,7 @@ def _walk_stmts(
                     and tr
                     and "html" in kd
                     and not _is_json_return_expr(stmt.value)
+                    and not _is_file_response_expr(stmt.value, aliases)
                 ):
                     cwe, vector, score = rule_metadata("xss-template")
                     code = lines[stmt.lineno - 1].strip() if 1 <= stmt.lineno <= len(lines) else ""

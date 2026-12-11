@@ -3531,6 +3531,58 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
         )
         self._tagged_audit({"app.py": app, "models.py": "class Repo:\n    pass\n"})
 
+    def test_route_xss_skips_numeric_params_and_file_responses(self):
+        flask_app = (
+            "from flask import Flask, request, send_file\n"
+            "app = Flask(__name__)\n"
+            "@app.route('/book/<int:book_id>')\n"
+            "def book(book_id):\n"
+            "    return f'<h1>Book {book_id}</h1>'  # SAFE_flask_int_converter\n"
+            "@app.route('/price/<float:p>')\n"
+            "def price(p):\n"
+            "    return '<b>%s</b>' % p  # SAFE_flask_float_converter\n"
+            "@app.route('/name/<name>')\n"
+            "def name(name):\n"
+            "    return f'<h1>Hi {name}</h1>'  # BAD_flask_string_param\n"
+            "@app.route('/hint/<book_id>')\n"
+            "def hint(book_id: int):\n"
+            "    return f'<h1>{book_id}</h1>'  # BAD_flask_ignores_annotations\n"
+            "@app.route('/q')\n"
+            "def q():\n"
+            "    return '<p>' + request.args.get('q') + '</p>'  # BAD_query_reflected\n"
+            "@app.route('/dl')\n"
+            "def dl():\n"
+            "    return send_file(request.args.get('f'))  # BAD_send_file_still_path_traversal\n"
+        )
+        api = (
+            "from typing import Annotated\n"
+            "from fastapi import FastAPI, Path\n"
+            "from fastapi.responses import FileResponse\n"
+            "api = FastAPI()\n"
+            "@api.get('/items/{item_id}')\n"
+            "def item(item_id: int):\n"
+            "    return f'<p>{item_id}</p>'  # SAFE_fastapi_int_annotation\n"
+            "@api.get('/a/{n}')\n"
+            "def ann(n: Annotated[int, Path()]):\n"
+            "    return f'<p>{n}</p>'  # SAFE_fastapi_annotated_int\n"
+            "@api.get('/conv/{n:int}')\n"
+            "def conv(n):\n"
+            "    return f'<p>{n}</p>'  # SAFE_starlette_int_converter\n"
+            "@api.get('/f')\n"
+            "def f(path: str):\n"
+            "    return FileResponse(path)  # SAFE_file_response_isnt_html\n"
+            "@api.get('/u/{user}')\n"
+            "def u(user: str):\n"
+            "    return f'<p>{user}</p>'  # BAD_fastapi_str_param\n"
+        )
+        self._tagged_audit({"flask_app.py": flask_app, "api.py": api})
+        # send_file must lose only the XSS claim, not the path traversal one
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "flask_app.py"), "w", encoding="utf-8") as h:
+                h.write(flask_app)
+            rules = {f.rule for f in audit_repo(tmp, check_deps=False)["taint"]["findings"] if "send_file" in f.code}
+        self.assertEqual(rules, {"path-traversal"})
+
     def test_exfil_combo_needs_real_code_not_strings(self):
         with tempfile.TemporaryDirectory() as tmp:
             # credential files only exist as string paths, those must still count

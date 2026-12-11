@@ -319,7 +319,7 @@ def _file_meta(tree):
     cached = getattr(tree, "_cvengine_meta", None)
     if cached is not None:
         return cached
-    uses_ldap = False
+    uses_ldap = typed_routes = False
     heads = set()  # names an import binds in this file, so a call through them is an import path
     for node in _import_nodes(tree):
         mods = []
@@ -331,7 +331,11 @@ def _file_meta(tree):
             heads.update(a.asname or a.name for a in node.names if a.name != "*")
         if any(m.split(".")[0] in ("ldap", "ldap3") for m in mods):
             uses_ldap = True
-    tree._cvengine_meta = {"__meta__:ldap": uses_ldap, "__meta__:import_heads": frozenset(heads)}
+        if any(m.split(".")[0] in ("fastapi", "starlette") for m in mods):
+            typed_routes = True  # these validate handler annotations, Flask doesn't
+    tree._cvengine_meta = {
+        "__meta__:ldap": uses_ldap, "__meta__:import_heads": frozenset(heads), "__meta__:typed_routes": typed_routes,
+    }
     return tree._cvengine_meta
 
 

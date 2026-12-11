@@ -12,7 +12,9 @@ from cvengine.taint.common import (
     _module_dotted,
     collect_import_aliases,
 )
-from cvengine.taint.sources import _is_entry_point_func, _is_web_route_func, _static_route, is_config_param_name
+from cvengine.taint.sources import (
+    _is_entry_point_func, _is_web_route_func, _numeric_route_params, _static_route, is_config_param_name,
+)
 from cvengine.taint.flow import _escape_sets
 from cvengine.taint.sinks import _split_proven
 from cvengine.taint.walk import _walk_stmts
@@ -60,8 +62,10 @@ def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summar
             all_args.append(node.args.vararg)
         if node.args.kwarg is not None:
             all_args.append(node.args.kwarg)
+        is_route = _is_web_route_func(node)
+        numeric = _numeric_route_params(node, _file_meta(tree)["__meta__:typed_routes"]) if is_route else ()
         for arg in all_args:
-            if arg.arg in IGNORED_PARAMS or arg.arg.startswith("_"):
+            if arg.arg in IGNORED_PARAMS or arg.arg.startswith("_") or arg.arg in numeric:
                 continue
             if safe_params and (rel_path, cls_name, node.name, arg.arg) in safe_params:
                 continue
@@ -75,7 +79,7 @@ def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summar
         _walk_stmts(
             node.body, env, rel_path, lines, findings,
             sink_summaries, return_summaries, None, safe_xml,
-            {}, node.name, False, aliases, _is_web_route_func(node),
+            {}, node.name, False, aliases, is_route,
         )
     return findings
 
