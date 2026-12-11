@@ -16,7 +16,7 @@ from cvengine.taint.common import (
     _const_slice_key,
     _is_sqlalchemy_core_expr,
     _kwarg,
-    _lookup_summaries,
+    _summaries_for_call,
     _merge_taint,
     _node_cached,
     resolve_call_name,
@@ -318,10 +318,10 @@ def _expr_taint(expr, env, return_summaries=None, lambdas=None, aliases=None):
             return it_tr, it_kd
 
         # Cross-function return taint summaries
-        ret_entries = _lookup_summaries(name, return_summaries) or _lookup_summaries(raw_name, return_summaries)
+        ret_entries = _summaries_for_call(name, raw_name, return_summaries, env, aliases)
         if ret_entries:
             ret_taints = []
-            for p_idx, p_name, r_kinds in ret_entries:
+            for p_idx, p_name, r_kinds, _src in ret_entries:
                 if p_idx == SOURCE_RETURN:
                     ret_taints.append(([f"{raw_name}() returns {p_name}", f"{raw_name}() (L{expr.lineno})"], r_kinds))
                     continue

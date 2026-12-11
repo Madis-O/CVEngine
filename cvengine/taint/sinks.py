@@ -20,6 +20,7 @@ from cvengine.taint.common import (
     _is_sqlalchemy_core_expr,
     _kwarg,
     _lookup_summaries,
+    _summaries_for_call,
     _shell_flag_cmd_arg,
     resolve_call_name,
 )
@@ -615,7 +616,7 @@ def _check_sink_call(
             return
 
     # 12. Interprocedural (cross-function / cross-file) sink propagation
-    sum_hits = _lookup_summaries(name, sink_summaries) or _lookup_summaries(raw_name, sink_summaries)
+    sum_hits = _summaries_for_call(name, raw_name, sink_summaries, env, aliases)
     if not sum_hits and typed_name and "." in typed_name:
         short_typed = ".".join(typed_name.rsplit(".", 2)[-2:])
         sum_hits = _lookup_summaries(short_typed, sink_summaries)

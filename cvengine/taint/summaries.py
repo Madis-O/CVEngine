@@ -307,7 +307,7 @@ def _build_interprocedural_summaries(parsed_files, sink_summaries=None, return_s
                 if tr and kd and not tr[0].startswith("param '"):
                     # Source wrapper: returns request/input data no matter what you pass it
                     # keep just the real origin, or f() -> g() -> f() recursion grows the name every round
-                    item = (SOURCE_RETURN, tr[0].split("() returns ")[-1], kd)
+                    item = (SOURCE_RETURN, tr[0].split("() returns ")[-1], kd, rel_path)
                     for k in keys:
                         if item not in raw_returns[k]:
                             raw_returns[k].append(item)
@@ -319,7 +319,7 @@ def _build_interprocedural_summaries(parsed_files, sink_summaries=None, return_s
                 p_name = tr[0].split("'", 2)[1]
                 if p_name not in slots:
                     continue
-                item = (slots[p_name], p_name, kd)
+                item = (slots[p_name], p_name, kd, rel_path)  # file kept so imports only match their own module
                 for k in keys:
                     if item not in raw_returns[k]:
                         raw_returns[k].append(item)

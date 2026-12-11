@@ -3463,6 +3463,74 @@ class TestCrossFileJsTaintAndGitAudit(unittest.TestCase):
         )
         self._tagged_audit({"src/pkg/util.py": util, "src/pkg/__init__.py": "", "util.py": util, "app.py": app})
 
+    def test_cross_file_calls_follow_the_import_not_the_name(self):
+        # Two defs share a name, only one has a sink. A call imported from the safe one must not borrow the other's.
+        files = {
+            "pkg/__init__.py": "",
+            "pkg/utils/__init__.py": "def set_config(key, value):\n    return key\n",
+            "migrations/m1.py": (
+                "import sqlite3\n"
+                "def set_config(key, value):\n"
+                "    conn = sqlite3.connect('x')\n"
+                "    conn.execute(\"UPDATE c SET v = 1 WHERE k = '%s'\" % key)\n"
+            ),
+            "pkg/services/__init__.py": "",
+            "pkg/services/singlefile.py": (
+                "import subprocess\n"
+                "def create_snapshot(url):\n"
+                "    subprocess.run(['single-file', url])\n"
+            ),
+            "pkg/services/monolith.py": (
+                "import subprocess\n"
+                "def create_snapshot(url):\n"
+                "    subprocess.run('monolith ' + url, shell=True)\n"
+            ),
+            "pkg/db/__init__.py": "from .raw import run_sql\n",
+            "pkg/db/raw.py": (
+                "import sqlite3\n"
+                "def run_sql(q):\n"
+                "    conn = sqlite3.connect('x')\n"
+                "    conn.execute('SELECT * FROM t WHERE n = ' + q)\n"
+            ),
+            "app.py": (
+                "import os\n"
+                "from flask import request\n"
+                "from pkg.utils import set_config\n"
+                "from migrations.m1 import set_config as mig_set\n"
+                "from pkg.services import singlefile, monolith\n"
+                "from pkg.db import run_sql\n"
+                "def local_sink(x):\n"
+                "    os.system('echo ' + x)\n"
+                "def view():\n"
+                "    k = request.args.get('k')\n"
+                "    set_config(k, 'v')  # SAFE_namesake_in_other_file\n"
+                "    mig_set(k, 'v')  # BAD_imported_from_the_real_sink\n"
+                "    singlefile.create_snapshot(k)  # SAFE_module_attr_namesake\n"
+                "    monolith.create_snapshot(k)  # BAD_module_attr_real_sink\n"
+                "    run_sql(k)  # BAD_reexported_from_submodule\n"
+                "    local_sink(k)  # BAD_same_file_call\n"
+            ),
+        }
+        self._tagged_audit(files)
+
+    def test_orm_query_objects_arent_sql_strings(self):
+        app = (
+            "import sqlite3\n"
+            "from flask import request\n"
+            "from models import Repo, User, session\n"
+            "def view():\n"
+            "    n = request.args.get('n')\n"
+            "    repo = Repo()\n"
+            "    session.execute(repo._query().filter_by(name=n))  # SAFE_orm_chain_on_helper\n"
+            "    stmt = repo._query().where(User.name == n).order_by(User.id)\n"
+            "    session.execute(stmt)  # SAFE_orm_chain_var\n"
+            "    session.execute(repo._query().filter(\"name = '\" + n + \"'\"))  # BAD_textual_filter_sqla1\n"
+            "    cur = sqlite3.connect('x').cursor()\n"
+            "    cur.execute(' '.join(['SELECT * FROM t WHERE n =', n]))  # BAD_str_join_isnt_a_query\n"
+            "    cur.execute(\"SELECT * FROM t WHERE n = '\" + n + \"'\")  # BAD_plain_string_sql\n"
+        )
+        self._tagged_audit({"app.py": app, "models.py": "class Repo:\n    pass\n"})
+
     def test_exfil_combo_needs_real_code_not_strings(self):
         with tempfile.TemporaryDirectory() as tmp:
             # credential files only exist as string paths, those must still count

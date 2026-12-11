@@ -105,21 +105,44 @@ def _contains_raw_sql_text(node):
     return False
 
 
+# Chain methods only a query object has. join/values/union are out: str, dict and set have those too.
+SQLALCHEMY_QUERY_ONLY_METHODS = SQLALCHEMY_CHAIN_METHODS - {
+    "join", "values", "union", "union_all", "intersect", "except_",
+}
+
+
+def _is_string_build(node):
+    # "id=" + x, f"id={x}", "id=%s" % x, "id={}".format(x)
+    if isinstance(node, ast.JoinedStr):
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        return True
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format"
+
+
 def _is_sqlalchemy_core_expr(node):
     if not isinstance(node, ast.Call) or _contains_raw_sql_text(node):
         return False
     cur = node
+    string_args = False
     while isinstance(cur, ast.Call):
         cname = _call_name(cur)
         if cname in SQLALCHEMY_CORE_BUILDERS:
             return True
         if isinstance(cur.func, ast.Attribute) and cur.func.attr in SQLALCHEMY_CHAIN_METHODS:
+            string_args = string_args or any(_is_string_build(a) for a in cur.args)
             cur = cur.func.value
             if isinstance(cur, ast.Name):
                 return True
             continue
         break
-    return False
+    # self._query().filter_by(...): whatever the base was, .filter_by()/.where()/... hand back a query object,
+    # never a SQL string. Unless a string is being built inside the chain: SQLAlchemy 1.x ran filter("id=" + x) raw.
+    return (
+        isinstance(node.func, ast.Attribute)
+        and node.func.attr in SQLALCHEMY_QUERY_ONLY_METHODS
+        and not string_args
+    )
 
 
 def _node_cached(node, key, build):
@@ -297,17 +320,48 @@ def _file_meta(tree):
     if cached is not None:
         return cached
     uses_ldap = False
+    heads = set()  # names an import binds in this file, so a call through them is an import path
     for node in _import_nodes(tree):
         mods = []
         if isinstance(node, ast.Import):
             mods = [a.name for a in node.names]
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            mods = [node.module]
+            heads.update(a.asname or a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            mods = [node.module] if node.module else []
+            heads.update(a.asname or a.name for a in node.names if a.name != "*")
         if any(m.split(".")[0] in ("ldap", "ldap3") for m in mods):
             uses_ldap = True
-            break
-    tree._cvengine_meta = {"__meta__:ldap": uses_ldap}
+    tree._cvengine_meta = {"__meta__:ldap": uses_ldap, "__meta__:import_heads": frozenset(heads)}
     return tree._cvengine_meta
+
+
+def _call_import_module(raw_name, env, aliases):
+    """Module a call goes through when it goes through an import (CTFd.utils for set_config imported from there),
+    else None: local defs, self.x(), objects we can't type keep the old name-based lookup."""
+    head = raw_name.split(".")[0] if raw_name else ""
+    if not head or head in env or head not in env.get("__meta__:import_heads", ()):
+        return None  # not imported here, or a local var/param shadows the import
+    resolved = resolve_call_name(raw_name, aliases) if aliases else raw_name
+    return resolved.rsplit(".", 1)[0] if "." in resolved else None
+
+
+def _from_module(rel_path, module):
+    # Could a def in rel_path be what `module` imports? Same module, a src/ layout prefix, re-exported from a
+    # submodule (CTFd.utils -> CTFd/utils/config.py), or we're scanning inside the package so the import has
+    # a leading pkg. the file path doesn't. A migration script that happens to define set_config isn't it.
+    if module.rsplit(".", 1)[-1][:1].isupper():
+        module = module.rsplit(".", 1)[0]  # pkg.mod.Cls.method -> the class lives in pkg.mod
+    segs, f = module.split("."), f".{_module_dotted(rel_path)}."
+    return any(f".{'.'.join(segs[i:])}." in f for i in range(len(segs)))
+
+
+def _summaries_for_call(name, raw_name, summaries, env, aliases):
+    """_lookup_summaries, minus same-named functions from files the import can't point at."""
+    hits = _lookup_summaries(name, summaries) or _lookup_summaries(raw_name, summaries)
+    module = _call_import_module(raw_name, env, aliases) if hits else None
+    if module:
+        hits = [h for h in hits if _from_module(h.rel_path if hasattr(h, "rel_path") else h[3], module)]
+    return hits
 
 
 def _fact_trusted(name, env):
