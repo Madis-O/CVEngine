@@ -1,6 +1,7 @@
 #Flow.py  Value flow: how taint moves through expressions and assignments
 # The env dict maps names to (trace, kinds); this is the code that reads and writes it.
 import ast
+import re
 import os
 
 from cvengine.taint.common import (
@@ -23,8 +24,8 @@ from cvengine.taint.common import (
     xxe_feature_toggle,
 )
 from cvengine.taint.sources import _is_request_source
-from cvengine.taint.consts import _argv_slot, _eval_const_expr, _has_lit_head, _is_lit_expr, _join_argv
-from cvengine.taint.guards import FULL_SANITIZERS, KIND_SANITIZERS, _forget_facts, _proven_kinds
+from cvengine.taint.consts import _argv_slot, _eval_const_expr, _has_lit_head, _is_lit_expr, _join_argv, _lit_call_key
+from cvengine.taint.guards import FULL_SANITIZERS, KIND_SANITIZERS, _forget_facts, _keep_only_charset, _proven_kinds
 
 
 def _join_envs(envs):
@@ -145,6 +146,27 @@ def _bind_comprehension_env(generators, env, return_summaries, lambdas, aliases=
         for cond in gen.ifs:
             _expr_taint(cond, comp_env, return_summaries, lambdas, aliases)
     return comp_env
+
+
+def _escapes_its_args(call, name, env):
+    """Calls that HTML-escape what you pass them, as long as the template/format string is ours:
+    render_template_string("<p>{{ q }}</p>", q=x) autoescapes, format_html("<p>{}</p>", x) and
+    Markup("<p>{}</p>").format(x) escape their args. Not if the template turns escaping off (|safe)."""
+    tail = name.rsplit(".", 1)[-1]
+    if tail in ("render_template_string", "format_html") and call.args:
+        tpl = call.args[0]
+    elif (
+        isinstance(call.func, ast.Attribute) and call.func.attr == "format"
+        and isinstance(call.func.value, ast.Call) and _call_name(call.func.value).rsplit(".", 1)[-1] == "Markup"
+        and call.func.value.args
+    ):
+        tpl = call.func.value.args[0]
+    else:
+        return False
+    if not _is_lit_expr(tpl, env):
+        return False  # template built from input is SSTI/XSS on its own, not escaping
+    ok, text = _eval_const_expr(tpl, env)
+    return ok and isinstance(text, str) and not re.search(r"\|\s*safe\b|autoescape\s+false|\{%\s*autoescape", text, re.I)
 
 
 def _expr_taint(expr, env, return_summaries=None, lambdas=None, aliases=None):
@@ -268,6 +290,9 @@ def _expr_taint(expr, env, return_summaries=None, lambdas=None, aliases=None):
         name = resolve_call_name(raw_name, aliases) if aliases else raw_name
         if name in FULL_SANITIZERS or raw_name in FULL_SANITIZERS:
             return None, frozenset()
+        lit_keys = env.get("__meta__:lit_keys") if env else None
+        if lit_keys and _lit_call_key(expr, env) in lit_keys:
+            return None, frozenset()  # our own helper that only ever returns a literal, whatever you pass it
 
         if lambdas and raw_name in lambdas:
             lam_env = _bind_lambda_env(lambdas[raw_name], expr, env, return_summaries, lambdas, aliases)
@@ -361,6 +386,8 @@ def _expr_taint(expr, env, return_summaries=None, lambdas=None, aliases=None):
             # every quote swapped for something quote-free (&apos;) -> can't break an XPath literal in THAT quote
             cleared = "xpath"
             kinds = kinds | {XPATH_QUOTE_MARK[expr.args[0].value]}
+        if not cleared and _escapes_its_args(expr, name, env):
+            cleared = "html"
         if not cleared and isinstance(expr.func, ast.Attribute):
             if expr.func.attr in ("glob", "rglob", "iterdir"):
                 cleared = "path"
@@ -368,6 +395,11 @@ def _expr_taint(expr, env, return_summaries=None, lambdas=None, aliases=None):
                 cleared = "html"
         if cleared:
             kinds = kinds - {cleared}
+            if not kinds:
+                return None, frozenset()
+        kept = _keep_only_charset(expr, name)
+        if kept:
+            kinds = kinds - kept
             if not kinds:
                 return None, frozenset()
         if "sql" in kinds and _is_sqlalchemy_core_expr(expr):

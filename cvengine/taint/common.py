@@ -319,7 +319,7 @@ def _file_meta(tree):
     cached = getattr(tree, "_cvengine_meta", None)
     if cached is not None:
         return cached
-    uses_ldap = typed_routes = False
+    uses_ldap = typed_routes = django = False
     heads = set()  # names an import binds in this file, so a call through them is an import path
     for node in _import_nodes(tree):
         mods = []
@@ -333,10 +333,38 @@ def _file_meta(tree):
             uses_ldap = True
         if any(m.split(".")[0] in ("fastapi", "starlette") for m in mods):
             typed_routes = True  # these validate handler annotations, Flask doesn't
+        if any(m.split(".")[0] == "django" for m in mods):
+            django = True  # def view(request) is a route here
+    # app = Flask(...) / api = FastAPI() / router = APIRouter(): which framework owns each route decorator
+    app_typed = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            tail = _call_name(node.value).rsplit(".", 1)[-1]
+            typed = True if tail in TYPED_APP_CTORS else False if tail in UNTYPED_APP_CTORS else None
+            if typed is not None:
+                app_typed.update((t.id, typed) for t in node.targets if isinstance(t, ast.Name))
+    # ALLOWED = {"name", "date"} at module level, assigned once, only literals inside: safe to test membership against
+    seen, consts = set(), set()
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            val = node.value
+            if isinstance(val, ast.Call) and _call_name(val) in ("frozenset", "set", "tuple") and len(val.args) == 1:
+                val = val.args[0]
+            lit = isinstance(val, (ast.Tuple, ast.List, ast.Set)) and val.elts and all(isinstance(e, ast.Constant) for e in val.elts)
+            for t in targets:
+                if isinstance(t, ast.Name):
+                    (consts.add if lit and t.id not in seen else consts.discard)(t.id)
+                    seen.add(t.id)
     tree._cvengine_meta = {
         "__meta__:ldap": uses_ldap, "__meta__:import_heads": frozenset(heads), "__meta__:typed_routes": typed_routes,
+        "__meta__:django": django, "__meta__:app_typed": app_typed, "__meta__:const_collections": frozenset(consts),
     }
     return tree._cvengine_meta
+
+
+TYPED_APP_CTORS = {"FastAPI", "APIRouter", "Starlette", "Router"}  # validate handler annotations, JSON by default
+UNTYPED_APP_CTORS = {"Flask", "Blueprint", "Quart"}
 
 
 def _call_import_module(raw_name, env, aliases):

@@ -24,7 +24,7 @@ from cvengine.taint.common import (
     _shell_flag_cmd_arg,
     resolve_call_name,
 )
-from cvengine.taint.consts import _has_lit_head, _is_lit_expr
+from cvengine.taint.consts import _has_lit_head, _eval_const_expr, _is_lit_expr
 from cvengine.taint.guards import _piece_proven, _proof_pieces
 from cvengine.taint.flow import _bind_lambda_env, _expr_taint
 
@@ -128,6 +128,36 @@ LXML_PARSE = {"lxml.etree.fromstring", "lxml.etree.XML", "lxml.etree.parse"}
 
 SINK_PROVEN = "__sink_proven__"
 SINK_UNPROVEN = "__sink_unproven__"
+
+
+# Literal start of a URL that pins the host: scheme://host then / ? or #. "https://api.x.com" + x isn't it (@evil.com).
+FIXED_HOST_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#@\\{}\s]+[/?#]")
+# Literal start of a same-site path: / then not another / or \ (//evil.com and /\evil.com leave the site)
+SAME_SITE_PATH_RE = re.compile(r"^/[^/\\]")
+
+
+SANDBOX_ENVS = ("SandboxedEnvironment", "ImmutableSandboxedEnvironment")
+OPERATOR_SOURCES = ("param '", "os.getenv", "os.environ", "sys.argv", "input()")  # whoever runs it, not a web visitor
+
+
+def _is_sandboxed_env(call, env):
+    # SandboxedEnvironment().from_string(x) or env = SandboxedEnvironment(); env.from_string(x)
+    recv = call.func.value if isinstance(call.func, ast.Attribute) else None
+    if isinstance(recv, ast.Call):
+        return _call_name(recv).rsplit(".", 1)[-1] in SANDBOX_ENVS
+    key = _attr_key(recv) if recv is not None else None
+    return bool(key) and str(env.get(f"__type__:{key}", "")).rsplit(".", 1)[-1] in SANDBOX_ENVS
+
+
+def _literal_prefix(expr, env):
+    """The text a string build is guaranteed to start with: f"https://x/{a}", "https://x/" + a, CONST + a."""
+    if isinstance(expr, ast.JoinedStr):
+        first = expr.values[0] if expr.values else None
+        return first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else ""
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return _literal_prefix(expr.left, env)
+    ok, val = _eval_const_expr(expr, env)
+    return val if ok and isinstance(val, str) else ""
 
 
 def _note_sink_proof(findings, rel_path, node, rule, arg, trace, kinds, kind, env):
@@ -305,6 +335,21 @@ def _check_sink_call(
                 )
                 return
 
+    # request.files["f"].save(join(BASE, f.filename)): the client names the file, ../../ and all
+    if isinstance(node.func, ast.Attribute) and node.func.attr == "save" and node.args:
+        up_tr, _ = _expr_taint(node.func.value, env, return_summaries, lambdas, aliases)
+        if up_tr and not up_tr[0].startswith("param '"):  # an upload from the request, not any db.save(key) helper
+            trace, kinds = _expr_taint(node.args[0], env, return_summaries, lambdas, aliases)
+            if trace and "path" in kinds:
+                record(
+                    "path-traversal",
+                    trace,
+                    ".save()",
+                    "Uploaded file is saved to a path built from untrusted input (client filename)",
+                    "Run the name through secure_filename() or generate your own (uuid4) before joining it to the upload dir",
+                )
+                return
+
     if isinstance(node.func, ast.Attribute) and node.func.attr in ("open", "read_text", "read_bytes", "write_text", "write_bytes"):
         trace, kinds = _expr_taint(node.func.value, env, return_summaries, lambdas, aliases)
         if trace and "path" in kinds and _is_path_composed_or_external(node.func.value, trace, env, return_summaries, lambdas, aliases):
@@ -356,6 +401,23 @@ def _check_sink_call(
                     f"{name}([sh, -c, ...])",
                     f"Tainted input becomes the shell -c command string in {name}()",
                     "Invoke the target executable directly without wrapping in sh/bash -c",
+                )
+                return
+            prog = cmd_arg.elts[0] if isinstance(cmd_arg, (ast.List, ast.Tuple)) and cmd_arg.elts else None
+            if isinstance(prog, ast.Starred):
+                prog = None  # [*base_argv, ...]: argv[0] comes from a list we can't see into, not the user
+            ptr, pkd = _expr_taint(prog, env, return_summaries, lambdas, aliases) if prog is not None else (None, frozenset())
+            if not ptr and argv and argv[0][0] == "dyn" and argv[0][1]:
+                ptr, pkd = list(argv[0][1]), argv[0][3]
+            # Only web request data picking the program. A function param (py_exe, git), an env var the admin
+            # set (PDF_TO_HTML_TOOL) or the CLI user's own argv is the operator choosing their binary.
+            if ptr and "shell" in pkd and not ptr[0].startswith(OPERATOR_SOURCES):
+                record(
+                    "subprocess-shell",
+                    ptr,
+                    f"{name}([<user program>, ...])",
+                    f"Tainted input picks the program {name}() runs (argv[0])",
+                    "Map the request value to a fixed allowlist of programs instead of running what it names",
                 )
                 return
             shell_el = _shell_flag_cmd_arg(cmd_arg)
@@ -437,9 +499,16 @@ def _check_sink_call(
             _note_sink_proof(findings, rel_path, node, "unsafe-yaml", yaml_arg, trace, kinds, "deser", env)
 
     # 5. SQL Injection (CWE-89)
-    if (
-        (name.endswith((".execute", ".executemany", ".executescript", ".exec_driver_sql")) and node.args and _looks_sql_execute(name, node.args[0]))
-        or (name.endswith(".objects.raw") and node.args)
+    # sqlite3.connect(db).execute(q): the receiver is a call, so name is just "execute"
+    inline_db = (
+        isinstance(node.func, ast.Attribute) and node.func.attr in ("execute", "executemany", "executescript")
+        and isinstance(node.func.value, ast.Call)
+        and _call_name(node.func.value).rsplit(".", 1)[-1] in ("connect", "cursor")
+    )
+    if node.args and (
+        (name.endswith((".execute", ".executemany", ".executescript", ".exec_driver_sql")) and _looks_sql_execute(name, node.args[0]))
+        or name.endswith(".objects.raw")
+        or inline_db
     ):
         if _is_sqlalchemy_core_expr(node.args[0]):
             return
@@ -453,6 +522,22 @@ def _check_sink_call(
                 "Use parameterized queries: cursor.execute('SELECT ... WHERE id = ?', (val,))",
             )
             return
+        _note_sink_proof(findings, rel_path, node, "sql-injection", node.args[0], trace, kinds, "sql", env)
+
+    # Django QuerySet.extra(where=[...], select={...}): raw SQL fragments, params= is the safe way in
+    if name.endswith(".extra"):
+        for kw in node.keywords:
+            if kw.arg in ("where", "select", "tables", "order_by"):
+                trace, kinds = _expr_taint(kw.value, env, return_summaries, lambdas, aliases)
+                if trace and "sql" in kinds:
+                    record(
+                        "sql-injection",
+                        trace,
+                        f"{name}({kw.arg}=)",
+                        f"Tainted input flows into raw SQL fragment {name}({kw.arg}=...)",
+                        "Pass values through params=[...] instead of formatting them into the SQL",
+                    )
+                    return
 
     # 6. SSRF (CWE-918) — includes requests.Session, httpx.Client/AsyncClient, aiohttp.ClientSession, urllib3.PoolManager
     HTTP_CLIENT_SINKS = (
@@ -467,8 +552,18 @@ def _check_sink_call(
     )
     if name in HTTP_CLIENT_SINKS:
         url_arg = _arg_or_kw(node, 1, "url") if name.endswith(".request") else _arg_or_kw(node, 0, "url")
+        fixed_host = url_arg is not None and FIXED_HOST_RE.match(_literal_prefix(url_arg, env))
+        if fixed_host:
+            # https://api.example.com/{x}: input only lands in the path, the host is ours. Tell static so too.
+            findings.append(TaintFinding(SINK_PROVEN, "", "", rel_path, node.lineno, "", 0, "", "ssrf-request", ""))
+            url_arg = None
         if url_arg is not None:
             trace, kinds = _expr_taint(url_arg, env, return_summaries, lambdas, aliases)
+            if trace and "ssrf" not in kinds:
+                # request input, and a hostname allowlist check took ssrf off it: positive proof, not 'no source seen'
+                findings.append(TaintFinding(SINK_PROVEN, "", "", rel_path, node.lineno, "", 0, "", "ssrf-request", ""))
+            elif not trace:
+                findings.append(TaintFinding(SINK_UNPROVEN, "", "", rel_path, node.lineno, "", 0, "", "ssrf-request", ""))
             if trace and "ssrf" in kinds:
                 record(
                     "ssrf-request",
@@ -556,7 +651,7 @@ def _check_sink_call(
     if (
         name in ("render_template_string", "flask.render_template_string", "jinja2.Template", "Template", "jinja2.Environment.from_string", "Environment.from_string", "mako.template.Template")
         or (name.endswith(".from_string") and any(t in name.lower() for t in ("jinja", "env", "template")))
-    ) and node.args:
+    ) and node.args and not _is_sandboxed_env(node, env):
         trace, kinds = _expr_taint(node.args[0], env, return_summaries, lambdas, aliases)
         if trace and "ssti" in kinds:
             record(
@@ -569,7 +664,10 @@ def _check_sink_call(
             return
 
     # 10. Open Redirect (CWE-601)
-    if name in ("redirect", "flask.redirect", "django.shortcuts.redirect", "HttpResponseRedirect") and node.args:
+    if (
+        name in ("redirect", "flask.redirect", "django.shortcuts.redirect", "HttpResponseRedirect") and node.args
+        and not SAME_SITE_PATH_RE.match(_literal_prefix(node.args[0], env))  # /docs/{x} can't leave the site
+    ):
         trace, kinds = _expr_taint(node.args[0], env, return_summaries, lambdas, aliases)
         if trace and "redirect" in kinds and not trace[0].startswith("param '"):
             record(

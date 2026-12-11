@@ -13,7 +13,7 @@ from cvengine.taint.common import (
     collect_import_aliases,
 )
 from cvengine.taint.sources import (
-    _is_entry_point_func, _is_web_route_func, _numeric_route_params, _static_route, is_config_param_name,
+    _is_entry_point_func, _numeric_model_fields, _numeric_route_params, _route_is_typed, _route_kind, _static_route, is_config_param_name,
 )
 from cvengine.taint.flow import _escape_sets
 from cvengine.taint.sinks import _split_proven
@@ -34,9 +34,9 @@ def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summar
     lit_meta = {}
     if lit_returns:
         # consts._lit_call_key needs to know where this file lives and what it imported
-        lit_keys, repo_classes = lit_returns
+        lit_keys, repo_classes, clean_keys = lit_returns
         lit_meta = {
-            "__meta__:lit_keys": lit_keys, "__meta__:repo_classes": repo_classes,
+            "__meta__:lit_keys": lit_keys, "__meta__:repo_classes": repo_classes, "__meta__:clean_keys": clean_keys,
             "__meta__:lit_mod": _module_dotted(rel_path), "__meta__:lit_aliases": aliases,
         }
 
@@ -55,6 +55,11 @@ def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summar
         safe_params=safe_params, building_summaries=False, aliases=aliases,
     )
 
+    class_bases = {
+        c.name: tuple(b.id if isinstance(b, ast.Name) else b.attr for b in c.bases if isinstance(b, (ast.Name, ast.Attribute)))
+        for c in tree.body if isinstance(c, ast.ClassDef)
+    }
+    model_fields = _numeric_model_fields(tree)
     for cls_name, node in _iter_functions(tree):
         env = dict(class_self_envs.get(cls_name, {})) if cls_name else {}
         all_args = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
@@ -62,8 +67,8 @@ def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summar
             all_args.append(node.args.vararg)
         if node.args.kwarg is not None:
             all_args.append(node.args.kwarg)
-        is_route = _is_web_route_func(node)
-        numeric = _numeric_route_params(node, _file_meta(tree)["__meta__:typed_routes"]) if is_route else ()
+        is_route = _route_kind(node, _file_meta(tree), class_bases.get(cls_name, ())) if cls_name else _route_kind(node, _file_meta(tree))
+        numeric = _numeric_route_params(node, _route_is_typed(node, _file_meta(tree))) if is_route else ()
         for arg in all_args:
             if arg.arg in IGNORED_PARAMS or arg.arg.startswith("_") or arg.arg in numeric:
                 continue
@@ -72,6 +77,9 @@ def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summar
             if is_config_param_name(arg.arg) and not _is_entry_point_func(node):
                 continue
             env[arg.arg] = ([f"param '{arg.arg}' (L{node.lineno})"], ALL_KINDS)
+            if is_route and _route_is_typed(node, _file_meta(tree)) and isinstance(arg.annotation, ast.Name):
+                for field in model_fields.get(arg.annotation.id, ()):
+                    env[f"{arg.arg}.{field}"] = (None, frozenset())  # c.stars on a pydantic int field
         env.update(_escape_sets(node))
         env.update(_file_meta(tree))
         env.update(lit_meta)

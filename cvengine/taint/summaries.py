@@ -30,6 +30,7 @@ from cvengine.taint.consts import (
     is_safe_const_expr,
 )
 from cvengine.taint.flow import _escape_sets, _join_envs
+from cvengine.taint.guards import PROOF_KINDS, _proven_kinds
 from cvengine.taint.walk import _walk_stmts
 
 
@@ -429,6 +430,21 @@ def _func_returns_only_literals(func):
     return _block_returns_only_literals(func.body, env)
 
 
+def _func_proven_kinds(func):
+    """Kinds every `return` of func is positively proven clean for (literal, escaped, keep-only re.sub...),
+    no matter what you pass in. Not 'no taint seen': a helper returning clean(x) + db_row() proves nothing."""
+    if isinstance(func, ast.AsyncFunctionDef) or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(func)):
+        return frozenset()
+    rets = [n for n in ast.walk(func) if isinstance(n, ast.Return)]
+    if not rets:
+        return frozenset()
+    kinds = frozenset(PROOF_KINDS)
+    for r in rets:
+        if r.value is not None:
+            kinds &= _proven_kinds(r.value, {})
+    return kinds
+
+
 def _collect_lit_return_funcs(parsed_files):
     """(lit_keys, repo_classes). lit_keys: import paths of repo functions/methods that ALWAYS return a pure literal.
     Keyed by where they really live (helpers.util.get_x, helpers.util.Wrap.get_x), never by bare name:
@@ -438,6 +454,7 @@ def _collect_lit_return_funcs(parsed_files):
     Stubs (`def db_row(): ...`) don't return, so they're out. A subclass overriding non-literally poisons the base."""
     seen_all = defaultdict(int)
     seen_lit = defaultdict(int)
+    clean = {}  # key -> kinds EVERY def under that key is proven to return clean for
     class_bases = defaultdict(set)
     non_lit_class_meths = defaultdict(set)
     tails = {}
@@ -456,6 +473,7 @@ def _collect_lit_return_funcs(parsed_files):
 
         for cls_name, func in _iter_functions(tree):
             is_lit = _func_returns_only_literals(func)
+            proven = _func_proven_kinds(func)
             if cls_name and not is_lit:
                 non_lit_class_meths[cls_name].add(func.name)
             tail = f"{cls_name}.{func.name}" if cls_name else func.name
@@ -465,6 +483,7 @@ def _collect_lit_return_funcs(parsed_files):
                 seen_all[key] += 1
                 if is_lit:
                     seen_lit[key] += 1
+                clean[key] = clean[key] & proven if key in clean else proven
 
     poisoned = set()
     for cls_name, meths in non_lit_class_meths.items():
@@ -479,4 +498,5 @@ def _collect_lit_return_funcs(parsed_files):
             stack.extend(class_bases.get(base, ()))
 
     lit = frozenset(k for k, n in seen_all.items() if seen_lit[k] == n and tails[k] not in poisoned)
-    return lit, frozenset(classes)  # classes: so lowercase repo classes (request_wrapper) still get a type
+    clean = {k: v for k, v in clean.items() if v and tails[k] not in poisoned}
+    return lit, frozenset(classes), clean  # classes: so lowercase repo classes (request_wrapper) still get a type

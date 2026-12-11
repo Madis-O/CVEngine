@@ -1,9 +1,10 @@
 #Guards.py  Sanitizers and guard checks
 # What makes tainted input safe: escapers, casts, allowlist checks, early-return guards.
 import ast
+import re
 
-from cvengine.taint.common import XPATH_QUOTE_MARK, _attr_key, _call_name, _fact_trusted
-from cvengine.taint.consts import _is_lit_expr
+from cvengine.taint.common import ALL_KINDS, XPATH_QUOTE_MARK, _attr_key, _call_name, _fact_trusted
+from cvengine.taint.consts import _is_lit_expr, _lit_call_key
 
 
 FULL_SANITIZERS = {"int", "float", "bool", "len", "uuid.UUID", "UUID"}
@@ -80,16 +81,23 @@ CHARSET_PREDICATES = {"isdigit", "isdecimal", "isnumeric", "isalnum", "isalpha"}
 CHARSET_CLEARED = frozenset({"path", "shell", "sql", "code", "html", "xml", "ssti", "redirect", "xpath", "ldap"})
 
 
-def _guard_facts(test, truth, facts):
+def _is_literal_collection(node, const_names):
+    # ("red", "blue"), {"name", "date"}, or a module-level ALLOWED = {...} that's only ever literals
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return bool(node.elts) and all(isinstance(e, ast.Constant) for e in node.elts)
+    return isinstance(node, ast.Name) and node.id in const_names
+
+
+def _guard_facts(test, truth, facts, const_names=()):
     """Collect what must be true about vars when `test` evaluates to `truth`."""
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-        _guard_facts(test.operand, not truth, facts)
+        _guard_facts(test.operand, not truth, facts, const_names)
         return
     if isinstance(test, ast.BoolOp):
         # and-true / or-false means every part holds. Other combos tell us nothing for sure.
         if isinstance(test.op, ast.And) == truth:
             for v in test.values:
-                _guard_facts(v, truth, facts)
+                _guard_facts(v, truth, facts, const_names)
         return
     if isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute) and truth:
         var = _attr_key(test.func.value)
@@ -101,6 +109,12 @@ def _guard_facts(test, truth, facts):
             if isinstance(arg, ast.Constant) and arg.value in ("'", '"'):
                 facts.add((meth, var, arg.value))
         return
+    # x in ("a", "b") holding -> x IS one of our own literals, nothing of the user's is left in it
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and _is_literal_collection(test.comparators[0], const_names):
+        op = test.ops[0]
+        var = _attr_key(test.left)
+        if var and ((isinstance(op, ast.In) and truth) or (isinstance(op, ast.NotIn) and not truth)):
+            facts.add(("member", var, None))
     # q in v[1:-1] being false -> no quote inside the outer pair
     if (
         isinstance(test, ast.Compare)
@@ -133,13 +147,15 @@ def _guard_facts(test, truth, facts):
             facts.add(("noquote", var, test.left.value))
 
 
-def _validated_kinds(test, truth):
+def _validated_kinds(test, truth, env=None):
     """{var: kinds the guard rules out} when `test` is `truth`."""
     facts = set()
-    _guard_facts(test, truth, facts)
+    _guard_facts(test, truth, facts, (env or {}).get("__meta__:const_collections", ()))
     out = {}
     for fact, var, q in facts:
-        if fact == "charset":
+        if fact == "member":
+            out[var] = ALL_KINDS
+        elif fact == "charset":
             out[var] = out.get(var, frozenset()) | CHARSET_CLEARED
         elif fact == "noquote":
             # XPath 1.0 literals have no escapes, so no ' means it can't leave a '...'. Only a '...' though.
@@ -150,8 +166,28 @@ def _validated_kinds(test, truth):
     return out
 
 
+# re.sub(r"[^A-Za-z0-9_-]", "", x): keep-only class of letters/digits/_/-, nothing left to break out with
+KEEP_ONLY_CLASS = re.compile(r"^\[\^(?:A-Z|a-z|0-9|\\w|\\d|_|-|\.)+\][+*]?$")
+
+
+def _keep_only_charset(call, name):
+    """Kinds a keep-only re.sub strips: the same ones isalnum() rules out. A dot keeps path (.. still works).
+    A denylist like [;&|] doesn't count, it always misses something."""
+    if name != "re.sub" or len(call.args) < 3:
+        return frozenset()
+    pat, repl = call.args[0], call.args[1]
+    if not (isinstance(pat, ast.Constant) and isinstance(pat.value, str) and KEEP_ONLY_CLASS.match(pat.value)):
+        return frozenset()
+    singles = re.sub(r"A-Z|a-z|0-9", "", pat.value[2:pat.value.rindex("]")])
+    if "-" in singles[1:-1]:
+        return frozenset()  # [^a-z.-_]: .-_ is a RANGE that keeps / ; < and friends, only an edge - is literal
+    if not (isinstance(repl, ast.Constant) and repl.value in ("", "_", "-")):
+        return frozenset()
+    return CHARSET_CLEARED - {"path"} if "." in pat.value else CHARSET_CLEARED
+
+
 # Kinds the static backstop can be downgraded for, so the ones worth remembering per var
-PROOF_KINDS = ("shell", "code", "deser", "xml")
+PROOF_KINDS = ("shell", "code", "deser", "xml", "sql")
 
 
 def _proof_pieces(arg):
@@ -191,7 +227,10 @@ def _open_piece_proven(piece, kind, env, whole):
         return kind in valid or kind in env.get(f"__safe__:{piece.id}", ())
     if isinstance(piece, ast.Call):
         name = _call_name(piece) or ""
-        return name in FULL_SANITIZERS or KIND_SANITIZERS.get(name) == kind
+        if name in FULL_SANITIZERS or KIND_SANITIZERS.get(name) == kind or kind in _keep_only_charset(piece, name):
+            return True
+        clean = env.get("__meta__:clean_keys") or {}
+        return bool(clean) and kind in clean.get(_lit_call_key(piece, env), ())  # our helper, every return proven
     return False
 
 
@@ -205,6 +244,10 @@ def _apply_validated(env, cleared):
     for var, kinds in cleared.items():
         # Remember the guard held even if we never saw the value tainted (unknown helper, DB row...)
         env[f"__valid__:{var}"] = frozenset(env.get(f"__valid__:{var}", frozenset()) | kinds)
+        if kinds == ALL_KINDS:
+            # x in ("a", "b") held: it IS one of our literals, as provable as x = "a". Lets the join with an
+            # `else: x = "default"` branch stay proven (both sides carry __safe__).
+            env[f"__safe__:{var}"] = frozenset(PROOF_KINDS)
         if var in env:
             t, k = env[var]
             if t is not None:
@@ -215,6 +258,19 @@ def _apply_validated(env, cleared):
 def _guarded_url_vars(test_node, env):
     """Identify URL variables validated via parsed.netloc / parsed.hostname allowlist checks."""
     names = set()
+    for cmp in ast.walk(test_node):
+        # urlparse(u).hostname not in ALLOWED: has to be a real comparison. Bare `if urlparse(u).netloc:` isn't
+        # an allowlist (\/evil.com and https:evil.com have no netloc and still leave the site).
+        if isinstance(cmp, ast.Compare) and any(isinstance(o, (ast.In, ast.NotIn, ast.Eq, ast.NotEq)) for o in cmp.ops):
+            for side in [cmp.left] + cmp.comparators:
+                if (
+                    isinstance(side, ast.Attribute) and side.attr in ("netloc", "hostname")
+                    and isinstance(side.value, ast.Call) and side.value.args
+                    and _call_name(side.value).rsplit(".", 1)[-1] in ("urlparse", "urlsplit")
+                ):
+                    src = _attr_key(side.value.args[0])
+                    if src:
+                        names.add(src)
     for node in ast.walk(test_node):
         if isinstance(node, ast.Attribute) and node.attr in ("netloc", "hostname", "host"):
             base = _attr_key(node.value)

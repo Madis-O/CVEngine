@@ -6,9 +6,8 @@ from cvengine.explain import rule_metadata
 from cvengine.taint.common import ALL_KINDS, IGNORED_PARAMS, TaintFinding, _attr_key, _merge_taint, _node_cached
 from cvengine.taint.sources import (
     _is_entry_point_func,
-    _is_file_response_expr,
-    _is_json_return_expr,
-    _is_web_route_func,
+    _route_kind,
+    _xss_return_body,
     _static_route,
     is_config_param_name,
 )
@@ -146,14 +145,10 @@ def _walk_stmts(
                 tr, kd = _expr_taint(stmt.value, env, return_summaries, lambdas, aliases)
                 if return_collector is not None and tr and kd:
                     return_collector.append((tr, kd))
-                if (
-                    is_web_route
-                    and not building_summaries
-                    and tr
-                    and "html" in kd
-                    and not _is_json_return_expr(stmt.value)
-                    and not _is_file_response_expr(stmt.value, aliases)
-                ):
+                body = _xss_return_body(stmt.value, is_web_route, aliases) if is_web_route and not building_summaries else None
+                if body is not None and body is not stmt.value:
+                    tr, kd = _expr_taint(body, env, return_summaries, lambdas, aliases)  # just the part that's rendered
+                if body is not None and tr and "html" in kd:
                     cwe, vector, score = rule_metadata("xss-template")
                     code = lines[stmt.lineno - 1].strip() if 1 <= stmt.lineno <= len(lines) else ""
                     full_trace = " -> ".join(tr + [f"return (L{stmt.lineno})"])
@@ -206,7 +201,7 @@ def _walk_stmts(
 
             body_env = dict(env)
             body_lams = dict(lambdas)
-            _apply_validated(body_env, _validated_kinds(stmt.test, True))
+            _apply_validated(body_env, _validated_kinds(stmt.test, True, env))
             if guarded and not body_exits:
                 for var in guarded:
                     if var in body_env:
@@ -225,7 +220,7 @@ def _walk_stmts(
 
             else_env = dict(env)
             else_lams = dict(lambdas)
-            _apply_validated(else_env, _validated_kinds(stmt.test, False))
+            _apply_validated(else_env, _validated_kinds(stmt.test, False, env))
             if guarded and body_exits:
                 for var in guarded:
                     if var in else_env:
@@ -452,7 +447,7 @@ def _walk_stmts(
             _walk_stmts(
                 stmt.body, nested_env, rel_path, lines, findings,
                 sink_summaries, return_summaries, None, safe_xml_aliases,
-                dict(lambdas), stmt.name, building_summaries, aliases, _is_web_route_func(stmt),
+                dict(lambdas), stmt.name, building_summaries, aliases, _route_kind(stmt, env),
             )
         elif isinstance(stmt, ast.ClassDef):
             continue
