@@ -237,7 +237,7 @@ One file per job inside `cvengine/`:
 | `cvengine/report.py` | All terminal progress and report formatting |
 | `install.py` | Zero-dependency isolated installer (`~/.cvengine`) with automatic User `PATH` setup for macOS, Linux, and Windows |
 | `benchmarks/` | Ground-truth 42-case corpus, OWASP BenchmarkPython runner (`tune`/`holdout`), and 6-tool head-to-head comparator |
-| `tests/test_engine.py` | Automated test suite (`unittest`, 88 tests across Linux, macOS, and Windows in CI) |
+| `tests/test_engine.py` | Automated test suite (`unittest`, 89 tests across Linux, macOS, and Windows in CI) |
 
 ## Running Tests
 
