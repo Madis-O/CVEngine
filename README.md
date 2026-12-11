@@ -14,20 +14,20 @@ Zero cherry-picking, same 556 unseen holdout cases, same scorer (`Youden's J = T
 
 | Tool | Youden | Category avg | Full-repo time | TP / FN / FP / TN |
 |---|---|---|---|---|
-| **CVEngine 0.4.0** (strict) | **94.9%** | **90.0%** | 9.3s | 201 / 4 / 11 / 340 |
-| **CVEngine 0.4.0** (all) | 89.5% | 78.8% | 9.3s | 201 / 4 / 30 / 321 |
+| **CVEngine 0.4.0** (strict) | **96.9%** | **95.8%** | 9.4s | 201 / 4 / 4 / 347 |
+| **CVEngine 0.4.0** (all) | 89.5% | 78.8% | 9.4s | 201 / 4 / 30 / 321 |
 | Bearer 2.1.3 | 39.8% | 17.0% | 7.0s | 84 / 121 / 4 / 347 |
 | Bandit 1.9.4 (all) | 37.3% | 17.2% | 3.2s | 98 / 107 / 37 / 314 |
 | Ruff 0.17.7 (`--select S`) | 34.5% | 23.1% | 0.1s | 90 / 115 / 33 / 318 |
 | Semgrep OSS 1.189.0 | 17.3% | 6.9% | 22.6s | 60 / 145 / 42 / 309 |
 | CodeQL 2.27.6 (`python-security-extended`) | 3.2% | 7.6% | 48.6s | 44 / 161 / 64 / 287 |
 
-Fair disclosure: CodeQL beat CVEngine on `cmdi` (66.7% vs 33.3%), CVEngine was tuned on the other half of this benchmark (`tune`) while the other five were not, only Semgrep's free OSS engine was tested (not Semgrep Pro), and one benchmark isn't the real world. Also passes 42/42 (100% recall, 0% FPR) on our built-in multi-engine corpus.
+Fair disclosure: CVEngine was tuned on the other half of this benchmark (`tune`) while the other five were not, only Semgrep's free OSS engine was tested (not Semgrep Pro), and one benchmark isn't the real world. Also passes 42/42 (100% recall, 0% FPR) on our built-in multi-engine corpus.
 
 **Where each tool actually shines (no spin):**
-- **CVEngine:** Best on this Python taint suite (100% on 8/14 categories: `hash`, `ldapi`, `redirect`, `securecookie`, `sqli`, `trustbound`, `weakrand`, `xpathi`) and all-in-one repo coverage (secrets, supply-chain/GHA, AI/MCP, verified ReDoS, OSV + EPSS/KEV lockfile reachability, sandboxed fuzzing) with zero external services. Weakest spot here: `cmdi` (33.3%).
-- **CodeQL:** Beat CVEngine on `cmdi` (66.7%), and outside this benchmark is still the gold standard for deep semantic taint across compiled languages (C/C++, Java, C#, Go, Swift) and custom graph queries.
-- **Bearer:** Lowest false-positive noise of all six tools (4 FPs across 351 safe holdout cases, 100% on `hash` and `weakrand`), and built specifically for PII/privacy data-flow mapping (GDPR/HIPAA).
+- **CVEngine:** Best on this Python taint suite (100% on 11/14 categories: `codeinj`, `deserialization`, `hash`, `ldapi`, `redirect`, `securecookie`, `sqli`, `trustbound`, `weakrand`, `xpathi`, `xxe`; ties Bearer for lowest FP count at 4/351) and all-in-one repo coverage (secrets, supply-chain/GHA, AI/MCP, verified ReDoS, OSV + EPSS/KEV lockfile reachability, sandboxed fuzzing) with zero external services. Weakest spot here: `cmdi` (66.7%, tied with CodeQL).
+- **CodeQL:** Tied CVEngine on `cmdi` (66.7%), and outside this benchmark is still the gold standard for deep semantic taint across compiled languages (C/C++, Java, C#, Go, Swift) and custom graph queries.
+- **Bearer:** Tied for lowest false-positive noise of all six tools (4 FPs across 351 safe holdout cases, 100% on `hash` and `weakrand`), and built specifically for PII/privacy data-flow mapping (GDPR/HIPAA).
 - **Ruff (`--select S`):** 0.1s Rust speed for instant IDE/pre-commit feedback, still hits 100% on `hash` and `sqli` with zero dataflow.
 - **Bandit:** Fast (3.2s), zero-config Python AST smell checker (100% `hash`, 78.3% `weakrand`, 62.5% `deserialization`).
 - **Semgrep OSS:** Fast custom YAML rules across 30+ languages (and Semgrep Pro adds cross-file taint that OSS does not include).
@@ -237,7 +237,7 @@ One file per job inside `cvengine/`:
 | `cvengine/report.py` | All terminal progress and report formatting |
 | `install.py` | Zero-dependency isolated installer (`~/.cvengine`) with automatic User `PATH` setup for macOS, Linux, and Windows |
 | `benchmarks/` | Ground-truth 42-case corpus, OWASP BenchmarkPython runner (`tune`/`holdout`), and 6-tool head-to-head comparator |
-| `tests/test_engine.py` | Automated test suite (`unittest`, 83 tests across Linux, macOS, and Windows in CI) |
+| `tests/test_engine.py` | Automated test suite (`unittest`, 85 tests across Linux, macOS, and Windows in CI) |
 
 ## Running Tests
 

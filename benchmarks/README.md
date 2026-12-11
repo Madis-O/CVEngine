@@ -53,8 +53,8 @@ Every tool gets scored two ways:
 
 | Tool | View | Youden | Category avg | Full-repo time | TP / FN / FP / TN |
 |---|---|---|---|---|---|
-| **CVEngine 0.4.0** | strict | **94.9%** | **90.0%** | 9.3s | 201 / 4 / 11 / 340 |
-| CVEngine 0.4.0 | all | 89.5% | 78.8% | 9.3s | 201 / 4 / 30 / 321 |
+| **CVEngine 0.4.0** | strict | **96.9%** | **95.8%** | 9.4s | 201 / 4 / 4 / 347 |
+| CVEngine 0.4.0 | all | 89.5% | 78.8% | 9.4s | 201 / 4 / 30 / 321 |
 | Bearer 2.1.3 | strict / all | 39.8% | 17.0% | 7.0s | 84 / 121 / 4 / 347 |
 | Bandit 1.9.4 | all | 37.3% | 17.2% | 3.2s | 98 / 107 / 37 / 314 |
 | Bandit 1.9.4 | strict | 18.2% | 8.0% | 3.2s | 59 / 146 / 37 / 314 |
@@ -66,9 +66,9 @@ Bandit does better with everything counted because its weak-random rule is `LOW`
 
 | Category | CVEngine | Bearer | Bandit | Ruff (`S`) | Semgrep | CodeQL |
 |---|---|---|---|---|---|---|
-| cmdi | 33.3% | 0.0% | 0.0% | 0.0% | -50.0% | **66.7%** |
-| codeinj | **86.7%** | 0.0% | 0.0% | 0.0% | 0.0% | 2.2% |
-| deserialization | **87.5%** | 37.5% | 62.5% | 62.5% | 62.5% | 37.5% |
+| cmdi | **66.7%** | 0.0% | 0.0% | 0.0% | -50.0% | **66.7%** |
+| codeinj | **100.0%** | 0.0% | 0.0% | 0.0% | 0.0% | 2.2% |
+| deserialization | **100.0%** | 37.5% | 62.5% | 62.5% | 62.5% | 37.5% |
 | hash | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 72.7% | 0.0% |
 | ldapi | **100.0%** | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
 | pathtraver | **85.7%** | 0.0% | 0.0% | 0.0% | 1.3% | 16.7% |
@@ -79,16 +79,16 @@ Bandit does better with everything counted because its weak-random rule is `LOW`
 | weakrand | **100.0%** | **100.0%** | 78.3% | 60.9% | 0.0% | 0.0% |
 | xpathi | **100.0%** | 0.0% | 0.0% | 0.0% | 0.0% | -3.6% |
 | xss | **88.9%** | 0.0% | 0.0% | 0.0% | 0.0% | -14.8% |
-| xxe | **77.8%** | 0.0% | 0.0% | 0.0% | 0.0% | -8.3% |
+| xxe | **100.0%** | 0.0% | 0.0% | 0.0% | 0.0% | -8.3% |
 
-Full run (all 1,230 cases, best view each): CVEngine **94.9%** (92.0% cat avg), Bearer 39.6%, Bandit 36.2%, Ruff 32.6%, Semgrep OSS 18.3%, CodeQL 5.2%.
+Full run (all 1,230 cases, best view each): CVEngine **96.2%** (96.8% cat avg), Bearer 39.6%, Bandit 36.2%, Ruff 32.6%, Semgrep OSS 18.3%, CodeQL 5.2%.
 
-CVEngine scans the whole OWASP repo in one pass here (9.3s including secrets, stealth, taint, and static), same input the other tools get. `run_benchmark.py` isolates each case on its own; both give the exact same holdout numbers.
+CVEngine scans the whole OWASP repo in one pass here (9.4s including secrets, stealth, taint, and static), same input the other tools get. `run_benchmark.py` isolates each case on its own; both give the exact same holdout numbers.
 
 Why the scores look like this, and where each tool actually shines:
-- **CVEngine** leads 13 of 14 OWASP categories (100% on `hash`, `ldapi`, `redirect`, `securecookie`, `sqli`, `trustbound`, `weakrand`, `xpathi`) because it tracks constants, dead branches, container keys/pops, and sanitizers across files, plus covers non-SAST surfaces in the same run (secrets, supply-chain/GHA, AI/MCP, ReDoS, OSV/EPSS deps). Its weakest category here is `cmdi` (33.3%, 2 FPs on 3 safe holdout cases).
-- **CodeQL** beats CVEngine on `cmdi` (66.7% vs 33.3%) and traces cross-file Flask flows, but its Python taint engine is path-insensitive (doesn't fold dead constant branches, `match` constants, or list `pop(0)` / dict-key splits) so OWASP's safe variants rack up FPs, and `python-security-extended` doesn't flag generic `random` or non-password `md5`/`sha1`. Outside this Python benchmark, CodeQL is still far stronger on compiled languages (C/C++, Java, C#, Go, Swift) and large enterprise semantic queries.
-- **Bearer** has the lowest noise of any tool tested (only 4 FPs across 351 safe holdout cases) and hits 100% on `hash` and `weakrand`, while missing most Flask taint categories here. Its main real-world strength is PII and privacy data-flow mapping (tracking sensitive fields into logs, storage, and third-party APIs).
+- **CVEngine** leads or ties every OWASP category (100% on 11/14: `codeinj`, `deserialization`, `hash`, `ldapi`, `redirect`, `securecookie`, `sqli`, `trustbound`, `weakrand`, `xpathi`, `xxe`; only 4 FPs across 351 safe holdout cases) because it tracks constants, dead branches, container keys/pops, ConfigParser options, pure literal helpers, and sanitizers across files, plus covers non-SAST surfaces in the same run (secrets, supply-chain/GHA, AI/MCP, ReDoS, OSV/EPSS deps). Its weakest category here is `cmdi` (66.7%, 1 FP on 3 safe holdout cases).
+- **CodeQL** ties CVEngine on `cmdi` (66.7%) and traces cross-file Flask flows, but its Python taint engine is path-insensitive (doesn't fold dead constant branches, `match` constants, or list `pop(0)` / dict-key splits) so OWASP's safe variants rack up FPs, and `python-security-extended` doesn't flag generic `random` or non-password `md5`/`sha1`. Outside this Python benchmark, CodeQL is still far stronger on compiled languages (C/C++, Java, C#, Go, Swift) and large enterprise semantic queries.
+- **Bearer** ties CVEngine for lowest noise (only 4 FPs across 351 safe holdout cases) and hits 100% on `hash` and `weakrand`, while missing most Flask taint categories here. Its main real-world strength is PII and privacy data-flow mapping (tracking sensitive fields into logs, storage, and third-party APIs).
 - **Ruff (`--select S`)** finishes all 1,230 files in 0.1s and still hits 100% on `hash` and `sqli` (62.5% `deserialization`, 60.9% `weakrand`). It has no dataflow engine by design; it is built for sub-second IDE and pre-commit linting.
 - **Bandit** is a zero-config Python AST checker (3.2s, 100% `hash`, 78.3% `weakrand`, 62.5% `deserialization`), but pattern rules without dataflow flag safe and unsafe `eval`/XML/`subprocess` calls equally.
 - **Semgrep OSS** hits 72.7% on `hash` and 62.5% on `deserialization` here; its real strength is writing custom YAML rules across 30+ languages (cross-file taint requires commercial Semgrep Pro).
