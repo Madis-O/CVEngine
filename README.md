@@ -2,9 +2,7 @@
   <img src="CVEngine_banner.png" alt="CVEngine" width="100%">
 </p>
 
-<p align="center">
-  <a href="https://github.com/Madis-O/CVEngine/actions/workflows/ci.yml"><img src="https://github.com/Madis-O/CVEngine/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-</p>
+[![CI](https://github.com/Madis-O/CVEngine/actions/workflows/ci.yml/badge.svg)](https://github.com/Madis-O/CVEngine/actions/workflows/ci.yml)
 
 Started as a small CLI tool for sysadmins and homelabbers to check installed packages against known CVEs. It grew into a full repository security auditor: secrets and entropy scanning, stealth/supply-chain and GitHub Actions checks, AI agent and MCP security auditing, cross-file Python and JS/TS taint tracing, web/API auth outlier detection, multi-language static analysis, Kubernetes and Terraform IaC checks, verified ReDoS, sandboxed crash hunting, git history archaeology, and reachability-tagged lockfile CVE lookups. Exports clean Markdown, JSON, SARIF 2.1.0, CycloneDX 1.5 SBOMs, and GHSA/CVE drafts ready for tickets or CI.
 
