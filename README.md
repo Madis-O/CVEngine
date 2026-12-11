@@ -10,19 +10,23 @@ Want raw terminal output instead of claims? Check **[PROOF.md](PROOF.md)** for u
 
 ## Benchmarks (OWASP BenchmarkPython)
 
-Zero cherry-picking, same 556 unseen holdout cases, same scorer (`Youden's J = TPR - FPR`, official OWASP style) across all six tools. Every tool is run on the full repo and scored both `strict` (dropping each tool's own low/info notes) and `all` (everything counted). Table below shows each tool's best view on the unseen holdout:
+**Read this first:** CVEngine was tuned on the other half of this benchmark (`tune`), the other five tools weren't. It's home turf. The holdout half helps (we never debug on it), but take the gap with that in mind. Only Semgrep's free OSS engine was tested, not Semgrep Pro. And one benchmark isn't the real world, which is why there's a torture corpus below.
+
+All six tools get the same 556 holdout cases and the same scorer (`Youden's J = TPR - FPR`, official OWASP style). Every tool runs on the full repo and gets scored both `strict` (dropping each tool's own low/info notes) and `all` (everything counted). The table shows each tool's best view:
 
 | Tool | Youden | Category avg | Full-repo time | TP / FN / FP / TN |
 |---|---|---|---|---|
-| **CVEngine 0.4.0** (strict) | **96.9%** | **95.8%** | 9.4s | 201 / 4 / 4 / 347 |
-| **CVEngine 0.4.0** (all) | 89.5% | 78.8% | 9.4s | 201 / 4 / 30 / 321 |
+| **CVEngine 0.4.0** (strict) | **96.9%** | **95.8%** | 7.3s | 201 / 4 / 4 / 347 |
+| **CVEngine 0.4.0** (all) | 89.5% | 78.8% | 7.3s | 201 / 4 / 30 / 321 |
 | Bearer 2.1.3 | 39.8% | 17.0% | 7.0s | 84 / 121 / 4 / 347 |
 | Bandit 1.9.4 (all) | 37.3% | 17.2% | 3.2s | 98 / 107 / 37 / 314 |
 | Ruff 0.17.7 (`--select S`) | 34.5% | 23.1% | 0.1s | 90 / 115 / 33 / 318 |
 | Semgrep OSS 1.189.0 | 17.3% | 6.9% | 22.6s | 60 / 145 / 42 / 309 |
 | CodeQL 2.27.6 (`python-security-extended`) | 3.2% | 7.6% | 48.6s | 44 / 161 / 64 / 287 |
 
-Fair disclosure: CVEngine was tuned on the other half of this benchmark (`tune`) while the other five were not, only Semgrep's free OSS engine was tested (not Semgrep Pro), and one benchmark isn't the real world. Also passes 42/42 (100% recall, 0% FPR) on our built-in multi-engine corpus.
+**Torture corpus (not OWASP):** 142 hand-labeled lines of realistic Flask, FastAPI and Django code in [`benchmarks/torture/`](benchmarks/torture/), labels written before the first run. It started at 65.1%. It's at 98.5% now (67 of 68 real bugs, 0 false alarms on 74 safe lines), and I fixed the engine against it, so it's tuned on too. The separate `hard.py` context traps (HTML attributes, `--` argument injection) sit at 50%. Run it yourself: `python benchmarks/run_torture.py`.
+
+Also passes 42/42 on the built-in multi-engine corpus. Those fixtures were written alongside the rules, so treat that as a regression check, not proof.
 
 **Where each tool actually shines (no spin):**
 - **CVEngine:** Best on this Python taint suite (100% on 11/14 categories: `codeinj`, `deserialization`, `hash`, `ldapi`, `redirect`, `securecookie`, `sqli`, `trustbound`, `weakrand`, `xpathi`, `xxe`; ties Bearer for lowest FP count at 4/351) and all-in-one repo coverage (secrets, supply-chain/GHA, AI/MCP, verified ReDoS, OSV + EPSS/KEV lockfile reachability, sandboxed fuzzing) with zero external services. Weakest spot here: `cmdi` (66.7%, tied with CodeQL).

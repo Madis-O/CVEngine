@@ -53,8 +53,8 @@ Every tool gets scored two ways:
 
 | Tool | View | Youden | Category avg | Full-repo time | TP / FN / FP / TN |
 |---|---|---|---|---|---|
-| **CVEngine 0.4.0** | strict | **96.9%** | **95.8%** | 9.4s | 201 / 4 / 4 / 347 |
-| CVEngine 0.4.0 | all | 89.5% | 78.8% | 9.4s | 201 / 4 / 30 / 321 |
+| **CVEngine 0.4.0** | strict | **96.9%** | **95.8%** | 7.3s | 201 / 4 / 4 / 347 |
+| CVEngine 0.4.0 | all | 89.5% | 78.8% | 7.3s | 201 / 4 / 30 / 321 |
 | Bearer 2.1.3 | strict / all | 39.8% | 17.0% | 7.0s | 84 / 121 / 4 / 347 |
 | Bandit 1.9.4 | all | 37.3% | 17.2% | 3.2s | 98 / 107 / 37 / 314 |
 | Bandit 1.9.4 | strict | 18.2% | 8.0% | 3.2s | 59 / 146 / 37 / 314 |
@@ -83,7 +83,7 @@ Bandit does better with everything counted because its weak-random rule is `LOW`
 
 Full run (all 1,230 cases, best view each): CVEngine **96.2%** (96.8% cat avg), Bearer 39.6%, Bandit 36.2%, Ruff 32.6%, Semgrep OSS 18.3%, CodeQL 5.2%.
 
-CVEngine scans the whole OWASP repo in one pass here (9.4s including secrets, stealth, taint, and static), same input the other tools get. `run_benchmark.py` isolates each case on its own; both give the exact same holdout numbers.
+CVEngine scans the whole OWASP repo in one pass here (7.3s including secrets, stealth, taint, and static), same input the other tools get. `run_benchmark.py` isolates each case on its own; both give the exact same holdout numbers.
 
 Why the scores look like this, and where each tool actually shines:
 - **CVEngine** leads or ties every OWASP category (100% on 11/14: `codeinj`, `deserialization`, `hash`, `ldapi`, `redirect`, `securecookie`, `sqli`, `trustbound`, `weakrand`, `xpathi`, `xxe`; only 4 FPs across 351 safe holdout cases) because it tracks constants, dead branches, container keys/pops, ConfigParser options, pure literal helpers, and sanitizers across files, plus covers non-SAST surfaces in the same run (secrets, supply-chain/GHA, AI/MCP, ReDoS, OSV/EPSS deps). Its weakest category here is `cmdi` (66.7%, 1 FP on 3 safe holdout cases).
