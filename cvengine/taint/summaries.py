@@ -16,6 +16,7 @@ from cvengine.taint.common import (
     _call_name,
     _defusedxml_aliases,
     _file_meta,
+    _module_dotted,
     collect_import_aliases,
     resolve_call_name,
 )
@@ -23,10 +24,12 @@ from cvengine.taint.sources import _is_entry_point_func, is_config_param_name
 from cvengine.taint.consts import (
     _collect_module_consts,
     _const_default_params,
+    _eval_const_expr,
+    _is_lit_expr,
     collect_local_const_vars,
     is_safe_const_expr,
 )
-from cvengine.taint.flow import _join_envs
+from cvengine.taint.flow import _escape_sets, _join_envs
 from cvengine.taint.walk import _walk_stmts
 
 
@@ -356,3 +359,124 @@ def _converge_summaries(parsed):
         if not changed:
             break
     return sinks, rets
+
+
+def _block_returns_only_literals(stmts, env):
+    """True only when EVERY control-flow path through stmts exits via `return <literal expr>`."""
+    for stmt in stmts:
+        if isinstance(stmt, ast.Return):
+            return stmt.value is not None and _is_lit_expr(stmt.value, env)
+        if isinstance(stmt, ast.Assign):
+            is_lit = _is_lit_expr(stmt.value, env)
+            ok_c, cval = _eval_const_expr(stmt.value, env)
+            for t in stmt.targets:
+                if isinstance(t, ast.Name):
+                    env.pop(f"__lit__:{t.id}", None)
+                    env.pop(f"__const__:{t.id}", None)
+                    if is_lit:
+                        env[f"__lit__:{t.id}"] = True
+                    if ok_c and isinstance(cval, (int, float, bool, str)):
+                        env[f"__const__:{t.id}"] = cval
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            env.pop(f"__lit__:{stmt.target.id}", None)
+            env.pop(f"__const__:{stmt.target.id}", None)
+            if stmt.value is not None and _is_lit_expr(stmt.value, env):
+                env[f"__lit__:{stmt.target.id}"] = True
+        elif isinstance(stmt, ast.If):
+            ok_cond, cval = _eval_const_expr(stmt.test, env)
+            if ok_cond:
+                taken = stmt.body if bool(cval) else stmt.orelse
+                if _block_returns_only_literals(taken, env):
+                    return True
+                continue
+            b_env = dict(env)
+            e_env = dict(env)
+            b_ret = _block_returns_only_literals(stmt.body, b_env)
+            e_ret = _block_returns_only_literals(stmt.orelse, e_env) if stmt.orelse else False
+            if b_ret and e_ret:
+                return True
+            if b_ret:
+                env.clear()
+                env.update(e_env)
+            elif e_ret:
+                env.clear()
+                env.update(b_env)
+            else:
+                merged = {k: v for k, v in env.items() if k.startswith("__meta__:")}
+                for k in set(b_env) & set(e_env):
+                    if k.startswith("__lit__:") and b_env[k] and e_env[k]:
+                        merged[k] = True
+                    elif k.startswith("__const__:") and type(b_env[k]) is type(e_env[k]) and b_env[k] == e_env[k]:
+                        merged[k] = b_env[k]
+                env.clear()
+                env.update(merged)
+        elif isinstance(stmt, (ast.Pass, ast.Import, ast.ImportFrom)):
+            continue
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        else:
+            return False
+    return False
+
+
+def _func_returns_only_literals(func):
+    if isinstance(func, ast.AsyncFunctionDef):
+        return False
+    for node in ast.walk(func):
+        if isinstance(node, (ast.Yield, ast.YieldFrom)):
+            return False
+    env = dict(_escape_sets(func))
+    return _block_returns_only_literals(func.body, env)
+
+
+def _collect_lit_return_funcs(parsed_files):
+    """(lit_keys, repo_classes). lit_keys: import paths of repo functions/methods that ALWAYS return a pure literal.
+    Keyed by where they really live (helpers.util.get_x, helpers.util.Wrap.get_x), never by bare name:
+    a third-party get_payload() isn't ours just because we wrote one with the same name.
+    Each key also gets its shorter module suffixes (src/helpers/util.py is imported as helpers.util),
+    and every def landing on a key has to agree, or the key's out.
+    Stubs (`def db_row(): ...`) don't return, so they're out. A subclass overriding non-literally poisons the base."""
+    seen_all = defaultdict(int)
+    seen_lit = defaultdict(int)
+    class_bases = defaultdict(set)
+    non_lit_class_meths = defaultdict(set)
+    tails = {}
+
+    classes = set()
+    for rel_path, _lines, tree in parsed_files:
+        mod_parts = _module_dotted(rel_path).split(".")
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                classes.update(".".join(mod_parts[i:] + [node.name]) for i in range(len(mod_parts)))
+                for b in node.bases:
+                    if isinstance(b, ast.Name):
+                        class_bases[node.name].add(b.id)
+                    elif isinstance(b, ast.Attribute):
+                        class_bases[node.name].add(b.attr)
+
+        for cls_name, func in _iter_functions(tree):
+            is_lit = _func_returns_only_literals(func)
+            if cls_name and not is_lit:
+                non_lit_class_meths[cls_name].add(func.name)
+            tail = f"{cls_name}.{func.name}" if cls_name else func.name
+            for i in range(len(mod_parts)):
+                key = ".".join(mod_parts[i:] + [tail])
+                tails[key] = tail
+                seen_all[key] += 1
+                if is_lit:
+                    seen_lit[key] += 1
+
+    poisoned = set()
+    for cls_name, meths in non_lit_class_meths.items():
+        stack = list(class_bases.get(cls_name, ()))
+        visited = {cls_name}
+        while stack:
+            base = stack.pop()
+            if base in visited:
+                continue
+            visited.add(base)
+            poisoned.update(f"{base}.{m}" for m in meths)
+            stack.extend(class_bases.get(base, ()))
+
+    lit = frozenset(k for k, n in seen_all.items() if seen_lit[k] == n and tails[k] not in poisoned)
+    return lit, frozenset(classes)  # classes: so lowercase repo classes (request_wrapper) still get a type

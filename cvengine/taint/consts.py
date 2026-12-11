@@ -2,7 +2,9 @@
 # Works out what a value is when it never touched user input, so safe sinks stay quiet.
 import ast
 
-from cvengine.taint.common import ALL_NAMES, CONFIG_BASE_NAMES, _attr_key, _call_name, _const_slice_key, _fact_trusted
+from cvengine.taint.common import (
+    ALL_NAMES, CONFIG_BASE_NAMES, _attr_key, _call_name, _const_slice_key, _fact_trusted, resolve_call_name,
+)
 from cvengine.taint.sources import is_config_param_name
 
 
@@ -55,6 +57,22 @@ def _eval_const_expr(expr, env, depth=0):
         ok_i, iv = _eval_const_expr(sl, env, depth + 1)
         if ok_i and isinstance(iv, int) and not isinstance(iv, bool) and -len(v) <= iv < len(v):
             return True, v[iv]
+        return False, None
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "get" and not expr.keywords:
+        base = _attr_key(expr.func.value)
+        if env and base and _fact_trusted(base, env) and base not in env.get("__meta__:mut_escaped", ALL_NAMES):
+            if len(expr.args) == 2:
+                sec, opt = _const_slice_key(expr.args[0]), _const_slice_key(expr.args[1])
+                if sec is not None and opt is not None:
+                    ck = f"__const__:{base}[{(sec, opt)!r}]"
+                    if ck in env:
+                        return True, env[ck]
+            elif len(expr.args) == 1:
+                skey = _const_slice_key(expr.args[0])
+                if skey is not None:
+                    ck = f"__const__:{base}[{skey!r}]"
+                    if ck in env:
+                        return True, env[ck]
         return False, None
     if isinstance(expr, ast.UnaryOp):
         ok, v = _eval_const_expr(expr.operand, env, depth + 1)
@@ -202,6 +220,34 @@ def _has_lit_head(expr, env):
     return False
 
 
+def _lit_call_key(call, env):
+    """Where a call really lands, as an import path (helpers.util.get_x), or None if we can't tell.
+    Only that path gets matched against our literal helpers, so a same-named third-party call never does."""
+    mod = env.get("__meta__:lit_mod", "")
+    aliases = env.get("__meta__:lit_aliases") or {}
+    f = call.func
+    if isinstance(f, ast.Name):
+        if f.id in env or not _fact_trusted(f.id, env):
+            return None  # param or local var shadowing the helper
+        return aliases.get(f.id) or f"{mod}.{f.id}"
+    if not isinstance(f, ast.Attribute):
+        return None
+    if isinstance(f.value, ast.Call):  # Draft().get_payload(), class built inline
+        ctor = _lit_call_key(f.value, env)
+        if ctor and ctor.rsplit(".", 1)[-1][:1].isupper():
+            return f"{ctor}.{f.attr}"
+        return None
+    recv = _attr_key(f.value)
+    rtype = env.get(f"__type__:{recv}") if recv else None
+    if rtype:  # instance of a class we saw built: w = Wrap(...)
+        return f"{rtype if '.' in rtype else mod + '.' + rtype}.{f.attr}"
+    raw = _call_name(call)
+    head = raw.split(".")[0] if raw else ""
+    if not head or head in env:
+        return None  # some object we don't know the class of
+    return resolve_call_name(raw, aliases)  # module.func()
+
+
 def _is_lit_expr(expr, env, depth=0):
     """True when every possible value is built only from literals/constants (dev-written, not user-supplied).
     Weaker than a constant: 'cmd /c ' on Windows vs 'sh -c ' elsewhere is still all literals."""
@@ -237,6 +283,9 @@ def _is_lit_expr(expr, env, depth=0):
     if isinstance(expr, ast.IfExp):
         return _is_lit_expr(expr.body, env, depth + 1) and _is_lit_expr(expr.orelse, env, depth + 1)
     if isinstance(expr, ast.Call):
+        lit_keys = env.get("__meta__:lit_keys") if env else None
+        if lit_keys and _lit_call_key(expr, env) in lit_keys:
+            return True  # our own helper that only ever returns a literal, whatever you pass it
         # Pure transforms of dev-controlled values stay dev-controlled. NOT open()/read(): file contents aren't ours.
         args = list(expr.args) + [kw.value for kw in expr.keywords]
         if not all(_is_lit_expr(a, env, depth + 1) for a in args):

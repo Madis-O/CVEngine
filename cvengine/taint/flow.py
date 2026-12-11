@@ -458,14 +458,21 @@ def _handle_container_mutation(call_node, env, return_summaries=None, lambdas=No
     base = _attr_key(call_node.func.value)
     if not base:
         return
-    _clear_const_subkeys(base, env)
     if attr == "set" and len(call_node.args) == 3:
         # configparser style set(section, option, value): remember per option, get() reads it back
         sec, opt = _const_slice_key(call_node.args[0]), _const_slice_key(call_node.args[1])
         if sec is not None and opt is not None:
             v_tr, v_kd = _expr_taint(call_node.args[2], env, return_summaries, lambdas, aliases)
             item_key = f"{base}[{(sec, opt)!r}]"
+            env.pop(f"__const__:{item_key}", None)
+            ok_c, cval = _eval_const_expr(call_node.args[2], env)
+            if ok_c and isinstance(cval, (int, float, bool, str)):
+                env[f"__const__:{item_key}"] = cval
             env[item_key] = (v_tr + [f"{base}.set({sec!r}, {opt!r}) (L{call_node.lineno})"], v_kd) if v_tr and v_kd else EXPLICIT_CLEAN
+        else:
+            _clear_const_subkeys(base, env)
+    else:
+        _clear_const_subkeys(base, env)
     if attr == "clear":
         env.pop(base, None)
         for k in [k for k in env if k.startswith(base + "[")]:
@@ -507,7 +514,7 @@ def _clear_const_subkeys(base, env):
 # Methods _handle_container_mutation either models or wipes facts for. Anything else on a name = escape.
 TRACKED_METHODS = {
     "append", "pop", "copy", "count", "index", "get", "keys", "items", "values",
-    "extend", "insert", "add", "update", "setdefault", "clear", "write", "writelines", "getvalue",
+    "extend", "insert", "add", "update", "setdefault", "set", "add_section", "clear", "write", "writelines", "getvalue",
 }
 
 
@@ -641,7 +648,7 @@ def _record_value_metadata(var_key, value_node, env, aliases=None):
     if _is_lxml_xxe_parser(value_node, aliases):
         env[f"__xxe_on__:{var_key}"] = True
     tail = ctor.rsplit(".", 1)[-1]
-    if tail and tail[0].isupper():
+    if tail and (tail[0].isupper() or ctor in env.get("__meta__:repo_classes", ())):
         env[f"__type__:{var_key}"] = ctor
 
 

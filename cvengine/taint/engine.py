@@ -9,6 +9,7 @@ from cvengine.taint.common import (
     SKIP_DIRS,
     _defusedxml_aliases,
     _file_meta,
+    _module_dotted,
     collect_import_aliases,
 )
 from cvengine.taint.sources import _is_entry_point_func, _is_web_route_func, _static_route, is_config_param_name
@@ -17,21 +18,32 @@ from cvengine.taint.sinks import _split_proven
 from cvengine.taint.walk import _walk_stmts
 from cvengine.taint.summaries import (
     _build_class_self_envs,
+    _collect_lit_return_funcs,
     _converge_summaries,
     _iter_functions,
     analyze_repo_call_sites,
 )
 
 
-def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summaries=None, safe_params=None):
+def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summaries=None, safe_params=None, lit_returns=None):
     findings = []
     safe_xml = _defusedxml_aliases(tree)
     aliases = collect_import_aliases(tree)
+    lit_meta = {}
+    if lit_returns:
+        # consts._lit_call_key needs to know where this file lives and what it imported
+        lit_keys, repo_classes = lit_returns
+        lit_meta = {
+            "__meta__:lit_keys": lit_keys, "__meta__:repo_classes": repo_classes,
+            "__meta__:lit_mod": _module_dotted(rel_path), "__meta__:lit_aliases": aliases,
+        }
 
     top_stmts = [s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
     if top_stmts:
+        top_env = dict(_file_meta(tree))
+        top_env.update(lit_meta)
         _walk_stmts(
-            top_stmts, dict(_file_meta(tree)), rel_path, lines, findings,
+            top_stmts, top_env, rel_path, lines, findings,
             sink_summaries, return_summaries, None, safe_xml,
             {}, None, False, aliases,
         )
@@ -58,6 +70,7 @@ def _analyze_tree_pass(tree, lines, rel_path, sink_summaries=None, return_summar
             env[arg.arg] = ([f"param '{arg.arg}' (L{node.lineno})"], ALL_KINDS)
         env.update(_escape_sets(node))
         env.update(_file_meta(tree))
+        env.update(lit_meta)
         env["__meta__:static_route"] = _static_route(node)
         _walk_stmts(
             node.body, env, rel_path, lines, findings,
@@ -83,7 +96,8 @@ def analyze_python_taint_tree(tree, lines, rel_path):
     parsed = [(rel_path, lines, tree)]
     safe_params, _ = analyze_repo_call_sites(parsed)
     sinks, rets = _converge_summaries(parsed)
-    real, _ = _split_proven(_analyze_tree_pass(tree, lines, rel_path, sinks, rets, safe_params))
+    lit_returns = _collect_lit_return_funcs(parsed)
+    real, _ = _split_proven(_analyze_tree_pass(tree, lines, rel_path, sinks, rets, safe_params, lit_returns))
     return _dedupe_findings(real)
 
 
@@ -120,12 +134,13 @@ def audit_python_taint(repo_path, py_ast_cache=None, include_vendored=False, wit
 
     safe_params, _ = analyze_repo_call_sites(parsed)
     sinks, rets = _converge_summaries(parsed)
+    lit_returns = _collect_lit_return_funcs(parsed)
 
     findings = []
     for rel_path, lines, tree in parsed:
         has_calls = any(isinstance(n, ast.Call) for n in ast.walk(tree))
         if has_calls:
-            findings.extend(_analyze_tree_pass(tree, lines, rel_path, sinks, rets, safe_params))
+            findings.extend(_analyze_tree_pass(tree, lines, rel_path, sinks, rets, safe_params, lit_returns))
 
     real, proven = _split_proven(findings)
     if with_proven:

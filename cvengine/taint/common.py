@@ -154,6 +154,14 @@ def collect_import_aliases(tree):
     return aliases
 
 
+def _module_dotted(rel_path):
+    # helpers/separate_request.py -> helpers.separate_request, pkg/__init__.py -> pkg. Windows slashes too.
+    parts = [p for p in os.path.splitext(rel_path.replace("\\", "/"))[0].split("/") if p and p != "."]
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
 def resolve_call_name(cname, aliases):
     if not cname or not aliases:
         return cname
