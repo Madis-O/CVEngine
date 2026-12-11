@@ -4,7 +4,33 @@
 
 Started as a small CLI tool for sysadmins and homelabbers to check installed packages against known CVEs. It grew into a full repository security auditor: secrets and entropy scanning, stealth/supply-chain and GitHub Actions checks, AI agent and MCP security auditing, cross-file Python and JS/TS taint tracing, web/API auth outlier detection, multi-language static analysis, Kubernetes and Terraform IaC checks, verified ReDoS, sandboxed crash hunting, git history archaeology, and reachability-tagged lockfile CVE lookups. Exports clean Markdown, JSON, SARIF 2.1.0, CycloneDX 1.5 SBOMs, and GHSA/CVE drafts ready for tickets or CI.
 
-Want raw terminal output instead of claims? Check **[PROOF.md](PROOF.md)** for unedited runs (OWASP crAPI, VAmPI, OWASP NodeGoat, Cambridge Trojan Source) and full OS test status.
+Want raw terminal output instead of claims? Check **[PROOF.md](PROOF.md)** for unedited runs (OWASP crAPI, VAmPI, OWASP NodeGoat, Cambridge Trojan Source) and **[benchmarks/README.md](benchmarks/README.md)** for full head-to-head benchmark tables and repro scripts.
+
+## Benchmarks (OWASP BenchmarkPython)
+
+Zero cherry-picking, same 556 unseen holdout cases, same scorer (`Youden's J = TPR - FPR`, official OWASP style) across all six tools. Every tool is run on the full repo and scored both `strict` (dropping each tool's own low/info notes) and `all` (everything counted). Table below shows each tool's best view on the unseen holdout:
+
+| Tool | Youden | Category avg | Full-repo time | TP / FN / FP / TN |
+|---|---|---|---|---|
+| **CVEngine 0.4.0** (strict) | **94.9%** | **90.0%** | 9.3s | 201 / 4 / 11 / 340 |
+| **CVEngine 0.4.0** (all) | 89.5% | 78.8% | 9.3s | 201 / 4 / 30 / 321 |
+| Bearer 2.1.3 | 39.8% | 17.0% | 7.0s | 84 / 121 / 4 / 347 |
+| Bandit 1.9.4 (all) | 37.3% | 17.2% | 3.2s | 98 / 107 / 37 / 314 |
+| Ruff 0.17.7 (`--select S`) | 34.5% | 23.1% | 0.1s | 90 / 115 / 33 / 318 |
+| Semgrep OSS 1.189.0 | 17.3% | 6.9% | 22.6s | 60 / 145 / 42 / 309 |
+| CodeQL 2.27.6 (`python-security-extended`) | 3.2% | 7.6% | 48.6s | 44 / 161 / 64 / 287 |
+
+Fair disclosure: CodeQL beat CVEngine on `cmdi` (66.7% vs 33.3%), CVEngine was tuned on the other half of this benchmark (`tune`) while the other five were not, only Semgrep's free OSS engine was tested (not Semgrep Pro), and one benchmark isn't the real world. Also passes 42/42 (100% recall, 0% FPR) on our built-in multi-engine corpus.
+
+**Where each tool actually shines (no spin):**
+- **CVEngine:** Best on this Python taint suite (100% on 8/14 categories: `hash`, `ldapi`, `redirect`, `securecookie`, `sqli`, `trustbound`, `weakrand`, `xpathi`) and all-in-one repo coverage (secrets, supply-chain/GHA, AI/MCP, verified ReDoS, OSV + EPSS/KEV lockfile reachability, sandboxed fuzzing) with zero external services. Weakest spot here: `cmdi` (33.3%).
+- **CodeQL:** Beat CVEngine on `cmdi` (66.7%), and outside this benchmark is still the gold standard for deep semantic taint across compiled languages (C/C++, Java, C#, Go, Swift) and custom graph queries.
+- **Bearer:** Lowest false-positive noise of all six tools (4 FPs across 351 safe holdout cases, 100% on `hash` and `weakrand`), and built specifically for PII/privacy data-flow mapping (GDPR/HIPAA).
+- **Ruff (`--select S`):** 0.1s Rust speed for instant IDE/pre-commit feedback, still hits 100% on `hash` and `sqli` with zero dataflow.
+- **Bandit:** Fast (3.2s), zero-config Python AST smell checker (100% `hash`, 78.3% `weakrand`, 62.5% `deserialization`).
+- **Semgrep OSS:** Fast custom YAML rules across 30+ languages (and Semgrep Pro adds cross-file taint that OSS does not include).
+
+Full 14-category breakdown, full 1,230-case numbers, pinned versions, and exact copy-paste commands to rerun it yourself: **[benchmarks/README.md](benchmarks/README.md)**.
 
 ## What it does
 
@@ -131,7 +157,7 @@ cvng audit <local-path-or-git-url>
 Runs 6 stages in one go:
 1. **Secrets & Entropy Scan:** Catches private keys (verifies actual PEM body so bare header strings in code don't spam you), AWS/GitHub/Slack/Stripe/Google/Anthropic/OpenAI/npm/PyPI tokens, JWTs, hardcoded creds, and unknown high-entropy secrets via Shannon entropy. Masks values and skips placeholders.
 2. **Stealth, Obfuscation, AI/MCP & Supply-Chain Scan:** Catches hidden stuff normal linters miss: Trojan Source BiDi chars, Unicode tag-character smuggling, zero-width & mixed-script homoglyphs, MCP tool poisoning (`mcp.json`, `.cursor/mcp.json`, `SKILL.md`, `CLAUDE.md`, `.cursorrules`, tool docstrings), unpinned `npx`/`uvx` MCP configs, malicious `setup.py`/`package.json` install hooks (follows referenced local scripts like `node compile.js`), two-punch behavioral exfiltration, GitHub Actions Pwn Requests, `artipacked` credential persistence, cache poisoning, known compromised actions (`tj-actions`/`reviewdog`), unpinned actions, `permissions: write-all`, `GITHUB_ENV`/`GITHUB_PATH` & `${{ github.event.* }}` shell injection, obfuscated payloads, and exfil webhooks.
-3. **Cross-File Python & JS/TS Taint / Dataflow Analysis:** Traces untrusted inputs across helper functions and files (2-hop call-graph summaries in Python and JS/TS, including Express/Fastify/Next.js App Router `await params` and ES6 destructured object params) into dangerous sinks (`open`/`fs.readFile`, `subprocess`/`exec`, `eval`, `pickle`/`yaml`/`torch.load`/`joblib.load`, SQL `.execute`/`.query`, `requests`/`fetch`, `render_template_string`/`ejs.render`, `redirect`, `Markup`, XML, `re.*`). Respects sanitizers (`os.path.basename`/`path.basename`, `commonpath`, `shlex.quote`, `int()`/`parseInt()`, `encodeURIComponent`, `html.escape`, `re.escape`) and prints the full `source -> var -> callee -> sink` trace.
+3. **Cross-File Python & JS/TS Taint / Dataflow Analysis:** Traces untrusted inputs across branches, loops, containers, class attributes, and helper calls across files (up to 8-hop interprocedural summaries in Python plus cross-file JS/TS, including Express/Fastify/Next.js App Router `await params` and ES6 destructured params) into dangerous sinks (`open`/`fs.readFile`, `subprocess`/`exec`, `eval`, `pickle`/`yaml`/`torch.load`/`joblib.load`, SQL `.execute`/`.query`, `requests`/`fetch`, `render_template_string`/`ejs.render`, `redirect`, `Markup`, XML/XPath, LDAP, session trust boundaries, `re.*`). Respects sanitizers (`os.path.basename`/`path.basename`, `commonpath`, `shlex.quote`, `int()`/`parseInt()`, `encodeURIComponent`, `html.escape`, `re.escape`, LDAP/XPath quote checks) and prints the full `source -> var -> callee -> sink` trace.
 4. **Multi-Language Static, Web/API, IaC & Verified ReDoS:** Audits Python (including ML/AI pickle RCE: `torch.load` without `weights_only=True`, `np.load(allow_pickle=True)`, `joblib`/`dill`/`cloudpickle`), JS/TS (Bearer-token SSRF leaks, client secret env leaks, Prototype Pollution, NoSQL `$where`, SSRF, Open Redirect, GraphQL misconfigs), route auth-consistency outliers across Express/Fastify/Next.js/FastAPI/Flask/Go/Laravel/Symfony, unauthenticated MCP servers & LLM-to-sink RCE, PHP, Go, C/C++, Java, Rust, Docker/Compose, Kubernetes YAML, and Terraform `.tf`. Flagged ReDoS regexes are timed in an isolated subprocess across growing input lengths to prove real backtracking instead of guessing.
 5. **Dynamic Crash Hunt:** Runs Hypothesis + stress seeds against Python targets inside the sandbox.
 6. **Dependency CVE & Reachability Check:** Recursively scans all supported lockfiles/manifests in the repo, queries OSV.dev, and tags hits `[DIRECT: file:line]` when imported in your app code vs `[TRANSITIVE]` when buried in transitive deps.
@@ -192,7 +218,7 @@ One file per job inside `cvengine/`:
 | `cvengine/secrets_scan.py` | Hardcoded secret, verified PEM key, AI/registry token, and Shannon entropy scanner |
 | `cvengine/stealth.py` | Trojan Source, homoglyph, supply-chain hook, behavioral exfil, and GitHub Actions (Zizmor) scanner |
 | `cvengine/ai_audit.py` | AI Agent & MCP auditor (tool poisoning, unpinned MCP servers, unauth network MCP, tool RCE, LLM-to-sink) |
-| `cvengine/taint.py` | Cross-function & cross-file Python AST taint/dataflow engine |
+| `cvengine/taint/` | Cross-function & cross-file Python AST taint/dataflow package (sources, CFG, containers, guards, sinks, summaries) |
 | `cvengine/js_taint.py` | Cross-file JS/TS dataflow taint engine with ES6 destructuring & sanitizer awareness |
 | `cvengine/web_audit.py` | Route auth-outlier detection (Express/Next.js/FastAPI/Go/PHP), Bearer SSRF token leaks, JWT, CORS, uploads, GraphQL |
 | `cvengine/iac_audit.py` | Kubernetes YAML & Terraform `.tf` security misconfiguration auditor |
@@ -208,7 +234,8 @@ One file per job inside `cvengine/`:
 | `cvengine/display.py` | WCAG-contrast `dark`/`light`/`mono` themes, `NO_COLOR`, path escaping, Gothic Crimson/Steel palette, and `[CRIT]` tags |
 | `cvengine/report.py` | All terminal progress and report formatting |
 | `install.py` | Zero-dependency isolated installer (`~/.cvengine`) with automatic User `PATH` setup for macOS, Linux, and Windows |
-| `tests/test_engine.py` | Automated test suite (`unittest`, 57 tests across Linux, macOS, and Windows in CI) |
+| `benchmarks/` | Ground-truth 42-case corpus, OWASP BenchmarkPython runner (`tune`/`holdout`), and 6-tool head-to-head comparator |
+| `tests/test_engine.py` | Automated test suite (`unittest`, 83 tests across Linux, macOS, and Windows in CI) |
 
 ## Running Tests
 
