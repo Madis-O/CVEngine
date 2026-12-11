@@ -54,7 +54,10 @@ def audit_report(result, exported_path=None, advisory_path=None, sarif_path=None
 
     if total == 0:
         print()
-        clean()
+        if (result.get("taint") or {}).get("limited"):
+            print("Nothing found, but most of this repo's code only got static rules. See Notes.")
+        else:
+            clean()
     else:
         if secrets:
             print()

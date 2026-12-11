@@ -55,7 +55,7 @@ def _audit_deps(repo_path):
         return {"scanned": 0, "findings": [], "note": "no dependency manifest found"}
 
     if not packages:
-        return {"scanned": 0, "findings": [], "note": f"{len(skipped)} unpinned packages skipped"}
+        return {"scanned": 0, "findings": [], "note": _skipped_note(skipped) if skipped else "no pinned packages found"}
 
     components = [{"name": n, "version": v, "ecosystem": e} for n, v, e in packages]
     try:
@@ -94,8 +94,43 @@ def _audit_deps(repo_path):
             row["epss_percentile"] = info["epss_percentile"]
             row["kev"] = info["kev"]
     vulns_out.sort(key=lambda row: (0 if row.get("kev") else 1, -row["score"], -(row.get("epss") or 0.0)))
-    note = f"{failed} lookups failed" if failed else ""
-    return {"scanned": len(packages) - failed, "findings": vulns_out, "components": components, "note": note}
+    notes = [f"{failed} lookups failed"] if failed else []
+    if skipped:
+        notes.append(_skipped_note(skipped))  # never hide these just because some other deps were pinned
+    return {"scanned": len(packages) - failed, "findings": vulns_out, "components": components, "note": "; ".join(notes)}
+
+
+# Languages that only get static regex rules, no deep dataflow (taint covers Python and JS/TS)
+STATIC_ONLY_LANGS = {
+    ".java": "Java", ".kt": "Kotlin", ".scala": "Scala", ".go": "Go", ".php": "PHP", ".rb": "Ruby",
+    ".rs": "Rust", ".c": "C", ".h": "C", ".cc": "C++", ".cpp": "C++", ".hpp": "C++", ".cs": "C#", ".swift": "Swift",
+}
+
+
+def _coverage_note(file_cache, taint_files):
+    """Say so when most of the code never got deep dataflow, so a quiet report doesn't read as 'safe'."""
+    counts = {}
+    for _rel, ext, _text in file_cache:
+        lang = STATIC_ONLY_LANGS.get(ext)
+        if lang:
+            counts[lang] = counts.get(lang, 0) + 1
+    other = sum(counts.values())
+    if not other or other <= taint_files:
+        return ""
+    langs = ", ".join(f"{n} {lang}" for lang, n in sorted(counts.items(), key=lambda kv: -kv[1])[:3])
+    return (
+        f"taint: {taint_files} Python/JS files, but {langs} files got static rules only "
+        "(deep dataflow covers Python & JS/TS). A quiet report here is not a clean bill of health"
+    )
+
+
+def _skipped_note(skipped):
+    """'12 deps not checked (no pinned version): 9 property not defined..., 3 Maven version range'"""
+    reasons = {}
+    for item in skipped:
+        reasons[item.reason] = reasons.get(item.reason, 0) + 1
+    top = ", ".join(f"{n} {r}" for r, n in sorted(reasons.items(), key=lambda kv: -kv[1])[:3])
+    return f"{len(skipped)} deps not checked (no pinned version): {top}"
 
 
 def _repo_meta(repo_path):
@@ -364,6 +399,9 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
                 hist_secrets, hist_stealth = [], []
 
         taint_files = py_taint_files + js_taint_files
+        coverage_note = _coverage_note(file_cache, taint_files)
+        if coverage_note:
+            extra_notes.append(coverage_note)
         taint_findings = py_taint_findings + js_taint_findings
         taint_findings.sort(key=lambda f: (-f.score, f.file, f.line))
 
@@ -464,7 +502,7 @@ def audit_repo(source, max_examples=50, check_deps=True, on_status=None, allow_u
             "notes": extra_notes,
             "secrets": {"scanned": secret_files, "findings": secrets},
             "stealth": {"scanned": stealth_files, "findings": stealth_findings},
-            "taint": {"scanned": taint_files, "findings": taint_findings},
+            "taint": {"scanned": taint_files, "findings": taint_findings, "limited": bool(coverage_note)},
             "static": {"scanned": static_files, "findings": static_findings},
             "hunt": {
                 "tested": hunt_tested,

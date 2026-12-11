@@ -236,6 +236,78 @@ class TestStaticSecretsProjectAndSarif(unittest.TestCase):
             self.assertIn(("org.apache.logging.log4j:log4j-core", "2.14.1", "Maven"), pkgs)
             self.assertEqual(skipped, [])
 
+    def test_maven_properties_parents_and_dependency_management(self):
+        # ${props}, parent POM props, dependencyManagement and project.version all resolve. Remote parents,
+        # undefined props, ranges and decoy parents stay skipped with a reason, never silently dropped.
+        ns = 'xmlns="http://maven.apache.org/POM/4.0.0"'
+        parent = (
+            f"<project {ns}><groupId>org.acme</groupId><artifactId>acme-parent</artifactId><version>3.1.0</version>"
+            "<properties><jetty.version>9.4.40.v20210413</jetty.version><log4j.major>2</log4j.major>"
+            "<log4j.version>${log4j.major}.14.1</log4j.version></properties>"
+            "<dependencyManagement><dependencies><dependency>"
+            "<groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-databind</artifactId>"
+            "<version>2.9.10</version></dependency></dependencies></dependencyManagement>"
+            "<modules><module>core</module></modules></project>"
+        )
+        child = (
+            f"<project {ns}><parent><groupId>org.acme</groupId><artifactId>acme-parent</artifactId>"
+            "<version>3.1.0</version></parent><artifactId>acme-core</artifactId>"
+            "<properties><jetty.version>9.4.41.v20210516</jetty.version></properties><dependencies>"
+            "<dependency><groupId>org.eclipse.jetty</groupId><artifactId>jetty-server</artifactId>"
+            "<version>${jetty.version}</version></dependency>"
+            "<dependency><groupId>org.apache.logging.log4j</groupId><artifactId>log4j-core</artifactId>"
+            "<version>${log4j.version}</version></dependency>"
+            "<dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-databind</artifactId></dependency>"
+            "<dependency><groupId>org.acme</groupId><artifactId>acme-api</artifactId><version>${project.version}</version></dependency>"
+            "<dependency><groupId>x</groupId><artifactId>undefined-prop</artifactId><version>${nope.version}</version></dependency>"
+            "<dependency><groupId>x</groupId><artifactId>ranged</artifactId><version>[1.0,2.0)</version></dependency>"
+            "</dependencies></project>"
+        )
+        remote = (
+            f"<project {ns}><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId>"
+            "<version>3.2.0</version><relativePath/></parent><artifactId>svc</artifactId><dependencies>"
+            "<dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>"
+            "</dependencies></project>"
+        )
+        decoy = (  # a ../pom.xml that ISN'T the declared parent must not lend it properties
+            f"<project {ns}><parent><groupId>org.other</groupId><artifactId>other-parent</artifactId><version>1</version></parent>"
+            "<artifactId>lost</artifactId><dependencies><dependency><groupId>org.eclipse.jetty</groupId>"
+            "<artifactId>jetty-http</artifactId><version>${jetty.version}</version></dependency></dependencies></project>"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel, body in (("pom.xml", parent), ("core/pom.xml", child), ("svc/pom.xml", remote), ("lost/pom.xml", decoy)):
+                os.makedirs(os.path.dirname(os.path.join(tmp, rel)) or tmp, exist_ok=True)
+                with open(os.path.join(tmp, rel), "w", encoding="utf-8") as h:
+                    h.write(body)
+            pkgs, skipped = read_project(tmp)
+        self.assertIn(("org.eclipse.jetty:jetty-server", "9.4.41.v20210516", "Maven"), pkgs)  # child overrides parent
+        self.assertIn(("org.apache.logging.log4j:log4j-core", "2.14.1", "Maven"), pkgs)  # nested ${} chain
+        self.assertIn(("com.fasterxml.jackson.core:jackson-databind", "2.9.10", "Maven"), pkgs)  # from dependencyManagement
+        self.assertIn(("org.acme:acme-api", "3.1.0", "Maven"), pkgs)  # project.version via parent
+        reasons = {u.name: u.reason for u in skipped}
+        self.assertIn("property not defined", reasons["x:undefined-prop"])
+        self.assertIn("range", reasons["x:ranged"])
+        self.assertIn("parent POM or BOM", reasons["org.springframework.boot:spring-boot-starter-web"])
+        self.assertIn("org.eclipse.jetty:jetty-http", reasons)  # decoy parent didn't leak jetty.version
+        self.assertFalse(any(name.startswith("org.eclipse.jetty:jetty-http") for name, _v, _e in pkgs))
+
+    def test_audit_notes_skipped_deps_and_static_only_languages(self):
+        # Skipped deps show even when other deps are pinned, and a Java-only repo doesn't read as "all clean"
+        from cvengine.audit import _coverage_note, _skipped_note
+        from cvengine.project import Unpinned
+        note = _skipped_note([Unpinned("a:b", "${x}", "property not defined in this POM or its parents")] * 3)
+        self.assertTrue(note.startswith("3 deps not checked"), note)
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src"))
+            for i in range(3):
+                with open(os.path.join(tmp, "src", f"A{i}.java"), "w", encoding="utf-8") as h:
+                    h.write(f"class A{i} {{ void f() {{ int x = {i}; }} }}\n")
+            res = audit_repo(tmp, check_deps=False)
+        self.assertTrue(res["taint"]["limited"])
+        self.assertTrue(any("3 Java files got static rules only" in n for n in res["notes"]), res["notes"])
+        cache = [("app.py", ".py", "")] * 5 + [("Main.java", ".java", "")]
+        self.assertEqual(_coverage_note(cache, 5), "")  # mostly Python: deep coverage, no warning
+
     def test_php_java_rust_docker_static_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
             with open(os.path.join(tmp, "index.php"), "w", encoding="utf-8") as h:

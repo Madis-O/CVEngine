@@ -409,7 +409,12 @@ def read_gemfile_lock(path):
     return packages, []
 
 
-def read_pom_xml(path):
+POM_PROP = re.compile(r"\$\{([^}]+)\}")
+POM_MAX_PARENTS = 10  # parent chain depth we follow on disk
+
+
+def _load_pom(path):
+    """Parse one pom.xml safely. Returns (root, ns) or raises DiscoverError."""
     try:
         with open(path, encoding="utf-8-sig", errors="replace") as handle:
             raw = handle.read(2 * 1024 * 1024)
@@ -422,23 +427,113 @@ def read_pom_xml(path):
         root = ET.fromstring(raw)  # cvengine: ignore[xxe-xml]
     except ET.ParseError:
         raise DiscoverError("folder", f"couldn't parse {path}")
-    ns = ""
-    if root.tag.startswith("{"):
-        ns = root.tag.split("}")[0] + "}"
+    ns = root.tag.split("}")[0] + "}" if root.tag.startswith("{") else ""
+    return root, ns
+
+
+def _pom_text(node, ns, tag):
+    el = node.find(f"{ns}{tag}") if node is not None else None
+    return (el.text or "").strip() if el is not None and el.text else ""
+
+
+def _pom_chain(path):
+    """This pom plus the parents we can find on disk, child first. A parent only counts if its
+    groupId:artifactId matches what the child declares (relativePath defaults to ../pom.xml)."""
+    chain, seen = [], set()
+    cur = os.path.realpath(path)
+    while cur and cur not in seen and len(chain) <= POM_MAX_PARENTS:
+        seen.add(cur)
+        try:
+            root, ns = _load_pom(cur)
+        except DiscoverError:
+            if not chain:
+                raise
+            break
+        chain.append((root, ns))
+        parent = root.find(f"{ns}parent")
+        if parent is None:
+            break
+        rel = parent.find(f"{ns}relativePath")
+        if rel is not None and not (rel.text or "").strip():
+            break  # <relativePath/>: parent comes from a repository, not this tree
+        rel_path = (rel.text or "").strip() if rel is not None else "../pom.xml"
+        nxt = os.path.normpath(os.path.join(os.path.dirname(cur), rel_path))
+        if os.path.isdir(nxt):
+            nxt = os.path.join(nxt, "pom.xml")
+        if not os.path.isfile(nxt):
+            break
+        try:
+            proot, pns = _load_pom(nxt)
+        except DiscoverError:
+            break
+        want = (_pom_text(parent, ns, "groupId"), _pom_text(parent, ns, "artifactId"))
+        have = (_pom_text(proot, pns, "groupId") or _pom_text(proot.find(f"{pns}parent"), pns, "groupId"),
+                _pom_text(proot, pns, "artifactId"))
+        if want != have:
+            break  # some other pom sits there, not our parent
+        cur = os.path.realpath(nxt)
+    return chain
+
+
+def _pom_context(chain):
+    """Merged properties and dependencyManagement versions, child wins over parent."""
+    props, mgmt = {}, {}
+    for root, ns in reversed(chain):  # root-most parent first, child overrides
+        parent = root.find(f"{ns}parent")
+        pver = _pom_text(parent, ns, "version")
+        version = _pom_text(root, ns, "version") or pver
+        group = _pom_text(root, ns, "groupId") or _pom_text(parent, ns, "groupId")
+        for key, val in (("project.version", version), ("version", version), ("pom.version", version),
+                         ("project.groupId", group), ("project.artifactId", _pom_text(root, ns, "artifactId")),
+                         ("project.parent.version", pver), ("parent.version", pver)):
+            if val:
+                props[key] = val
+        block = root.find(f"{ns}properties")
+        if block is not None:
+            for el in block:
+                if isinstance(el.tag, str) and el.text and el.text.strip():
+                    props[el.tag.split("}")[-1]] = el.text.strip()
+        dm = root.find(f"{ns}dependencyManagement")
+        if dm is not None:
+            for dep in dm.findall(f".//{ns}dependency"):
+                g, a, v = _pom_text(dep, ns, "groupId"), _pom_text(dep, ns, "artifactId"), _pom_text(dep, ns, "version")
+                if g and a and v:
+                    mgmt[(g, a)] = v
+    return props, mgmt
+
+
+def _pom_resolve(value, props):
+    # ${a} -> value, nested ${${x}.version} style chains get a few rounds, then we give up
+    for _ in range(5):
+        if "${" not in value:
+            return value
+        value = POM_PROP.sub(lambda m: props.get(m.group(1).strip(), m.group(0)), value)
+    return value
+
+
+def read_pom_xml(path):
+    chain = _pom_chain(path)
+    root, ns = chain[0]
+    props, mgmt = _pom_context(chain)
     packages = []
     skipped = []
     for dep in root.findall(f".//{ns}dependency"):
-        g = dep.find(f"{ns}groupId")
-        a = dep.find(f"{ns}artifactId")
-        v = dep.find(f"{ns}version")
-        if g is None or a is None or not g.text or not a.text:
+        g = _pom_resolve(_pom_text(dep, ns, "groupId"), props)
+        a = _pom_resolve(_pom_text(dep, ns, "artifactId"), props)
+        if not g or not a or "${" in g or "${" in a:
             continue
-        coord = f"{g.text.strip()}:{a.text.strip()}"
-        ver = (v.text or "").strip() if v is not None else ""
-        if ver and not ver.startswith("${"):
+        coord = f"{g}:{a}"
+        raw = _pom_text(dep, ns, "version") or mgmt.get((g, a), "") or mgmt.get(
+            (_pom_text(dep, ns, "groupId"), _pom_text(dep, ns, "artifactId")), "")
+        ver = _pom_resolve(raw, props)
+        if ver and "${" not in ver and not ver.startswith(("[", "(")):
             packages.append((coord, ver, "Maven"))
+        elif not raw:
+            skipped.append(Unpinned(coord, "inherited", "version comes from a parent POM or BOM not in this repo"))
+        elif "${" in ver:
+            skipped.append(Unpinned(coord, raw, "property not defined in this POM or its parents"))
         else:
-            skipped.append(Unpinned(coord, ver or "inherited", "version uses property or parent POM"))
+            skipped.append(Unpinned(coord, ver, "Maven version range"))
     return packages, skipped
 
 
