@@ -2,7 +2,7 @@
 # Works out what a value is when it never touched user input, so safe sinks stay quiet.
 import ast
 
-from cvengine.taint.common import ALL_NAMES, CONFIG_BASE_NAMES, _attr_key, _call_name, _const_slice_key
+from cvengine.taint.common import ALL_NAMES, CONFIG_BASE_NAMES, _attr_key, _call_name, _const_slice_key, _fact_trusted
 from cvengine.taint.sources import is_config_param_name
 
 
@@ -16,7 +16,7 @@ def _eval_const_expr(expr, env, depth=0):
         return False, None
     if isinstance(expr, ast.Name):
         ck = f"__const__:{expr.id}"
-        if env and ck in env:
+        if env and ck in env and _fact_trusted(expr.id, env):
             return True, env[ck]
         return False, None
     if isinstance(expr, ast.IfExp):
@@ -183,11 +183,14 @@ def _has_lit_head(expr, env):
         if not expr.values:
             return False
         first = expr.values[0]
-        return _has_lit_head(first.value if isinstance(first, ast.FormattedValue) else first, env)
+        if isinstance(first, ast.FormattedValue):
+            # f"{'ls':{spec}}" lets spec pad the program name with any fill char
+            return _has_lit_head(first.value, env) and (first.format_spec is None or _is_lit_expr(first.format_spec, env))
+        return _has_lit_head(first, env)
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
         return bool(expr.value.strip())
     if isinstance(expr, ast.Name):
-        return bool(env.get(f"__head__:{expr.id}") or env.get(f"__lit__:{expr.id}"))
+        return _fact_trusted(expr.id, env) and bool(env.get(f"__head__:{expr.id}") or env.get(f"__lit__:{expr.id}"))
     if (
         isinstance(expr, ast.Call)
         and isinstance(expr.func, ast.Attribute)
@@ -208,7 +211,7 @@ def _is_lit_expr(expr, env, depth=0):
     if ok:
         return True
     if isinstance(expr, ast.Name):
-        return bool(env.get(f"__lit__:{expr.id}"))
+        return _fact_trusted(expr.id, env) and bool(env.get(f"__lit__:{expr.id}"))
     if (
         isinstance(expr, ast.Attribute)
         and expr.attr == "path"
@@ -221,7 +224,12 @@ def _is_lit_expr(expr, env, depth=0):
         return _is_lit_expr(expr.value, env, depth + 1) and _is_lit_expr(expr.slice, env, depth + 1)
     if isinstance(expr, ast.JoinedStr):
         return all(
-            isinstance(v, ast.Constant) or (isinstance(v, ast.FormattedValue) and _is_lit_expr(v.value, env, depth + 1))
+            isinstance(v, ast.Constant)
+            or (
+                isinstance(v, ast.FormattedValue)
+                and _is_lit_expr(v.value, env, depth + 1)
+                and (v.format_spec is None or _is_lit_expr(v.format_spec, env, depth + 1))
+            )
             for v in expr.values
         )
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
@@ -332,7 +340,11 @@ def is_safe_const_expr(expr, local_consts, mod_consts):
     if isinstance(expr, ast.JoinedStr):
         return all(
             isinstance(v, ast.Constant)
-            or (isinstance(v, ast.FormattedValue) and is_safe_const_expr(v.value, local_consts, mod_consts))
+            or (
+                isinstance(v, ast.FormattedValue)
+                and is_safe_const_expr(v.value, local_consts, mod_consts)
+                and (v.format_spec is None or is_safe_const_expr(v.format_spec, local_consts, mod_consts))
+            )
             for v in expr.values
         )
     if isinstance(expr, ast.BinOp):

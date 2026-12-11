@@ -278,16 +278,23 @@ def _file_meta(tree):
     return tree._cvengine_meta
 
 
+def _fact_trusted(name, env):
+    """Facts (const, literal, safe, validated) about a name a nested def / global / nonlocal can rewrite are stale.
+    Copying it (c = w) must not launder them onto a fresh name either, so every fact read goes through here."""
+    return name not in env.get("__meta__:scope_escaped", ())
+
+
 def _is_lxml_xxe_parser(call, aliases=None):
-    """lxml.etree.XMLParser(resolve_entities=True), the explicit way to turn XXE on in lxml."""
+    """An lxml XMLParser that resolves entities. Before lxml 5 that's the default, so anything but an
+    explicit resolve_entities=False / 'internal' counts."""
     if not isinstance(call, ast.Call):
         return False
     raw = _call_name(call) or ""
     name = resolve_call_name(raw, aliases) if aliases else raw
-    if name not in ("lxml.etree.XMLParser", "etree.XMLParser", "XMLParser"):
-        return False
+    if name != "lxml.etree.XMLParser":
+        return False  # bare XMLParser is often the stdlib one (expat, no external entities), only trust the import
     kw = _kwarg(call, "resolve_entities")
-    return isinstance(kw, ast.Constant) and kw.value is True
+    return not (isinstance(kw, ast.Constant) and kw.value in (False, "internal"))
 
 
 # A value with every ' (or ") swapped out can't break out of '...' (or "..."), and nowhere else.

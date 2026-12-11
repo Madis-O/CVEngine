@@ -2,7 +2,7 @@
 # What makes tainted input safe: escapers, casts, allowlist checks, early-return guards.
 import ast
 
-from cvengine.taint.common import XPATH_QUOTE_MARK, _attr_key, _call_name
+from cvengine.taint.common import XPATH_QUOTE_MARK, _attr_key, _call_name, _fact_trusted
 from cvengine.taint.consts import _is_lit_expr
 
 
@@ -161,7 +161,12 @@ def _proof_pieces(arg):
     if isinstance(arg, ast.JoinedStr):
         out = []
         for v in arg.values:
-            out += _proof_pieces(v.value) if isinstance(v, ast.FormattedValue) else [v]
+            if isinstance(v, ast.FormattedValue):
+                out += _proof_pieces(v.value)
+                if v.format_spec is not None:
+                    out += _proof_pieces(v.format_spec)  # f"{x:{spec}}", spec is input too
+            else:
+                out.append(v)
         return out
     if isinstance(arg, ast.Tuple):
         return [p for e in arg.elts for p in _proof_pieces(e)]
@@ -175,6 +180,8 @@ def _piece_proven(piece, kind, env, whole):
     if _is_lit_expr(piece, env):
         return True
     if isinstance(piece, ast.Name):
+        if not _fact_trusted(piece.id, env):
+            return False
         valid = env.get(f"__valid__:{piece.id}", ())
         if kind == "code" and "qlit" in valid:
             return whole  # 'x' only evals to a string as the WHOLE arg, f'f{x}' is an f-string

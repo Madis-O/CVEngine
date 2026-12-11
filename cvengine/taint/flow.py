@@ -172,6 +172,9 @@ def _expr_taint(expr, env, return_summaries=None, lambdas=None, aliases=None):
         return _merge_taint([
             _seat_xpath_quote(_expr_taint(v.value, env, return_summaries, lambdas, aliases), vals, i)
             for i, v in enumerate(vals) if isinstance(v, ast.FormattedValue)
+        ] + [
+            _expr_taint(v.format_spec, env, return_summaries, lambdas, aliases)  # f"{x:{spec}}"
+            for v in vals if isinstance(v, ast.FormattedValue) and v.format_spec is not None
         ])
 
     if isinstance(expr, ast.BinOp):
