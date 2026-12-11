@@ -356,6 +356,21 @@ def _file_meta(tree):
                 if isinstance(t, ast.Name):
                     (consts.add if lit and t.id not in seen else consts.discard)(t.id)
                     seen.add(t.id)
+    if consts:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and node.id in consts:
+                if not any(node is t for st in tree.body if isinstance(st, (ast.Assign, ast.AnnAssign))
+                           for t in (st.targets if isinstance(st, ast.Assign) else [st.target])):
+                    consts.discard(node.id)  # rebound somewhere (local shadow, loop var, global x; x = ...)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                consts.difference_update(node.names)
+            elif isinstance(node, ast.arg) and node.arg in consts:
+                consts.discard(node.arg)  # def view(ALLOWED): the caller picks it
+            elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                consts.discard(_attr_key(node.value) or "")
+            elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in consts:
+                if node.attr in MUTATING_METHODS:
+                    consts.discard(node.value.id)  # ALLOWED.append(user) / .add / .update ...
     tree._cvengine_meta = {
         "__meta__:ldap": uses_ldap, "__meta__:import_heads": frozenset(heads), "__meta__:typed_routes": typed_routes,
         "__meta__:django": django, "__meta__:app_typed": app_typed, "__meta__:const_collections": frozenset(consts),
@@ -363,6 +378,10 @@ def _file_meta(tree):
     return tree._cvengine_meta
 
 
+MUTATING_METHODS = {
+    "append", "extend", "insert", "add", "update", "setdefault", "pop", "remove", "discard", "clear",
+    "__setitem__", "__iadd__", "__ior__", "symmetric_difference_update", "intersection_update", "difference_update",
+}
 TYPED_APP_CTORS = {"FastAPI", "APIRouter", "Starlette", "Router"}  # validate handler annotations, JSON by default
 UNTYPED_APP_CTORS = {"Flask", "Blueprint", "Quart"}
 

@@ -173,7 +173,9 @@ KEEP_ONLY_CLASS = re.compile(r"^\[\^(?:A-Z|a-z|0-9|\\w|\\d|_|-|\.)+\][+*]?$")
 def _keep_only_charset(call, name):
     """Kinds a keep-only re.sub strips: the same ones isalnum() rules out. A dot keeps path (.. still works).
     A denylist like [;&|] doesn't count, it always misses something."""
-    if name != "re.sub" or len(call.args) < 3:
+    if name != "re.sub" or len(call.args) != 3:
+        return frozenset()  # 4th positional is count: count=1 strips the first bad char and keeps the rest
+    if any(kw.arg == "count" and not (isinstance(kw.value, ast.Constant) and kw.value.value == 0) for kw in call.keywords):
         return frozenset()
     pat, repl = call.args[0], call.args[1]
     if not (isinstance(pat, ast.Constant) and isinstance(pat.value, str) and KEEP_ONLY_CLASS.match(pat.value)):
@@ -255,31 +257,59 @@ def _apply_validated(env, cleared):
                 env[var] = (t, (k - kinds) | marks)
 
 
-def _guarded_url_vars(test_node, env):
-    """Identify URL variables validated via parsed.netloc / parsed.hostname allowlist checks."""
-    names = set()
-    for cmp in ast.walk(test_node):
-        # urlparse(u).hostname not in ALLOWED: has to be a real comparison. Bare `if urlparse(u).netloc:` isn't
-        # an allowlist (\/evil.com and https:evil.com have no netloc and still leave the site).
-        if isinstance(cmp, ast.Compare) and any(isinstance(o, (ast.In, ast.NotIn, ast.Eq, ast.NotEq)) for o in cmp.ops):
-            for side in [cmp.left] + cmp.comparators:
-                if (
-                    isinstance(side, ast.Attribute) and side.attr in ("netloc", "hostname")
-                    and isinstance(side.value, ast.Call) and side.value.args
-                    and _call_name(side.value).rsplit(".", 1)[-1] in ("urlparse", "urlsplit")
-                ):
-                    src = _attr_key(side.value.args[0])
-                    if src:
-                        names.add(src)
-    for node in ast.walk(test_node):
-        if isinstance(node, ast.Attribute) and node.attr in ("netloc", "hostname", "host"):
-            base = _attr_key(node.value)
-            if base:
-                names.add(base)
-                src = env.get(f"__url_src__:{base}")
-                if src:
-                    names.add(src)
-    return names
+def _host_side(node, env):
+    """URL var a parsed host belongs to: urlparse(u).hostname -> u, parsed.netloc -> parsed and its source."""
+    if not (isinstance(node, ast.Attribute) and node.attr in ("netloc", "hostname")):
+        return set()
+    if isinstance(node.value, ast.Call) and node.value.args and _call_name(node.value).rsplit(".", 1)[-1] in ("urlparse", "urlsplit"):
+        src = _attr_key(node.value.args[0])
+        return {src} if src else set()
+    base = _attr_key(node.value)
+    if not base:
+        return set()
+    src = env.get(f"__url_src__:{base}")
+    return {base, src} if src else {base}
+
+
+def _trusted_side(node, env):
+    # what the host gets compared to has to be ours: a literal, a literal set, or a name holding no user input
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(isinstance(e, ast.Constant) for e in node.elts)
+    key = _attr_key(node)
+    return bool(key) and (env.get(key) or (None,))[0] is None
+
+
+def _guarded_url_vars(test_node, env, truth=True):
+    """URL vars whose host is pinned to an allowlist when `test_node` is `truth`.
+    Polarity matters: `host in ALLOWED` / `host == "api.x"` pins it on the true side, `not in` / `!=` on the
+    false side. `if host == "169.254.169.254": return` is a DENYlist, the false side is anything else."""
+    if isinstance(test_node, ast.UnaryOp) and isinstance(test_node.op, ast.Not):
+        return _guarded_url_vars(test_node.operand, env, not truth)
+    if isinstance(test_node, ast.BoolOp):
+        if isinstance(test_node.op, ast.And) == truth:  # and-true / or-false: every part holds
+            out = set()
+            for v in test_node.values:
+                out |= _guarded_url_vars(v, env, truth)
+            return out
+        return set()
+    if not (isinstance(test_node, ast.Compare) and len(test_node.ops) == 1):
+        return set()
+    op, left, right = test_node.ops[0], test_node.left, test_node.comparators[0]
+    if isinstance(op, (ast.In, ast.Eq)):
+        pinned = truth
+    elif isinstance(op, (ast.NotIn, ast.NotEq)):
+        pinned = not truth
+    else:
+        return set()
+    if not pinned:
+        return set()
+    if _host_side(left, env) and _trusted_side(right, env):
+        return _host_side(left, env)
+    if isinstance(op, ast.Eq) and _host_side(right, env) and _trusted_side(left, env):
+        return _host_side(right, env)
+    return set()
 
 
 def _forget_facts(env, var_key):

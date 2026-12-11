@@ -195,7 +195,8 @@ def _walk_stmts(
                     )
                 continue
             guarded = _guarded_path_vars(stmt.test)
-            guarded_urls = _guarded_url_vars(stmt.test, env)
+            guarded_urls = _guarded_url_vars(stmt.test, env, True)
+            guarded_urls_else = _guarded_url_vars(stmt.test, env, False)
             body_exits = _block_exits(stmt.body)
             else_exits = _block_exits(stmt.orelse) if stmt.orelse else False
 
@@ -207,7 +208,7 @@ def _walk_stmts(
                     if var in body_env:
                         t, k = body_env[var]
                         body_env[var] = (t, k - {"path"})
-            if guarded_urls and not body_exits:
+            if guarded_urls:
                 for var in guarded_urls:
                     if var in body_env:
                         t, k = body_env[var]
@@ -226,8 +227,8 @@ def _walk_stmts(
                     if var in else_env:
                         t, k = else_env[var]
                         else_env[var] = (t, k - {"path"})
-            if guarded_urls and body_exits:
-                for var in guarded_urls:
+            if guarded_urls_else:
+                for var in guarded_urls_else:
                     if var in else_env:
                         t, k = else_env[var]
                         else_env[var] = (t, k - {"redirect", "ssrf"})

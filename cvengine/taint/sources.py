@@ -156,6 +156,12 @@ def _call_name_of(node):
     return node.attr if isinstance(node, ast.Attribute) else ""
 
 
+def _renders_markup(ctype):
+    # text/html, image/svg+xml, text/xml, application/xhtml+xml: the browser runs <script> in all of them
+    c = ctype.lower()
+    return "html" in c or "xml" in c or "svg" in c
+
+
 def _xss_return_body(expr, kind, aliases=None):
     """The part of a route's return value that lands in the page as HTML, or None when nothing can.
     Dicts, jsonify, JSON/plain-text responses and files don't render. Response/HttpResponse/make_response do,
@@ -168,7 +174,7 @@ def _xss_return_body(expr, kind, aliases=None):
             return None
         if tail in HTML_CAPABLE_RESPONSES:
             ctype = _kwarg(expr, "mimetype") or _kwarg(expr, "media_type") or _kwarg(expr, "content_type")
-            if isinstance(ctype, ast.Constant) and isinstance(ctype.value, str) and "html" not in ctype.value.lower():
+            if isinstance(ctype, ast.Constant) and isinstance(ctype.value, str) and not _renders_markup(ctype.value):
                 return None
             return expr.args[0] if expr.args else (_kwarg(expr, "content") or _kwarg(expr, "response"))
     if kind in ("json", "django"):
@@ -180,7 +186,7 @@ def _xss_return_body(expr, kind, aliases=None):
             for k, v in zip(h.keys, h.values):
                 if (
                     isinstance(k, ast.Constant) and str(k.value).lower() == "content-type"
-                    and isinstance(v, ast.Constant) and isinstance(v.value, str) and "html" not in v.value.lower()
+                    and isinstance(v, ast.Constant) and isinstance(v.value, str) and not _renders_markup(v.value)
                 ):
                     return None
         return expr.elts[0]

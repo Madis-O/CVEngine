@@ -435,7 +435,14 @@ def _func_proven_kinds(func):
     no matter what you pass in. Not 'no taint seen': a helper returning clean(x) + db_row() proves nothing."""
     if isinstance(func, ast.AsyncFunctionDef) or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(func)):
         return frozenset()
-    rets = [n for n in ast.walk(func) if isinstance(n, ast.Return)]
+    rets, todo = [], list(func.body)
+    while todo:
+        n = todo.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue  # a nested def's returns aren't this function's
+        if isinstance(n, ast.Return):
+            rets.append(n)
+        todo.extend(ast.iter_child_nodes(n))
     if not rets:
         return frozenset()
     kinds = frozenset(PROOF_KINDS)
