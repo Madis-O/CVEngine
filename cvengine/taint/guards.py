@@ -177,8 +177,11 @@ def _piece_proven(piece, kind, env, whole):
     """Positive proof only. A var counts if a guard validated it, it's literal-built, or every piece it was
     built from was proven (__safe__). 'Tainted with this kind stripped' is NOT proof: in
     quote(a) + db_row() the taint loses shell but db_row() is still unknown."""
-    if _is_lit_expr(piece, env):
-        return True
+    return _is_lit_expr(piece, env) or _open_piece_proven(piece, kind, env, whole)
+
+
+def _open_piece_proven(piece, kind, env, whole):
+    # the non-literal half of _piece_proven, split out so _proven_kinds checks literal-ness once, not per kind
     if isinstance(piece, ast.Name):
         if not _fact_trusted(piece.id, env):
             return False
@@ -194,8 +197,8 @@ def _piece_proven(piece, kind, env, whole):
 
 def _proven_kinds(value, env):
     """What a value is positively safe for, to remember on the var it lands in. Never 'whole', so qlit stays put."""
-    pieces = _proof_pieces(value)
-    return frozenset(k for k in PROOF_KINDS if all(_piece_proven(p, k, env, False) for p in pieces))
+    open_pieces = [p for p in _proof_pieces(value) if not _is_lit_expr(p, env)]  # literal = safe for every kind
+    return frozenset(k for k in PROOF_KINDS if all(_open_piece_proven(p, k, env, False) for p in open_pieces))
 
 
 def _apply_validated(env, cleared):

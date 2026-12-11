@@ -18,6 +18,7 @@ from cvengine.taint.common import (
     _kwarg,
     _lookup_summaries,
     _merge_taint,
+    _node_cached,
     resolve_call_name,
     xxe_feature_toggle,
 )
@@ -519,6 +520,10 @@ TRACKED_METHODS = {
 
 
 def _escape_sets(func_node):
+    return _node_cached(func_node, "escape_sets", _build_escape_sets)
+
+
+def _build_escape_sets(func_node):
     """Names we can't trust constant facts about.
     mut: used as anything but d[...] (passed, aliased, method-called) so a dict could change behind our back.
     scope: touched by nested defs/lambdas/classes or global/nonlocal, so even a scalar could get rebound."""

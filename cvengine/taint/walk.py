@@ -3,7 +3,7 @@
 import ast
 
 from cvengine.explain import rule_metadata
-from cvengine.taint.common import ALL_KINDS, IGNORED_PARAMS, TaintFinding, _attr_key, _merge_taint
+from cvengine.taint.common import ALL_KINDS, IGNORED_PARAMS, TaintFinding, _attr_key, _merge_taint, _node_cached
 from cvengine.taint.sources import (
     _is_entry_point_func,
     _is_json_return_expr,
@@ -49,10 +49,12 @@ def _scan_expr_calls(
 ):
     if expr is None:
         return
-    for sub in ast.walk(expr):
+    # walk once (same order both loops: walruses first, then calls), and keep it, summary rounds revisit every expr
+    nodes = _node_cached(expr, "walk", lambda e: list(ast.walk(e)))
+    for sub in nodes:
         if isinstance(sub, ast.NamedExpr):
             _expr_taint(sub, env, return_summaries, lambdas, aliases)
-    for child in ast.walk(expr):
+    for child in nodes:
         if isinstance(child, ast.Call):
             _handle_container_mutation(child, env, return_summaries, lambdas, aliases)
             _check_sink_call(

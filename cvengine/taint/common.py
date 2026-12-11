@@ -122,9 +122,29 @@ def _is_sqlalchemy_core_expr(node):
     return False
 
 
+def _node_cached(node, key, build):
+    # Pure per-tree answers get asked 5x per file (engine pass + 3 summary rounds + call sites). Work it out once.
+    # Callers only read the result, never change it, so sharing one copy is safe (same deal as _file_meta).
+    cache = node.__dict__.get("_cvengine_cache")
+    if cache is None:
+        cache = node._cvengine_cache = {}
+    if key not in cache:
+        cache[key] = build(node)
+    return cache[key]
+
+
 def _defusedxml_aliases(tree):
+    return _node_cached(tree, "defusedxml", _build_defusedxml_aliases)
+
+
+def _import_nodes(tree):
+    # every Import/ImportFrom in walk order. Three per-file questions only care about imports, so walk the file once
+    return _node_cached(tree, "imports", lambda t: [n for n in ast.walk(t) if isinstance(n, (ast.Import, ast.ImportFrom))])
+
+
+def _build_defusedxml_aliases(tree):
     aliases = set()
-    for node in ast.walk(tree):
+    for node in _import_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "defusedxml" or alias.name.startswith("defusedxml."):
@@ -138,8 +158,12 @@ def _defusedxml_aliases(tree):
 
 
 def collect_import_aliases(tree):
+    return _node_cached(tree, "aliases", _build_import_aliases)
+
+
+def _build_import_aliases(tree):
     aliases = {}
-    for node in ast.walk(tree):
+    for node in _import_nodes(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
                 if a.asname:
@@ -273,7 +297,7 @@ def _file_meta(tree):
     if cached is not None:
         return cached
     uses_ldap = False
-    for node in ast.walk(tree):
+    for node in _import_nodes(tree):
         mods = []
         if isinstance(node, ast.Import):
             mods = [a.name for a in node.names]
