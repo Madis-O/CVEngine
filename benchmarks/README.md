@@ -1,126 +1,116 @@
-# CVEngine Ground-Truth Benchmarks
+# Benchmarks
 
-Unit tests in `tests/` prove rules behave as intended. This folder measures real **Recall (TPR)**, **Precision**, **False Positive Rate (FPR)**, **F1**, and **Youden's J (`TPR - FPR`)** through the full `audit_repo()` pipeline.
+The tests in `tests/` check that each rule does what I meant. This folder checks something else: how often CVEngine is actually right on code it didn't write the rules for.
 
-## 1. Built-in 42-case multi-engine corpus
-Covers Python taint, stealth anti-evasion, JS/TS/web security, AI/MCP/IaC/GHA, and secrets, balanced across 22 real vulnerable cases and 20 hard benign false-positive traps.
+Everything here gets scored the same way:
+- **Caught:** real bugs it found (true positives)
+- **False alarms:** safe code it flagged anyway (false positives)
+- **Score:** Youden's J, which is catch rate minus false alarm rate. Flag everything and you score about 0%. Flag nothing, also 0%. Only being right gets you up there.
 
-```bash
-python benchmarks/run_benchmark.py
-```
+Use Python 3.12+ for all of it. Older Pythons can't parse some of the OWASP files and quietly skew the score.
 
-Save a baseline snapshot and compare after engine changes:
+## 1. OWASP BenchmarkPython
 
-```bash
-python benchmarks/run_benchmark.py --json /tmp/before.json
-# ... make edits ...
-python benchmarks/run_benchmark.py --compare /tmp/before.json
-```
-
-## 2. Independent third-party validation (OWASP BenchmarkPython)
-Zero fixtures written by us. Clone [OWASP BenchmarkPython](https://github.com/OWASP-Benchmark/BenchmarkPython) and score CVEngine directly against OWASP's official `expectedresults-*.csv`:
+The main test. 1,230 small Flask apps written by OWASP, each one either vulnerable or safe, with the answers in their own CSV. I didn't write any of it.
 
 ```bash
 git clone https://github.com/OWASP-Benchmark/BenchmarkPython /tmp/BenchmarkPython
-python benchmarks/run_benchmark.py --owasp-dir /tmp/BenchmarkPython
-```
-
-Filter to a single CWE category or sample a subset:
-
-```bash
-python benchmarks/run_benchmark.py --owasp-dir /tmp/BenchmarkPython --category sqli
-python benchmarks/run_benchmark.py --owasp-dir /tmp/BenchmarkPython --limit 100
-```
-
-OWASP gets split in two halves, the same way every time. Rules get tuned on `tune`. The score we report comes from `holdout`, which we never debug on (it prints scores only, no case lists):
-
-```bash
-python benchmarks/run_benchmark.py --owasp-dir /tmp/BenchmarkPython --split tune
 python benchmarks/run_benchmark.py --owasp-dir /tmp/BenchmarkPython --split holdout
 ```
 
-Use Python 3.12+. Older Pythons can't parse some of the OWASP files and quietly skew the score.
+The cases get split in two halves, the same way every time:
+- `tune`: I look at what it gets wrong here and fix the engine
+- `holdout`: the score I report. It only prints numbers, never which cases failed, so I can't fix against it even by accident
 
-## 3. Head-to-head: CVEngine vs CodeQL, Bearer, Bandit, Semgrep OSS, and Ruff
+Also works: `--split tune`, `--split all`, `--category sqli` for one bug type, `--limit 100` for a quick run.
 
-Same cases, same scorer, same rules for all six tools. Each tool's rules get mapped to the bug class they actually look for, not raw CWE bookkeeping (Bandit tags `eval` as CWE-78 and XML parsing as CWE-20; Bearer tags `random` as CWE-327).
+## 2. CVEngine vs 5 other scanners
 
-Every tool gets scored two ways:
-- **strict**: each tool's own low/info notes don't count (CVEngine downgraded notes, CodeQL `note`, Bearer `low`/`warning`, Bandit `LOW`, Semgrep `INFO`)
-- **all**: every finding counts
+Same 556 holdout cases, same scorer, for all six tools. Each tool's rules get matched to the bug they actually look for, not their CWE label. (Bandit tags `eval` as a command injection CWE, which would unfairly cost it points otherwise.)
 
-### Results (holdout, 556 unseen cases)
+Each tool also gets scored two ways: with its own low/info notes counted, and without. The table shows each tool's better result.
 
-| Tool | View | Youden | Category avg | Full-repo time | TP / FN / FP / TN |
+| Tool | Score | Category avg | Caught | False alarms | Time (full repo) |
 |---|---|---|---|---|---|
-| **CVEngine 0.4.0** | strict | **96.9%** | **95.8%** | 7.3s | 201 / 4 / 4 / 347 |
-| CVEngine 0.4.0 | all | 89.5% | 78.8% | 7.3s | 201 / 4 / 30 / 321 |
-| Bearer 2.1.3 | strict / all | 39.8% | 17.0% | 7.0s | 84 / 121 / 4 / 347 |
-| Bandit 1.9.4 | all | 37.3% | 17.2% | 3.2s | 98 / 107 / 37 / 314 |
-| Bandit 1.9.4 | strict | 18.2% | 8.0% | 3.2s | 59 / 146 / 37 / 314 |
-| Ruff 0.17.7 (`--select S`) | strict / all | 34.5% | 23.1% | 0.1s | 90 / 115 / 33 / 318 |
-| Semgrep OSS 1.189.0 | strict / all | 17.3% | 6.9% | 22.6s | 60 / 145 / 42 / 309 |
-| CodeQL 2.27.6 | strict / all | 3.2% | 7.6% | 48.6s | 44 / 161 / 64 / 287 |
+| **CVEngine 0.4.0** | **96.9%** | **95.8%** | 201 of 205 | 4 of 351 | 7.3s |
+| Bearer 2.1.3 | 39.8% | 17.0% | 84 of 205 | 4 of 351 | 7.0s |
+| Bandit 1.9.4 | 37.3% | 17.2% | 98 of 205 | 37 of 351 | 3.2s |
+| Ruff 0.17.7 (`--select S`) | 34.5% | 23.1% | 90 of 205 | 33 of 351 | 0.1s |
+| Semgrep OSS 1.189.0 | 17.3% | 6.9% | 60 of 205 | 42 of 351 | 22.6s |
+| CodeQL 2.27.6 | 3.2% | 7.6% | 44 of 205 | 64 of 351 | 48.6s |
 
-Bandit does better with everything counted because its weak-random rule is `LOW`. The per-category breakdown below uses each tool's best view.
+"Category avg" averages the 14 bug types equally, so the easy ones (weak hashes, weak random) can't carry the score.
 
-| Category | CVEngine | Bearer | Bandit | Ruff (`S`) | Semgrep | CodeQL |
+If CVEngine counts its own low-risk notes too, it drops to 89.5% (30 false alarms instead of 4). Bandit is the other way around, it does worse without its low notes (18.2%), because its weak-random rule is marked low.
+
+On all 1,230 cases (both halves): CVEngine 96.2%, Bearer 39.6%, Bandit 36.2%, Ruff 32.6%, Semgrep OSS 18.3%, CodeQL 5.2%.
+
+### Per bug type
+
+| Bug type | CVEngine | Bearer | Bandit | Ruff | Semgrep | CodeQL |
 |---|---|---|---|---|---|---|
 | cmdi | **66.7%** | 0.0% | 0.0% | 0.0% | -50.0% | **66.7%** |
-| codeinj | **100.0%** | 0.0% | 0.0% | 0.0% | 0.0% | 2.2% |
-| deserialization | **100.0%** | 37.5% | 62.5% | 62.5% | 62.5% | 37.5% |
-| hash | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 72.7% | 0.0% |
-| ldapi | **100.0%** | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| codeinj | **100%** | 0.0% | 0.0% | 0.0% | 0.0% | 2.2% |
+| deserialization | **100%** | 37.5% | 62.5% | 62.5% | 62.5% | 37.5% |
+| hash | **100%** | **100%** | **100%** | **100%** | 72.7% | 0.0% |
+| ldapi | **100%** | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
 | pathtraver | **85.7%** | 0.0% | 0.0% | 0.0% | 1.3% | 16.7% |
-| redirect | **100.0%** | 0.0% | 0.0% | 0.0% | 10.0% | 10.0% |
-| securecookie | **100.0%** | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
-| sqli | **100.0%** | 0.0% | 0.0% | **100.0%** | 0.0% | 0.0% |
-| trustbound | **100.0%** | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
-| weakrand | **100.0%** | **100.0%** | 78.3% | 60.9% | 0.0% | 0.0% |
-| xpathi | **100.0%** | 0.0% | 0.0% | 0.0% | 0.0% | -3.6% |
+| redirect | **100%** | 0.0% | 0.0% | 0.0% | 10.0% | 10.0% |
+| securecookie | **100%** | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| sqli | **100%** | 0.0% | 0.0% | **100%** | 0.0% | 0.0% |
+| trustbound | **100%** | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| weakrand | **100%** | **100%** | 78.3% | 60.9% | 0.0% | 0.0% |
+| xpathi | **100%** | 0.0% | 0.0% | 0.0% | 0.0% | -3.6% |
 | xss | **88.9%** | 0.0% | 0.0% | 0.0% | 0.0% | -14.8% |
-| xxe | **100.0%** | 0.0% | 0.0% | 0.0% | 0.0% | -8.3% |
+| xxe | **100%** | 0.0% | 0.0% | 0.0% | 0.0% | -8.3% |
 
-Full run (all 1,230 cases, best view each): CVEngine **96.2%** (96.8% cat avg), Bearer 39.6%, Bandit 36.2%, Ruff 32.6%, Semgrep OSS 18.3%, CodeQL 5.2%.
+A negative score means more false alarms than catches.
 
-CVEngine scans the whole OWASP repo in one pass here (7.3s including secrets, stealth, taint, and static), same input the other tools get. `run_benchmark.py` isolates each case on its own; both give the exact same holdout numbers.
+### Why the gap is so big
 
-Why the scores look like this, and where each tool actually shines:
-- **CVEngine** leads or ties every OWASP category (100% on 11/14: `codeinj`, `deserialization`, `hash`, `ldapi`, `redirect`, `securecookie`, `sqli`, `trustbound`, `weakrand`, `xpathi`, `xxe`; only 4 FPs across 351 safe holdout cases) because it tracks constants, dead branches, container keys/pops, ConfigParser options, pure literal helpers, and sanitizers across files, plus covers non-SAST surfaces in the same run (secrets, supply-chain/GHA, AI/MCP, ReDoS, OSV/EPSS deps). Its weakest category here is `cmdi` (66.7%, 1 FP on 3 safe holdout cases).
-- **CodeQL** ties CVEngine on `cmdi` (66.7%) and traces cross-file Flask flows, but its Python taint engine is path-insensitive (doesn't fold dead constant branches, `match` constants, or list `pop(0)` / dict-key splits) so OWASP's safe variants rack up FPs, and `python-security-extended` doesn't flag generic `random` or non-password `md5`/`sha1`. Outside this Python benchmark, CodeQL is still far stronger on compiled languages (C/C++, Java, C#, Go, Swift) and large enterprise semantic queries.
-- **Bearer** ties CVEngine for lowest noise (only 4 FPs across 351 safe holdout cases) and hits 100% on `hash` and `weakrand`, while missing most Flask taint categories here. Its main real-world strength is PII and privacy data-flow mapping (tracking sensitive fields into logs, storage, and third-party APIs).
-- **Ruff (`--select S`)** finishes all 1,230 files in 0.1s and still hits 100% on `hash` and `sqli` (62.5% `deserialization`, 60.9% `weakrand`). It has no dataflow engine by design; it is built for sub-second IDE and pre-commit linting.
-- **Bandit** is a zero-config Python AST checker (3.2s, 100% `hash`, 78.3% `weakrand`, 62.5% `deserialization`), but pattern rules without dataflow flag safe and unsafe `eval`/XML/`subprocess` calls equally.
-- **Semgrep OSS** hits 72.7% on `hash` and 62.5% on `deserialization` here; its real strength is writing custom YAML rules across 30+ languages (cross-file taint requires commercial Semgrep Pro).
+Most of these tools match patterns. They see `eval` or an XML parse and flag it, whether the input is safe or not. OWASP has a safe twin for almost every bug, so that lands near 0%. CVEngine follows where the input came from, if it got cleaned, and if a branch can even run. That's basically the whole difference.
 
-Read this honestly:
-- CVEngine's rules were tuned on the `tune` half of this benchmark; none of the other five tools were tuned for it. The unseen `holdout` split stops overfitting, but it's still home turf.
-- Only Semgrep's free OSS engine was tested (Semgrep Pro adds cross-file taint).
-- One benchmark isn't the real world.
+Weakest spot for CVEngine is `cmdi` (66.7%). That's 1 false alarm out of only 3 safe cases, so a tiny sample.
 
-### Reproduce it
+### What the others are actually good at
 
-Exact versions used (2026-12-11, M-series Mac): OWASP BenchmarkPython commit `f1291485808b66e20ddb6b01b10dc71b3df8c8ba`, Python 3.12.16, CodeQL 2.27.6 (`codeql/python-queries@1.9.2`, suite `python-security-extended.qls`), Bearer 2.1.3, Bandit 1.9.4, Semgrep 1.189.0, Ruff 0.17.7.
+- **CodeQL:** ties CVEngine on `cmdi` and is way stronger on compiled languages (C/C++, Java, C#, Go, Swift) and custom queries. It just doesn't fold dead branches on Python, so OWASP's safe cases trip it up.
+- **Bearer:** ties CVEngine for fewest false alarms (4). It's built for tracking private data into logs and third-party APIs, not this.
+- **Ruff:** scans all 1,230 files in 0.1s. No dataflow on purpose, it's a linter for your editor and pre-commit.
+- **Bandit:** zero config, fast. Without dataflow it can't tell a safe `eval` from a bad one.
+- **Semgrep OSS:** custom rules in 30+ languages. The cross-file tracking is in the paid Pro version, which I didn't test.
+
+### Be honest about this
+
+- I tuned CVEngine on the `tune` half. None of the other tools were tuned for this benchmark. The holdout keeps me from overfitting, but it's still home turf.
+- Only Semgrep's free engine was tested, not Pro.
+- One benchmark isn't the real world. That's why section 3 exists.
+
+### Run it yourself
+
+These are the exact versions I used (2026-12-11, M-series Mac): BenchmarkPython commit `f1291485808b66e20ddb6b01b10dc71b3df8c8ba`, Python 3.12.16, CodeQL 2.27.6 (`codeql/python-queries@1.9.2`, suite `python-security-extended.qls`), Bearer 2.1.3, Bandit 1.9.4, Semgrep 1.189.0, Ruff 0.17.7.
+
+Pin the benchmark:
 
 ```bash
 git clone https://github.com/OWASP-Benchmark/BenchmarkPython /tmp/BenchmarkPython
 git -C /tmp/BenchmarkPython checkout f1291485808b66e20ddb6b01b10dc71b3df8c8ba
 ```
 
-Install the comparison tools outside CVEngine:
+Install the other tools somewhere separate from CVEngine:
 
 ```bash
-# Python tools in an isolated venv
+# Python tools in their own venv
 python3.12 -m venv /tmp/cmp-tools
 /tmp/cmp-tools/bin/pip install bandit==1.9.4 semgrep==1.189.0 ruff==0.17.7
 
-# CodeQL CLI + official Python security queries, and Bearer (macOS Homebrew)
+# CodeQL + its Python queries, and Bearer (macOS, Homebrew)
 brew install --cask codeql
 codeql pack download codeql/python-queries@1.9.2
 brew install bearer/tap/bearer
 ```
 
-Run the full 6-tool comparison from the CVEngine repo root (with Python 3.12):
+Run all six from the CVEngine folder:
 
 ```bash
 python3.12 benchmarks/compare_tools.py \
@@ -132,4 +122,35 @@ python3.12 benchmarks/compare_tools.py \
   --ruff /tmp/cmp-tools/bin/ruff
 ```
 
-Add `--split all` for all 1,230 cases, `--tools cvengine,codeql` for a subset, or `--json scores.json` to save raw numbers. If a tool fails to parse a file, the script stops instead of printing a skewed score. Semgrep downloads its rule packs (`p/python`, `p/flask`, `p/security-audit`) from the registry at run time, so its numbers can drift slightly over time. Telemetry is off (`--metrics=off`).
+Extra flags: `--split all` for all 1,230 cases, `--tools cvengine,codeql` for just some tools, `--json scores.json` to save the raw numbers.
+
+If any tool fails to read a file, the script stops instead of printing a skewed score. Semgrep downloads its rules (`p/python`, `p/flask`, `p/security-audit`) when it runs, so its numbers can drift a bit over time. Its telemetry is off (`--metrics=off`).
+
+## 3. Torture corpus
+
+OWASP isn't enough, a small test of my own already found XSS holes it never showed. So I wrote a dozen files of realistic Flask, FastAPI and Django code in [`torture/`](torture/), and labeled 152 lines by hand as bad or safe before running anything.
+
+```bash
+python benchmarks/run_torture.py
+```
+
+- Basic set: started at 65.1%, now 98.5% (67 of 68 bugs, 0 false alarms on 74 safe lines)
+- `hard.py` (the other 10 lines): nasty context traps (escaping inside an HTML attribute, `--` tricks in command args), sits at 50%
+
+I fixed the engine against this, so it's tuned on too. The labels never get changed to fit the results though. Add `--strict` to fail on any miss or false alarm.
+
+## 4. Regression corpus
+
+42 tiny repos in `corpus/` (22 vulnerable, 20 safe traps) covering every engine: secrets, backdoors, taint, web, AI/MCP, IaC. I wrote these next to the rules, so they prove nothing on their own. They're here to catch me breaking something.
+
+```bash
+python benchmarks/run_benchmark.py --strict
+```
+
+To check a change didn't move anything, save a snapshot before and compare after:
+
+```bash
+python benchmarks/run_benchmark.py --json /tmp/before.json
+# make your change
+python benchmarks/run_benchmark.py --compare /tmp/before.json
+```
