@@ -1,0 +1,23 @@
+# secrets. never commit these
+.env
+.env.*
+!.env.example
+
+# python junk
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# venvs
+.venv*/
+venv*/
+
+# test caches
+.hypothesis/
+.pytest_cache/
+
+# os junk
+.DS_Store
+Thumbs.db
